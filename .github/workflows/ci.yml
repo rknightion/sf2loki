@@ -17,8 +17,37 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Fast paths (rknightion/.github docs/changes/README.md): a Renovate pull request that only moves
+  # hub reusable workflow pins, a release-please pull request or a vend-sync pull request skips the
+  # application suites gated on `needs.changes.outputs.app` below. Lint, security checks and
+  # ci-success always run. No `if:`: on any event but a pull request it answers app 'true'.
+  changes:
+    permissions:
+      contents: read
+    uses: rknightion/.github/.github/workflows/changes.yml@c2c3d98e29e9f340620d8ef396a8e6dcb45bda68 # v1.37.0
+    with:
+      version-files: |
+        # release-please's extra-file (the chart's x-release-please-version lines) and the python
+        # strategy's pyproject.toml and __init__.py. The classifier reads the last two as more than
+        # marker lines, so a release pull request here still runs everything.
+        deploy/helm/Chart.yaml
+        pyproject.toml
+        src/sf2loki/__init__.py
+      vended-paths: |
+        .agents/skills/**
+        .claude/skills/**
+        CONTRIBUTING.md
+        AGENTS.md
+        .github/pull_request_template.md
+        .github/privacy/sweep
+        .github/privacy/identifier-patterns.txt
+        .grafana/Dockerfile
+        .vended.json
+
   gate:
     name: lint · fmt · type · test · generated drift
+    needs: [changes]
+    if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Fork PRs do not receive repo secrets, and codacy-coverage-reporter-action hard-errors on an
@@ -71,6 +100,8 @@ jobs:
 
   docker-build-test:
     name: build image (amd64 smoke)
+    needs: [changes]
+    if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -102,6 +133,8 @@ jobs:
 
   package:
     name: build & check dist
+    needs: [changes]
+    if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -135,6 +168,10 @@ jobs:
   # is the correct thing to do and is deliberately NOT changed here, so this port
   # is behaviour-preserving; closing that gap is its own change.
   helm-chart:
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.app == 'true'
+      || contains(needs.changes.outputs.hub_workflows, '"helm-validate.yml"')
     permissions:
       contents: read
     uses: rknightion/.github/.github/workflows/helm-validate.yml@a6e7f83c8fd233841120fc14c0412124a445c306 # v1.35.0
@@ -163,6 +200,8 @@ jobs:
   # ha.enabled. A reusable has no business encoding one chart's semantics.
   helm-render-guard:
     name: helm render guard
+    needs: [changes]
+    if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -203,7 +242,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [gate, docker-build-test, package, helm-chart, helm-render-guard, privacy-sweep, zizmor]
+    needs: [changes, gate, docker-build-test, package, helm-chart, helm-render-guard, privacy-sweep, zizmor]
     # contents/pull-requests read: the folded backlog freeze step below lists the pull request's files.
     permissions:
       contents: read
@@ -214,6 +253,24 @@ jobs:
         run: |
           echo "A required job failed or was cancelled: ${{ join(needs.*.result, ', ') }}"
           exit 1
+      # A skipped job reports success. It counts as a pass only when changes succeeded and said the
+      # application suites need not run (rknightion/.github docs/changes/README.md).
+      - name: Fail if an application suite was skipped without a verdict
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          APP: ${{ needs.changes.outputs.app }}
+          SUITES: ${{ needs.gate.result }} ${{ needs.docker-build-test.result }} ${{ needs.package.result }} ${{ needs.helm-chart.result }} ${{ needs.helm-render-guard.result }}
+        run: |
+          if [[ "$CHANGES" != success || ( "$APP" != true && "$APP" != false ) ]]; then
+            echo "::error::changes gave no verdict (result $CHANGES, app '$APP')"
+            exit 1
+          fi
+          for result in $SUITES; do
+            if [[ "$APP" == true && "$result" != success ]]; then
+              echo "::error::the application suites had to run, and one ended $result"
+              exit 1
+            fi
+          done
       # A skipped job reports success, so on a pull request the pull request checks must have
       # actually run and passed.
       - name: Fail if a pull request check did not run
