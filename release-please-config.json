@@ -6,7 +6,8 @@
       "package-name": "sf2loki",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
-        { "type": "generic", "path": "deploy/helm/Chart.yaml" }
+        { "type": "generic", "path": "deploy/helm/Chart.yaml" },
+        { "type": "toml", "path": "uv.lock", "jsonpath": "$.package[?(@.name.value=='sf2loki')].version" }
       ]
     }
   },
