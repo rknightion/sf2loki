@@ -50,11 +50,6 @@ jobs:
     if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Fork PRs do not receive repo secrets, and codacy-coverage-reporter-action hard-errors on an
-    # empty token. The `secrets` context is not available in a step-level `if:`, so resolve it to a
-    # job-level env var and gate the upload step on that.
-    env:
-      HAS_CODACY_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,14 +81,6 @@ jobs:
 
       - name: Tests
         run: just test-cov
-
-      - name: Upload coverage to Codacy
-        if: success() && env.HAS_CODACY_TOKEN == 'true'
-        continue-on-error: true # reporting only; the tests above are the gate
-        uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
-        with:
-          project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
-          coverage-reports: coverage.xml
 
       - name: Generated artifact drift
         run: just gen-check
