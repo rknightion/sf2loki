@@ -33,6 +33,7 @@ from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.state.base import CheckpointStore
 
+_TY_PROBE: int = "ty proof"
 _N = 200_000
 
 
