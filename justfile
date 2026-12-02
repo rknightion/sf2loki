@@ -46,7 +46,7 @@ typecheck:
 test filter="":
     uv run pytest -q {{ if filter == "" { "" } else { "-k " + quote(filter) } }}
 
-# run the test suite and write coverage.xml (CI uploads it to Codacy)
+# run the test suite and write coverage.xml
 [group('check')]
 [no-exit-message]
 test-cov:
