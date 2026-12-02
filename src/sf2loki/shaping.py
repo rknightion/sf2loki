@@ -183,7 +183,8 @@ def _parse_ts_value(value: object) -> datetime | None:
         return datetime.fromtimestamp(value / 1000, tz=UTC)
     text = str(value)
     try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        # Do not widen parsing to accept Z as a date/time separator.
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))  # noqa: FURB162
     except ValueError:
         try:
             # ELF legacy TIMESTAMP column, e.g. "20231231130000.000" (UTC).

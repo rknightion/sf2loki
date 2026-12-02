@@ -1,0 +1,14 @@
+id: gcs-probe-top-level
+language: Python
+severity: error
+message: Probe find_spec("gcloud"), not the nested module. Leave the real Storage import in the lazy factory.
+files:
+  - src/sf2loki/**/*.py
+rule:
+  pattern: $FIND_SPEC($MODULE)
+constraints:
+  FIND_SPEC:
+    regex: '(^|\.)find_spec$'
+  MODULE:
+    kind: string
+    regex: 'gcloud\.aio\.storage'

@@ -1,4 +1,3 @@
-#!/usr/bin/env python
 """Fail if the built sdist/wheel have the wrong contents.
 
 A packaging regression (dropping the generated proto stubs, or shipping tests /

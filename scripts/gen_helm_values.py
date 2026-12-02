@@ -1,4 +1,3 @@
-#!/usr/bin/env python
 """Splice the generated ``config:`` block into ``deploy/helm/values.yaml``.
 
 The block is produced by :func:`sf2loki.configdoc.helm_values_config` and bounded

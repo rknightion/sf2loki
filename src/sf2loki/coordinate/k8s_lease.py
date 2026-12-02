@@ -32,7 +32,7 @@ import asyncio
 import contextlib
 import os
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -210,7 +210,7 @@ class K8sLeaseCoordinator:
         Only ``_acquire``/``_hold``/``_read`` reach for this, and only ever
         while ``run`` is on the stack (it sets ``self._api`` before entering
         the acquire/hold loop and clears it in ``finally``), so the assert
-        should never fire in practice — it exists to keep mypy strict happy
+        should never fire in practice - it makes the adapter precondition explicit
         without leaking ``Any`` through the adapter boundary.
         """
         assert self._api is not None, "k8s lease api not initialized; call within run()"
@@ -302,7 +302,8 @@ class K8sLeaseCoordinator:
                             resource_version=None,
                         )
                     )
-                except Exception as exc:
+                # The adapter exposes status codes without requiring the optional SDK's error type.
+                except Exception as exc:  # noqa: BLE001
                     if _status(exc) == _CONFLICT:
                         log.info("lost k8s-lease create race; backing off", holder=self._holder)
                         if await self._pause(self._renew, stop):
@@ -323,7 +324,8 @@ class K8sLeaseCoordinator:
                             resource_version=lease.resource_version,
                         )
                     )
-                except Exception as exc:
+                # Like create, replace classifies errors by the adapter's status code.
+                except Exception as exc:  # noqa: BLE001
                     if _status(exc) == _CONFLICT:
                         log.info("lost k8s-lease replace race; backing off", holder=self._holder)
                         if await self._pause(self._renew, stop):
@@ -379,7 +381,8 @@ class K8sLeaseCoordinator:
                 )
                 resource_version = renewed.resource_version
                 last_ok = now
-            except Exception as exc:
+            # Classify adapter failures here so an API fault follows the lease surrender policy.
+            except Exception as exc:  # noqa: BLE001
                 status = _status(exc)
                 if status == _CONFLICT:
                     log.warning(
@@ -439,7 +442,8 @@ class K8sLeaseCoordinator:
         """Read + parse the lease via the adapter; None if absent or unreadable."""
         try:
             return await self._require_api.read_lease()
-        except Exception as exc:
+        # Read failures, not just SDK-specific errors, use the unreadable-lease fallback.
+        except Exception as exc:  # noqa: BLE001
             if _status(exc) == _NOT_FOUND:
                 return None
             log.warning("cannot read k8s lease; treating as absent", error=str(exc))
@@ -449,12 +453,12 @@ class K8sLeaseCoordinator:
     # Default adapter factory (lazy import — needs the ``k8s`` extra)
 
     def _default_api_factory(self) -> AbstractAsyncContextManager[Any]:
-        from kubernetes_asyncio import client, config  # type: ignore[import-not-found]
+        from kubernetes_asyncio import client, config
 
         cfg = self._cfg
 
         @asynccontextmanager
-        async def _cm() -> AsyncIterator[Any]:
+        async def _cm() -> AsyncGenerator[_RealLeaseAdapter]:
             if cfg.kubeconfig is not None:
                 await config.load_kube_config(config_file=str(cfg.kubeconfig))
             else:

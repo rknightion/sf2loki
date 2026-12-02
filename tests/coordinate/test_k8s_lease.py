@@ -9,8 +9,8 @@ helpers, same acquire/hold/run coverage, but the lease lives in an in-memory
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -146,16 +146,16 @@ class RecordingApiFactory:
         self.entered = False
         self.exited = False
 
-    def __call__(self) -> AsyncIterator[FakeLeaseAdapter]:
+    def __call__(self) -> AbstractAsyncContextManager[FakeLeaseAdapter]:
         @asynccontextmanager
-        async def _cm() -> AsyncIterator[FakeLeaseAdapter]:
+        async def _cm() -> AsyncGenerator[FakeLeaseAdapter]:
             self.entered = True
             try:
                 yield self.adapter
             finally:
                 self.exited = True
 
-        return _cm()  # type: ignore[return-value]
+        return _cm()
 
 
 def _cfg(*, duration: int = 30, renew: int = 10) -> K8sLeaseConfig:

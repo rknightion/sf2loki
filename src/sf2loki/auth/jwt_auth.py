@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import TypeGuard
 
 import httpx
 import jwt
@@ -90,13 +91,15 @@ class TokenProvider:
         """
         # Fast path: check outside the lock first to avoid contention when the
         # token is still valid.
-        if self._is_valid(self._cached):
-            return self._cached  # type: ignore[return-value]
+        cached = self._cached
+        if self._is_valid(cached):
+            return cached
 
         async with self._lock:
             # Double-check: another coroutine may have minted while we waited.
-            if self._is_valid(self._cached):
-                return self._cached  # type: ignore[return-value]
+            cached = self._cached
+            if self._is_valid(cached):
+                return cached
             self._cached = await self._mint_token()
         return self._cached
 
@@ -141,7 +144,7 @@ class TokenProvider:
             # 4xx: not retried; surface immediately.
             raise AuthError(str(exc)) from exc
 
-        # This line is unreachable but satisfies mypy's exhaustiveness check.
+        # Defensive fallback if the retry iterator ends without a result.
         raise AuthError("userinfo fetch failed unexpectedly")  # pragma: no cover
 
     def invalidate(self) -> None:
@@ -161,7 +164,7 @@ class TokenProvider:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _is_valid(token: AccessToken | None) -> bool:
+    def _is_valid(token: AccessToken | None) -> TypeGuard[AccessToken]:
         """Return True if *token* is present and not near expiry."""
         if token is None:
             return False
@@ -247,5 +250,5 @@ class TokenProvider:
             # 4xx: not retried; surface immediately.
             raise AuthError(str(exc)) from exc
 
-        # This line is unreachable but satisfies mypy's exhaustiveness check.
+        # Defensive fallback if the retry iterator ends without a result.
         raise AuthError("token minting failed unexpectedly")  # pragma: no cover

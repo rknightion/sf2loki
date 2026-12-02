@@ -5,8 +5,8 @@
 
 set -euo pipefail
 
-readonly UV_VERSION="0.13.9"
-readonly JUST_VERSION="1.58.0"
+readonly UV_VERSION="0.13.12"
+readonly JUST_VERSION="1.59.0"
 readonly LOCAL_BIN="${HOME}/.local/bin"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
@@ -33,7 +33,7 @@ version_is() {
 }
 
 if ! version_is uv "${UV_VERSION}"; then
-  # PyPI is available under both providers' default package-registry policies.
+  # Bootstrap uv only: both providers allow PyPI. Project tools come from uv.lock.
   python3 -m pip install --user --disable-pip-version-check "uv==${UV_VERSION}"
 fi
 
@@ -46,15 +46,14 @@ fi
 cd "${REPO_ROOT}"
 
 # Install the repo-pinned Python and locked default development dependency group.
-# Optional runtime backends are deliberately absent: strict mypy checks the guarded
-# import paths used when those packages are unavailable.
+# Leave runtime extras out of the default environment. Typecheck resolves them in isolation.
 uv python install "$(<.python-version)"
 uv sync --locked
 
 printf '\nCodex cloud environment ready:\n'
 uv --version
 just --version
-uv run python --version
-uv run ruff --version
-uv run mypy --version
-uv run pytest --version
+uv run --locked python --version
+uv run --locked ruff --version
+uv run --locked ty --version
+uv run --locked pytest --version

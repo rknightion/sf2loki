@@ -968,8 +968,10 @@ class ActivityEngine:
             [
                 "SELECT Id, Name, Industry FROM Account ORDER BY CreatedDate DESC LIMIT 20",
                 "SELECT Id, Name, Email FROM Contact ORDER BY CreatedDate DESC LIMIT 20",
-                "SELECT Id, Name, StageName, Amount FROM Opportunity "
-                "WHERE IsClosed = false LIMIT 20",
+                (
+                    "SELECT Id, Name, StageName, Amount FROM Opportunity "
+                    "WHERE IsClosed = false LIMIT 20"
+                ),
                 "SELECT Id, Subject, Status FROM Case WHERE Status != 'Closed' LIMIT 20",
                 "SELECT Id, Company, Status FROM Lead ORDER BY CreatedDate DESC LIMIT 20",
                 "SELECT COUNT() FROM Task",
@@ -1165,7 +1167,8 @@ class ActivityEngine:
         action = random.choices(actions, weights=weights, k=1)[0]
         try:
             await action()
-        except Exception as exc:
+        # A failed synthetic action must not terminate the driver loop.
+        except Exception as exc:  # noqa: BLE001
             log.warning("action %s raised: %s", action.__name__, exc)
 
     def summary(self) -> str:

@@ -15,9 +15,10 @@ import csv
 import email.utils
 import io
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Buffer
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import SupportsFloat, SupportsIndex, cast
 
 import httpx
 
@@ -63,7 +64,8 @@ def _as_int(value: object) -> int:
     if value is None:
         return 0
     try:
-        return int(float(value))  # type: ignore[arg-type]
+        # Attempt the conversion without changing which types float() accepts at runtime.
+        return int(float(cast("str | Buffer | SupportsFloat | SupportsIndex", value)))
     except TypeError, ValueError:
         return 0
 
@@ -307,7 +309,8 @@ class EventLogFileClient:
                         f"HTTP {response.status_code} — {body}"
                     )
 
-                spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(
+                # The caller owns the returned spool; only this function closes it on failure.
+                spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(  # noqa: SIM115
                     max_size=_SPOOL_MAX_MEMORY_BYTES
                 )
                 total = 0

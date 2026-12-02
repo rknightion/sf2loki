@@ -49,7 +49,8 @@ class LimitsPoller:
                 return
             try:
                 limits = await self._client.fetch()
-            except Exception as exc:
+            # Any failed probe is counted and retried next tick, not fatal to ingestion.
+            except Exception as exc:  # noqa: BLE001
                 self._metrics.salesforce_limits_poll_errors.inc()
                 log.warning("salesforce limits poll failed", error=str(exc))
             else:

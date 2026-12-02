@@ -20,7 +20,7 @@ import importlib.util
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -113,7 +113,8 @@ async def _check_config(config_path: Path | None) -> tuple[Config | None, CheckR
 
     try:
         app = App.build(cfg)
-    except Exception as exc:
+    # Wiring failures belong to the config report, not an escaped exception.
+    except Exception as exc:  # noqa: BLE001
         return None, CheckResult("config", "FAIL", str(exc))
     # App.build() only constructs objects (httpx clients, a lazily-connected
     # PubSubClient, ...) to validate wiring — close what it opened immediately
@@ -276,7 +277,8 @@ async def _check_pubsub(cfg: Config, tokens: TokenProvider, metrics: Metrics) ->
         for topic in topics:
             try:
                 await client.get_topic(topic)
-            except Exception as exc:
+            # One failed topic must not prevent diagnostics for the remaining topics.
+            except Exception as exc:  # noqa: BLE001
                 results.append(CheckResult(f"pubsub:{topic}", "FAIL", _format_topic_error(exc)))
             else:
                 results.append(CheckResult(f"pubsub:{topic}", "PASS", "topic reachable"))
@@ -577,7 +579,8 @@ async def _check_state_object(state: StateConfig) -> CheckResult:
         await store.commit(
             _STATE_OBJECT_PROBE_KEY, f"sf2loki doctor probe {datetime.now(UTC).isoformat()}"
         )
-    except Exception as exc:
+    # Each store SDK can fail differently; all probe failures belong to the state report.
+    except Exception as exc:  # noqa: BLE001
         return CheckResult("state", "FAIL", f"probe read/write to {target} failed: {exc}")
     finally:
         close = getattr(store, "close", None)
@@ -667,11 +670,11 @@ def _default_k8s_api_factory(cfg: K8sLeaseConfig) -> Callable[[], AbstractAsyncC
     """Build the real ``CoordinationV1Api`` factory (lazy import; needs the ``k8s`` extra)."""
 
     def _factory() -> AbstractAsyncContextManager[Any]:
-        from kubernetes_asyncio import client  # type: ignore[import-not-found]
+        from kubernetes_asyncio import client
         from kubernetes_asyncio import config as k8s_config
 
         @contextlib.asynccontextmanager
-        async def _cm() -> AsyncIterator[Any]:
+        async def _cm() -> AsyncGenerator[Any]:
             if cfg.kubeconfig is not None:
                 await k8s_config.load_kube_config(config_file=str(cfg.kubeconfig))
             else:
@@ -713,7 +716,8 @@ async def _check_coordinator_k8s_lease(
         async with api_factory() as api:
             try:
                 lease = await api.read_namespaced_lease(name=cfg.name, namespace=cfg.namespace)
-            except Exception as exc:
+            # Treat SDK and fake-adapter errors by status without importing SDK error classes.
+            except Exception as exc:  # noqa: BLE001
                 if _k8s_status(exc) != 404:
                     return CheckResult(
                         "coordinator",
@@ -727,7 +731,8 @@ async def _check_coordinator_k8s_lease(
                         body=_k8s_lease_probe_body(cfg),
                         dry_run="All",
                     )
-                except Exception as create_exc:
+                # A failed dry-run is a failed capability check, whatever the adapter raises.
+                except Exception as create_exc:  # noqa: BLE001
                     return CheckResult(
                         "coordinator",
                         "FAIL",
@@ -745,7 +750,8 @@ async def _check_coordinator_k8s_lease(
                 await api.replace_namespaced_lease(
                     name=cfg.name, namespace=cfg.namespace, body=lease, dry_run="All"
                 )
-            except Exception as exc:
+            # Preserve the distinction between successful get and failed dry-run update.
+            except Exception as exc:  # noqa: BLE001
                 return CheckResult(
                     "coordinator",
                     "FAIL",
@@ -755,7 +761,8 @@ async def _check_coordinator_k8s_lease(
             return CheckResult(
                 "coordinator", "PASS", f"Lease {lease_ref} is reachable; get/update dry-run OK"
             )
-    except Exception as exc:
+    # Factory and context failures are reported alongside the other doctor checks.
+    except Exception as exc:  # noqa: BLE001
         return CheckResult("coordinator", "FAIL", f"cannot reach the Kubernetes API: {exc}")
 
 
