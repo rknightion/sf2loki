@@ -18,7 +18,7 @@ Useful extras:
 just fmt         # format Python sources and the justfile in place
 just fmt-check   # check Python and justfile formatting
 just test        # pytest only
-just lint        # ruff lint only (just fmt-check covers formatting)
+just lint        # Ruff and repository conventions (just fmt-check covers formatting)
 just proto       # regenerate gRPC/protobuf stubs (only when proto/ changes)
 just gen-config  # regenerate config.example.yaml + docs/config-reference.md
 ```
@@ -28,9 +28,9 @@ just gen-config  # regenerate config.example.yaml + docs/config-reference.md
 - **Tests first.** Bug fixes and features come with tests, strict TDD: write a failing test, watch
   it fail for the right reason, write the minimal code to pass, then refactor. The repo is
   test-driven and CI fails on any red.
-- **`just check` must be green before a commit** — formatting, `ruff check`, `mypy src` (strict),
-  `pytest`, generated-artifact drift, Helm validation, and distribution contents. Run it, don't
-  assert it; CI runs the identical checks.
+- **`just check` must be green before a commit.** CI runs the same checks, with test coverage
+  reporting. Type checking installs the optional backend SDKs in an isolated environment so it
+  can resolve their types without changing what the default test environment installs.
 - **Generated files are generated.** `config.example.yaml`, `docs/config-reference.md`, and the
   proto stubs under `src/sf2loki/**/_generated/` are produced from source (`just gen`) — never
   hand-edit them. CI has drift gates that fail the build if a generated file is out of sync with its

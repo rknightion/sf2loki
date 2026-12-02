@@ -135,7 +135,8 @@ def _parse_created(created_date: str) -> datetime | None:
         with contextlib.suppress(ValueError):
             return datetime.strptime(created_date, fmt)
     with contextlib.suppress(ValueError):
-        return datetime.fromisoformat(created_date.replace("Z", "+00:00"))
+        # Do not widen parsing to accept Z as a date/time separator.
+        return datetime.fromisoformat(created_date.replace("Z", "+00:00"))  # noqa: FURB162
     return None
 
 

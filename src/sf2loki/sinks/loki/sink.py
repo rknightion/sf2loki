@@ -358,13 +358,5 @@ class _TransientError(Exception):
         self.retry_after = retry_after
 
 
-# ---------------------------------------------------------------------------
-# Type stubs for mypy: tenacity.AsyncRetrying is used as an async context manager
-# ---------------------------------------------------------------------------
-
-# Make the module importable for type checking purposes; mypy sees tenacity stubs
-# via the package itself (no overrides needed for standard usage).
-
-
 def __getattr__(name: str) -> Any:
     raise AttributeError(name)

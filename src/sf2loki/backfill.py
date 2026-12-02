@@ -118,7 +118,8 @@ def _parse_created(created_date: str) -> datetime | None:
         except ValueError:
             continue
     try:
-        return datetime.fromisoformat(created_date.replace("Z", "+00:00"))
+        # Do not widen parsing to accept Z as a date/time separator.
+        return datetime.fromisoformat(created_date.replace("Z", "+00:00"))  # noqa: FURB162
     except ValueError:
         return None
 

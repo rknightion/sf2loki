@@ -109,7 +109,7 @@ def test_reference_markdown_masks_secrets():
     assert "-----" not in md
     assert "BEGIN PRIVATE KEY" not in md
     for line in md.splitlines():
-        if line.startswith("| `private_key`") or line.startswith("| `client_secret`"):
+        if line.startswith(("| `private_key`", "| `client_secret`")):
             assert "*(secret)*" in line
 
 

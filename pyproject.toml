@@ -39,9 +39,9 @@ dev = [
     "pytest-asyncio>=0.23",
     "pytest-cov>=7.1",
     "respx>=0.21",
-    "mypy>=1.10",
     "ruff==0.17.6",
     "ty==1.0.0",
+    "ast-grep-cli==0.51.3",
     "grpcio-tools>=1.60",
     "types-protobuf",
     "types-pyyaml",
@@ -80,7 +80,7 @@ extend = ".github/python/ruff.toml"
 extend-exclude = ["**/_generated/**", ".claude/**"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
+extend-select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
 # Dashboard generator: long PromQL query strings and target() calls read better
@@ -90,19 +90,28 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
 # format won't split them, so line-length is not meaningful here either.
 "scripts/generate_activity.py" = ["E501"]
 
-[tool.mypy]
-python_version = "3.15"
-strict = true
-files = ["src"]
-plugins = ["pydantic.mypy"]
+[tool.ty.analysis]
+respect-type-ignore-comments = false
 
-[[tool.mypy.overrides]]
-module = ["grpc.*", "fastavro.*", "cramjam.*", "uvloop.*"]
-ignore_missing_imports = true
+[tool.ty.src]
+# protoc builds protobuf names at runtime. Check the code that uses them, not the generated output.
+exclude = ["**/_generated/**", ".claude/**"]
 
-[[tool.mypy.overrides]]
-module = ["sf2loki.salesforce._generated.*", "sf2loki.sinks.loki._generated.*"]
-ignore_errors = true
+[tool.ty.environment]
+# Tests import scripts/generate_activity.py by adding scripts/ to sys.path.
+extra-paths = ["scripts"]
+
+[[tool.ty.overrides]]
+include = ["tests/**"]
+
+[tool.ty.overrides.rules]
+# Fixtures use partial duck-typed doubles, dynamic protobufs and intentionally invalid inputs.
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
+not-subscriptable = "ignore"
+unsupported-operator = "ignore"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

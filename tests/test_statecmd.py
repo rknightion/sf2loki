@@ -464,6 +464,31 @@ async def test_run_state_set_writes_key(tmp_path: Path, capsys: pytest.CaptureFi
 
 
 @pytest.mark.asyncio
+async def test_run_state_set_preserves_success_when_store_close_fails(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sf2loki import statecmd
+    from sf2loki.config import load
+
+    class FailingCloseStore(FileCheckpointStore):
+        def close(self) -> None:
+            super().close()
+            raise RuntimeError("store close failed")
+
+    cfg_path = _file_config(tmp_path)
+    path = load(cfg_path).state.file.path
+    monkeypatch.setattr(statecmd, "build_store", lambda *_args, **_kwargs: FailingCloseStore(path))
+
+    assert await statecmd.run_state_set(cfg_path, "pubsub:/event/A", "42") == 0
+    captured = capsys.readouterr()
+    assert "set pubsub:/event/A = 42" in captured.out
+    assert captured.err == ""
+    assert await FileCheckpointStore(path, exclusive_lock=False).load("pubsub:/event/A") == "42"
+
+
+@pytest.mark.asyncio
 async def test_run_state_set_refuses_reserved_key(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

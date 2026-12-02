@@ -102,9 +102,9 @@ def preset_for(name: str) -> int:
         If *name* is not a recognised preset name.
     """
     _MAP: dict[str, int] = {
-        "LATEST": pb.LATEST,  # type: ignore[attr-defined]
-        "EARLIEST": pb.EARLIEST,  # type: ignore[attr-defined]
-        "CUSTOM": pb.CUSTOM,  # type: ignore[attr-defined]
+        "LATEST": pb.LATEST,  # ty: ignore[missing-attribute]  # Dynamic protobuf enum.
+        "EARLIEST": pb.EARLIEST,  # ty: ignore[missing-attribute]  # Dynamic protobuf enum.
+        "CUSTOM": pb.CUSTOM,  # ty: ignore[missing-attribute]  # Dynamic protobuf enum.
     }
     if name not in _MAP:
         raise ValueError(f"unknown replay_preset {name!r}; must be LATEST, EARLIEST, or CUSTOM")
@@ -206,11 +206,7 @@ class PubSubClient:
             self._channel = channel
             self._owns_channel = False
 
-        self._stub_cached: Any = (
-            pb_grpc.PubSubStub(channel)  # type: ignore[no-untyped-call]
-            if channel is not None
-            else None
-        )
+        self._stub_cached: Any = pb_grpc.PubSubStub(channel) if channel is not None else None
         self._codec = AvroCodec(self.get_schema)
         # Per-topic stuck-progress detection (#43); persists across reconnects.
         self._topic_health: dict[str, _TopicHealth] = {}
@@ -226,7 +222,7 @@ class PubSubClient:
             self._channel = grpc.aio.secure_channel(
                 self._cfg.endpoint, creds, options=_CHANNEL_OPTIONS
             )
-            self._stub_cached = pb_grpc.PubSubStub(self._channel)  # type: ignore[no-untyped-call]
+            self._stub_cached = pb_grpc.PubSubStub(self._channel)
         return self._stub_cached
 
     # ------------------------------------------------------------------
@@ -241,13 +237,15 @@ class PubSubClient:
         """
         try:
             resp = await self._stub().GetSchema(
-                pb.SchemaRequest(schema_id=schema_id),  # type: ignore[attr-defined]
+                pb.SchemaRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
+                    schema_id=schema_id
+                ),
                 metadata=await self._metadata(),
             )
         except grpc.aio.AioRpcError as exc:
             self._handle_rpc_error(exc)
             raise
-        return resp.schema_json  # type: ignore[no-any-return]
+        return resp.schema_json
 
     async def get_topic(self, topic: str) -> None:
         """Probe *topic* via the GetTopic RPC without subscribing.
@@ -260,7 +258,9 @@ class PubSubClient:
         """
         try:
             await self._stub().GetTopic(
-                pb.TopicRequest(topic_name=topic),  # type: ignore[attr-defined]
+                pb.TopicRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
+                    topic_name=topic
+                ),
                 metadata=await self._metadata(),
             )
         except grpc.aio.AioRpcError as exc:
@@ -313,7 +313,7 @@ class PubSubClient:
 
             # Initial FetchRequest identifies the topic and replay position.
             await call.write(
-                pb.FetchRequest(  # type: ignore[attr-defined]
+                pb.FetchRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
                     topic_name=topic,
                     replay_preset=replay_preset,
                     replay_id=replay_id,
@@ -353,8 +353,8 @@ class PubSubClient:
                         # the source reconnects and replays from the checkpoint.
                         self._note_schema_fetch_failure(topic)
                         raise
-                    except Exception as exc:
-                        # One malformed event must not kill the whole topic stream.
+                    # Schema failures were re-raised above; a bad event must not kill the topic.
+                    except Exception as exc:  # noqa: BLE001
                         batch_decode_failures += 1
                         self._metrics.decode_errors.labels(
                             reason=type(exc).__name__, topic=topic
@@ -389,7 +389,7 @@ class PubSubClient:
                 if response.pending_num_requested <= low_watermark:
                     try:
                         await call.write(
-                            pb.FetchRequest(  # type: ignore[attr-defined]
+                            pb.FetchRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
                                 topic_name=topic,
                                 num_requested=n,
                             )

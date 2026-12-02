@@ -45,19 +45,25 @@ def encode_protobuf(batch: Batch) -> bytes:
     for key, entries in groups.items():
         label_str = render_labels(dict(key))
         pb_entries = [
-            loki_pb.EntryAdapter(  # type: ignore[attr-defined]
+            loki_pb.EntryAdapter(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
                 timestamp=_make_timestamp(e),
                 line=e.line,
                 structuredMetadata=[
-                    loki_pb.LabelPairAdapter(name=k, value=v)  # type: ignore[attr-defined]
+                    loki_pb.LabelPairAdapter(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
+                        name=k, value=v
+                    )
                     for k, v in sorted(e.structured_metadata.items())
                 ],
             )
             for e in entries
         ]
-        streams.append(loki_pb.StreamAdapter(labels=label_str, entries=pb_entries))  # type: ignore[attr-defined]
+        streams.append(
+            loki_pb.StreamAdapter(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
+                labels=label_str, entries=pb_entries
+            )
+        )
 
-    request = loki_pb.PushRequest(streams=streams)  # type: ignore[attr-defined]
+    request = loki_pb.PushRequest(streams=streams)  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
     serialized = request.SerializeToString()
     return bytes(cramjam.snappy.compress_raw(serialized))
 

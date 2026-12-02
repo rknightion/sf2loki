@@ -1,0 +1,7 @@
+id: gcs-probe-top-level
+valid:
+  - 'importlib.util.find_spec("gcloud")'
+  - 'from gcloud.aio.storage import Storage'
+invalid:
+  - 'importlib.util.find_spec("gcloud.aio.storage")'
+  - "find_spec('gcloud.aio.storage')"

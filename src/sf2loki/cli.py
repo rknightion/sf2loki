@@ -252,7 +252,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.check:
         try:
             App.build(load(args.config))
-        except Exception as exc:
+        # Even unexpected build failures use the config-check exit code, not a traceback.
+        except Exception as exc:  # noqa: BLE001
             print(f"config check FAILED: {exc}", file=sys.stderr)
             return _CONFIG_ERROR_EXIT_CODE
         print("config check OK")

@@ -1,0 +1,11 @@
+id: file-lease-no-flock
+language: Python
+severity: error
+message: Use the file lease's atomic temp-file-and-rename pattern, not flock.
+files:
+  - src/sf2loki/coordinate/file_lease.py
+rule:
+  any:
+    - pattern: fcntl.flock
+    - pattern: from fcntl import flock
+    - pattern: from fcntl import flock as $ALIAS

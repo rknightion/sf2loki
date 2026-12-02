@@ -346,9 +346,8 @@ class TestAuthConfigErrors:
         cfg = _cfg()
         async with httpx.AsyncClient() as client:
             s = LokiSink(cfg, client)
-            with structlog.testing.capture_logs() as captured:
-                with pytest.raises(RetryableSinkError):
-                    await s.push(_batch(1))
+            with structlog.testing.capture_logs() as captured, pytest.raises(RetryableSinkError):
+                await s.push(_batch(1))
 
         errors = [e for e in captured if e["log_level"] == "error"]
         assert errors, f"no ERROR log on 401; got {captured}"
@@ -547,7 +546,8 @@ def _retry_state_with_exception(exc: BaseException) -> tenacity.RetryCallState:
     state = tenacity.RetryCallState(retry_object=None, fn=None, args=(), kwargs={})
     try:
         raise exc
-    except BaseException:
+    # Tenacity can record any supplied exception, including cancellation.
+    except BaseException:  # noqa: BLE001
         import sys
 
         state.set_exception(sys.exc_info())  # type: ignore[arg-type]

@@ -1,0 +1,8 @@
+id: file-lease-no-flock
+valid:
+  - 'os.replace(tmp_path, path)'
+  - 'import fcntl'
+invalid:
+  - 'fcntl.flock(fd, fcntl.LOCK_EX)'
+  - 'from fcntl import flock'
+  - 'from fcntl import flock as lock'

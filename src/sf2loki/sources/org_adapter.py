@@ -86,7 +86,8 @@ class OrgSource:
             return ""
         try:
             self._org_id = await self._org_id_provider()
-        except Exception:
+        # Org ID enrichment is optional; provider errors must not block event delivery.
+        except Exception:  # noqa: BLE001
             return ""
         return self._org_id
 
