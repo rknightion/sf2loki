@@ -126,9 +126,7 @@ def _is_transient(exc: BaseException) -> bool:
         return True
     # TCP resets / connection drops surface as bare OSError-family exceptions
     # with no botocore response shape at all.
-    if isinstance(exc, TimeoutError | ConnectionError | OSError):
-        return True
-    return False
+    return isinstance(exc, TimeoutError | ConnectionError | OSError)
 
 
 async def _retry_transient(attempt: Callable[[], Any]) -> Any:
@@ -203,7 +201,7 @@ class S3CheckpointStore:
 
     def _default_client_factory(self) -> AbstractAsyncContextManager[Any]:
         """Build the default aiobotocore S3 client (lazy import; needs ``sf2loki[s3]``)."""
-        from aiobotocore.session import get_session  # type: ignore[import-not-found]
+        from aiobotocore.session import get_session
 
         session = get_session()
         kwargs: dict[str, Any] = {}

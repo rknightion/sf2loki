@@ -56,11 +56,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-        with:
-          python-version: "3.15"
-          activate-environment: true
-          enable-cache: true
+        uses: rknightion/.github/.github/actions/setup-uv@bd1afed34c6e9f33f4d91b4ec90ba1ebbe6bc5b0 # v1.42.0
 
       - name: Set up just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
@@ -76,7 +72,7 @@ jobs:
       - name: Ruff format check
         run: just fmt-check
 
-      - name: Mypy (strict)
+      - name: ty typecheck
         run: just typecheck
 
       - name: Tests
@@ -130,11 +126,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-        with:
-          python-version: "3.15"
-          activate-environment: true
-          enable-cache: true
+        uses: rknightion/.github/.github/actions/setup-uv@bd1afed34c6e9f33f4d91b4ec90ba1ebbe6bc5b0 # v1.42.0
 
       - name: Set up just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0

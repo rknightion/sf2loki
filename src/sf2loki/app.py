@@ -556,7 +556,8 @@ def _parse_watermark_seconds(value: str) -> float:
     to "now" rather than raising, since it must never break checkpoint commit.
     """
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        # Do not widen parsing to accept Z as a date/time separator.
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()  # noqa: FURB162
     except ValueError:
         return datetime.now(UTC).timestamp()
 
@@ -1067,8 +1068,8 @@ class App:
             # The file store's close() is sync; the s3/gcs stores' close() is
             # async (closes the aiobotocore/gcloud-aio client session). Await the
             # coroutine forms — a bare call would construct-and-discard it, leaking
-            # the connector on every shutdown (getattr types it Any, so mypy can't
-            # see the missing await).
+            # the connector on every shutdown (the duck-typed hook hides the
+            # distinction from static type checking).
             if inspect.iscoroutinefunction(state_close):
 
                 async def _close_state() -> None:

@@ -88,7 +88,8 @@ async def _close_store(store: Any) -> None:
         result = close()
         if inspect.isawaitable(result):
             await result
-    except Exception:  # pragma: no cover - best-effort cleanup only
+    # Best-effort cleanup must not replace the operation's result or error.
+    except Exception:  # noqa: BLE001, S110
         pass
 
 

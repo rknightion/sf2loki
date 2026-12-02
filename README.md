@@ -729,14 +729,13 @@ see [`deploy/helm/README.md`](deploy/helm/README.md) and the
 
 ```bash
 just setup         # create the venv from the locked lockfile
-just check         # full daemon-free gate (ruff, mypy --strict, pytest, drift, Helm, dist)
+just check         # full daemon-free gate
 just gen           # regenerate every committed generated artifact
 just image         # build the container image (requires a Docker daemon)
 ```
 
-Python 3.15, `uv`-managed. Generated proto stubs are committed; CI fails on drift. Tooling: `uv`,
-`ruff`, `mypy --strict`, `pytest` + `pytest-asyncio`, `just`, Helm, kubeconform, and Docker for
-`just ci`.
+Python 3.15, managed by uv. `just check` runs the locked Ruff, ty, ast-grep and pytest checks,
+plus generated-artifact drift, Helm validation and a distribution check. `just ci` adds Docker.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and
 [SECURITY.md](SECURITY.md) for reporting vulnerabilities (privately, please).

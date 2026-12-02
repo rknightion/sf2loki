@@ -143,7 +143,10 @@ def _mock_list_files(
         event_type = et_match.group(1) if et_match else ""
         candidates = list(files_by_type.get(event_type, []))
         if since_match:
-            since_dt = datetime.fromisoformat(since_match.group(1).replace("Z", "+00:00"))
+            # Retain the existing rejection of Z as a date/time separator.
+            since_dt = datetime.fromisoformat(
+                since_match.group(1).replace("Z", "+00:00")  # noqa: FURB162
+            )
             candidates = [
                 f for f in candidates if _parse_created_for_test(f.created_date) >= since_dt
             ]
@@ -197,7 +200,9 @@ def _all_values(bodies: list[dict[str, object]]) -> list[list[object]]:
     """Flatten every (stream, values) row across all push bodies, in order sent."""
     out: list[list[object]] = []
     for body in bodies:
-        for stream in body["streams"]:  # type: ignore[index]
+        streams = body["streams"]
+        assert isinstance(streams, list)
+        for stream in streams:
             out.extend(stream["values"])
     return out
 

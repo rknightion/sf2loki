@@ -384,7 +384,8 @@ async def test_garbage_stored_watermark_falls_back_to_lookback(
     assert "None" not in q
     # The literal is ~now-2h, not garbage.
     wm = q.split(">= ")[1].split(" ")[0]
-    wm_dt = datetime.fromisoformat(wm.replace("Z", "+00:00"))
+    # Retain the existing rejection of Z as a date/time separator.
+    wm_dt = datetime.fromisoformat(wm.replace("Z", "+00:00"))  # noqa: FURB162
     expected = datetime.now(UTC) - timedelta(hours=2)
     assert abs((expected - wm_dt).total_seconds()) < 5
 

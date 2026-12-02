@@ -45,7 +45,8 @@ def to_soql_datetime_literal(value: str) -> str:
     literal than a crash on an unexpected format).
     """
     try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        # Do not widen parsing to accept Z as a date/time separator.
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
     except ValueError:
         return value
     if dt.tzinfo is None:

@@ -255,7 +255,8 @@ class PubSubSource:
         for attempt in range(1, _DISCOVERY_ATTEMPTS + 1):
             try:
                 return await self._topic_discoverer.list_event_stream_topics()
-            except Exception as exc:
+            # A discovery failure must not prevent the explicit subscriptions from starting.
+            except Exception as exc:  # noqa: BLE001
                 if attempt == _DISCOVERY_ATTEMPTS:
                     log.error(
                         "pubsub stream discovery failed; wildcard topics DROPPED for this pass "
@@ -387,7 +388,8 @@ class PubSubSource:
                         )
                         subscribed.add(topic)
                         spawn_topic(topic)
-                except Exception as exc:  # never kill the source from here
+                # Background discovery must not interrupt running subscriptions.
+                except Exception as exc:  # noqa: BLE001
                     log.warning(
                         "pubsub rediscovery pass failed; retrying at next interval",
                         error=repr(exc),
@@ -487,7 +489,8 @@ class PubSubSource:
                 if not position_loaded:
                     try:
                         stored = await state.load(f"pubsub:{topic}")
-                    except Exception as exc:
+                    # Retry any backend failure; never subscribe from a guessed position.
+                    except Exception as exc:  # noqa: BLE001
                         log.warning(
                             "pubsub checkpoint load failed; retrying",
                             topic=topic,
@@ -502,7 +505,8 @@ class PubSubSource:
                         try:
                             replay_id = base64.b64decode(stored)
                             preset = preset_for("CUSTOM")
-                        except Exception as exc:
+                        # Unusable stored positions fall back to the configured preset.
+                        except Exception as exc:  # noqa: BLE001
                             log.error(
                                 "pubsub stored replay id corrupt; falling back to the "
                                 "configured replay_preset",
@@ -577,7 +581,8 @@ class PubSubSource:
                     # Brief pause before reconnecting.
                     if await self._sleep_or_stop(stop, backoff):
                         return
-                except Exception as exc:
+                # A stream failure reconnects this topic without taking down siblings.
+                except Exception as exc:  # noqa: BLE001
                     stream_up.set(0)
                     if stop.is_set():
                         return

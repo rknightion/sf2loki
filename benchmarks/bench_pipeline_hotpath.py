@@ -24,12 +24,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 from sf2loki.app import Pipeline
 from sf2loki.config import LokiBatchConfig
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
+from sf2loki.state.base import CheckpointStore
 
 _N = 200_000
 
@@ -103,7 +105,7 @@ class _FloodSource:
     def __init__(self, entries: list[LogEntry]) -> None:
         self._entries = entries
 
-    async def events(self, state: object, stop: asyncio.Event) -> object:
+    async def events(self, state: CheckpointStore, stop: asyncio.Event) -> AsyncIterator[LogEntry]:
         for e in self._entries:
             yield e
 
@@ -120,8 +122,8 @@ async def _bench_pipeline(entries: list[LogEntry]) -> None:
     )
     pipe = Pipeline(
         sources=[_FloodSource(entries)],
-        sink=_NoopSink(),  # type: ignore[arg-type]
-        state=_FakeState(),  # type: ignore[arg-type]
+        sink=_NoopSink(),
+        state=_FakeState(),
         batch=batch,
         metrics=Metrics(),
     )
@@ -136,6 +138,9 @@ async def _bench_pipeline(entries: list[LogEntry]) -> None:
 
 class _FakeState:
     async def load(self, key: str) -> str | None:
+        return None
+
+    async def commit(self, key: str, value: str) -> None:
         return None
 
     async def commit_many(self, items: object) -> None:

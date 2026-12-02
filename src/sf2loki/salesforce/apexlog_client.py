@@ -12,9 +12,10 @@ off until the next poll instead of hammering an exhausted API budget.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Buffer, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import SupportsFloat, SupportsIndex, cast
 
 import httpx
 
@@ -51,7 +52,8 @@ def _as_int(value: object) -> int:
     if value is None:
         return 0
     try:
-        return int(float(value))  # type: ignore[arg-type]
+        # Attempt the conversion without changing which types float() accepts at runtime.
+        return int(float(cast("str | Buffer | SupportsFloat | SupportsIndex", value)))
     except TypeError, ValueError:
         return 0
 

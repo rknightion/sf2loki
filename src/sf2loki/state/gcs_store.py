@@ -81,9 +81,7 @@ def _is_transient(exc: BaseException) -> bool:
         return True
     # TCP resets / connection drops surface as bare OSError-family exceptions
     # with no aiohttp response shape at all.
-    if isinstance(exc, TimeoutError | ConnectionError | OSError):
-        return True
-    return False
+    return isinstance(exc, TimeoutError | ConnectionError | OSError)
 
 
 async def _retry_transient(attempt: Callable[[], Any]) -> Any:
@@ -158,7 +156,7 @@ class GcsCheckpointStore:
 
     def _default_client_factory(self) -> AbstractAsyncContextManager[Any]:
         """Build the default gcloud-aio-storage client (lazy import; needs ``sf2loki[gcs]``)."""
-        from gcloud.aio.storage import Storage  # type: ignore[import-not-found]
+        from gcloud.aio.storage import Storage
 
         kwargs: dict[str, Any] = {}
         if self._cfg.service_file is not None:

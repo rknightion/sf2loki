@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
-# Committed generated artifacts. `gen-check` hashes exactly these paths.
+# Committed generated artifacts. `gen-check` compares exactly these paths.
 generated := "src/sf2loki/salesforce/_generated src/sf2loki/sinks/loki/_generated config.example.yaml docs/config-reference.md deploy/helm/values.yaml"
 sf_gen := "src/sf2loki/salesforce/_generated"
 loki_gen := "src/sf2loki/sinks/loki/_generated"
@@ -17,40 +17,42 @@ setup:
 # format Python sources and this justfile in place
 [group('check')]
 fmt:
-    uv run ruff format .
-    uv run ruff check --fix .
+    uv run --locked ruff format .
+    uv run --locked ruff check --fix .
     just --fmt
 
 # verify formatting of Python sources and this justfile; never mutates
 [group('check')]
 [no-exit-message]
 fmt-check:
-    uv run ruff format --check .
+    uv run --locked ruff format --check .
     just --fmt --check
 
-# ruff lint over the repo, no autofix
+# lint Python and repo conventions, no autofix
 [group('check')]
 [no-exit-message]
 lint:
-    uv run ruff check --no-fix .
+    uv run --locked ruff check --no-fix .
+    uv run --locked ast-grep scan
 
-# mypy --strict over src/
+# Resolve optional backend types without installing extras into the normal test environment.
 [group('check')]
 [no-exit-message]
 typecheck:
-    uv run mypy src
+    uv run --locked --all-extras --isolated ty check --error-on-warning
 
 # run the test suite; `just test <expr>` narrows with pytest -k
 [group('check')]
 [no-exit-message]
 test filter="":
-    uv run pytest -q {{ if filter == "" { "" } else { "-k " + quote(filter) } }}
+    uv run --locked ast-grep test --skip-snapshot-tests
+    uv run --locked pytest -q {{ if filter == "" { "" } else { "-k " + quote(filter) } }}
 
-# run the test suite and write coverage.xml
+# run the same tests and write coverage.xml
 [group('check')]
 [no-exit-message]
 test-cov:
-    uv run pytest -q --cov=sf2loki --cov-report=xml
+    PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }--cov=sf2loki --cov-report=xml" just test
 
 # THE GATE — everything that needs no Docker daemon. Must be green before any commit.
 [group('check')]
@@ -65,22 +67,22 @@ ci: check image smoke
 proto:
     mkdir -p {{ sf_gen }} {{ loki_gen }}
     touch {{ sf_gen }}/__init__.py {{ loki_gen }}/__init__.py
-    uv run python -m grpc_tools.protoc -Iproto --python_out={{ sf_gen }} --grpc_python_out={{ sf_gen }} proto/pubsub_api.proto
-    uv run python -m grpc_tools.protoc -Iproto --python_out={{ loki_gen }} proto/loki_push.proto
+    uv run --locked python -m grpc_tools.protoc -Iproto --python_out={{ sf_gen }} --grpc_python_out={{ sf_gen }} proto/pubsub_api.proto
+    uv run --locked python -m grpc_tools.protoc -Iproto --python_out={{ loki_gen }} proto/loki_push.proto
     sed -i.bak 's/^import pubsub_api_pb2/from . import pubsub_api_pb2/' {{ sf_gen }}/pubsub_api_pb2_grpc.py
     rm -f {{ sf_gen }}/*.bak
 
 # regenerate config.example.yaml, docs/config-reference.md and the Helm values block
 [group('gen')]
 gen-config:
-    uv run python -m sf2loki config example > config.example.yaml
-    uv run python -m sf2loki config reference > docs/config-reference.md
-    uv run python scripts/gen_helm_values.py
+    uv run --locked python -m sf2loki config example > config.example.yaml
+    uv run --locked python -m sf2loki config reference > docs/config-reference.md
+    uv run --locked python scripts/gen_helm_values.py
 
 # regenerate ONLY the Helm chart's generated config block (subset of gen-config)
 [group('gen')]
 gen-helm-values:
-    uv run python scripts/gen_helm_values.py
+    uv run --locked python scripts/gen_helm_values.py
 
 # regenerate every committed generated artifact (idempotent)
 [group('gen')]
@@ -91,14 +93,21 @@ gen: proto gen-config
 [script('bash')]
 gen-check:
     set -euo pipefail
-    before="$(git ls-files -z -- {{ generated }} | xargs -0 git hash-object)"
-    just gen
-    after="$(git ls-files -z -- {{ generated }} | xargs -0 git hash-object)"
-    if [[ "$before" != "$after" ]]; then
-        echo "generated artifacts are stale - run 'just gen' and commit the result" >&2
-        git status --short -- {{ generated }} >&2
-        exit 1
-    fi
+    scratch="$(mktemp -d)"
+    trap 'rm -rf "$scratch"' EXIT
+    mkdir -p "$scratch"/{docs,deploy/helm,scripts,"$(dirname {{ sf_gen }})","$(dirname {{ loki_gen }})"}
+    cp -R proto "$scratch/proto"
+    cp -R {{ sf_gen }} "$scratch/{{ sf_gen }}"
+    cp -R {{ loki_gen }} "$scratch/{{ loki_gen }}"
+    cp deploy/helm/values.yaml "$scratch/deploy/helm/values.yaml"
+    cp scripts/gen_helm_values.py "$scratch/scripts/gen_helm_values.py"
+    UV_PROJECT="$PWD" PYTHONDONTWRITEBYTECODE=1 just --justfile "$PWD/justfile" --working-directory "$scratch" gen
+    for path in {{ generated }}; do
+        if ! diff -qr "$path" "$scratch/$path" >/dev/null; then
+            echo "$path has stale generated artifacts - run 'just gen' and commit the result" >&2
+            exit 1
+        fi
+    done
     echo "generated artifacts are up to date"
 
 # assert the Helm chart rejects replicaCount>1 unless active-passive HA is enabled
@@ -138,10 +147,15 @@ helm-lint: helm-render-guard
 build:
     uv build --out-dir dist
 
-# build the distribution and assert its contents (stubs present, tests/docs/scratch absent)
+# build in scratch and assert dist contents (stubs present, tests/docs/scratch absent)
 [group('build')]
-dist-check: build
-    uv run --no-project python scripts/check_dist.py dist
+[script('bash')]
+dist-check:
+    set -euo pipefail
+    scratch="$(mktemp -d)"
+    trap 'rm -rf "$scratch"' EXIT
+    uv build --out-dir "$scratch"
+    uv run --no-project python scripts/check_dist.py "$scratch"
 
 # build the container image locally (requires a Docker daemon)
 [group('build')]
@@ -171,10 +185,10 @@ activity *args="--env-file .env.dev":
     uv run python scripts/generate_activity.py "$@"
 
 # delete build output and tool caches (all reproducible by `just setup` / `just build`)
-[confirm('Delete dist/, .venv/ and the ruff/mypy/pytest caches?')]
+[confirm('Delete dist/, .venv/ and the Ruff and pytest caches?')]
 [group('build')]
 clean:
-    rm -rf dist .venv .ruff_cache .mypy_cache .pytest_cache
+    rm -rf dist .venv .ruff_cache .pytest_cache
 
 # GitHub issues and the rknightion Project; maintainers only (needs the tracker tools and credentials)
 [group('tracker')]

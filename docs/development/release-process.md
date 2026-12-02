@@ -11,6 +11,7 @@ bump or tag step.
 2. The release PR updates:
    - `CHANGELOG.md`
    - `pyproject.toml` (version bump)
+   - `uv.lock` (matching project version so locked CI can run)
    - `.release-please-manifest.json` (current released version)
 3. **Merging the release PR** creates a Git tag (format `vX.Y.Z` — `include-v-in-tag: true`) and a
    GitHub Release.
