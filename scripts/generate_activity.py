@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Synthetic Salesforce activity generator — makes a dev org look busy and real.
 
 Drives constant, low-level, randomised activity through the Salesforce REST API

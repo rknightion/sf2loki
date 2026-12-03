@@ -15,7 +15,7 @@ Two measurements:
    NOT remove (json.dumps in the source, asyncio scheduling), which is the
    honest real-world signal for deciding whether items 3/4 are worth chasing.
 
-Run: ``uv run python benchmarks/bench_pipeline_hotpath.py``
+Run: ``uv run --locked python benchmarks/bench_pipeline_hotpath.py``
 Not a pytest test (no assertions; it prints timings) — kept out of the gate.
 """
 

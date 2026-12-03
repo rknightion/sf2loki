@@ -171,18 +171,18 @@ smoke tag="sf2loki:dev":
 # run the service in the foreground until interrupted (long-running; needs a config file)
 [group('dev')]
 run config="config.yaml":
-    uv run python -m sf2loki --config {{ config }}
+    uv run --locked python -m sf2loki --config {{ config }}
 
 # run the saturated-pipeline hot-path benchmark (prints timings; not in the gate)
 [group('dev')]
 bench:
-    uv run python benchmarks/bench_pipeline_hotpath.py
+    uv run --locked python benchmarks/bench_pipeline_hotpath.py
 
 # drive synthetic activity through a live Salesforce DEV org (long-running; needs .env.dev)
 [confirm('This writes to (and with --cleanup deletes from) a live Salesforce org. Continue?')]
 [group('dev')]
 activity *args="--env-file .env.dev":
-    uv run python scripts/generate_activity.py "$@"
+    uv run --locked python scripts/generate_activity.py "$@"
 
 # delete build output and tool caches (all reproducible by `just setup` / `just build`)
 [confirm('Delete dist/, .venv/ and the Ruff and pytest caches?')]
