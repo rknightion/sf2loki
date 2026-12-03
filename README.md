@@ -269,16 +269,17 @@ generated reference (every key, type, default, and description).
 
 Both `config.example.yaml` and `docs/config-reference.md` are **generated from the Pydantic config
 schema** — do not hand-edit them. Regenerate after changing config models with `just gen-config`, or
-run `just gen` for every committed generated artifact (or `sf2loki config example` / `sf2loki config
-reference` directly). CI fails the build if either file drifts from the schema.
+run `just gen` for every committed generated artifact. The
+[CLI reference](docs/reference/cli.md#sf2loki-config-examplereferenceschema) shows how to print either
+file without regenerating it. CI fails the build if either file drifts from the schema.
 
 ```bash
 # run locally against a config file
-uv run python -m sf2loki --config config.example.yaml
+uv run --locked python -m sf2loki --config config.example.yaml
 
 # validate config + wiring (secrets, label allowlist, source-overlap guard) without
 # any network calls — exits 0 (ok) or 1 (invalid)
-uv run python -m sf2loki --config config.example.yaml --check
+uv run --locked python -m sf2loki --config config.example.yaml --check
 ```
 
 > Note: `config.example.yaml` is a **template** — it references `${ENV}` placeholders (e.g.

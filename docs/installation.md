@@ -97,7 +97,7 @@ git clone https://github.com/rknightion/sf2loki.git
 cd sf2loki
 just setup         # uv sync --locked — create the venv from the lockfile
 just check         # full daemon-free gate
-uv run python -m sf2loki --config config.example.yaml --check
+uv run --locked python -m sf2loki --config config.example.yaml --check
 ```
 
 `just setup` is a thin wrapper over `uv sync --locked`; use `uv sync --locked` directly if you don't
@@ -128,7 +128,7 @@ Validate the whole thing offline with `--check` (secrets resolve, Loki labels ar
 don't overlap — no network calls):
 
 ```bash
-uv run python -m sf2loki --config config.yaml --check
+uv run --locked python -m sf2loki --config config.yaml --check
 ```
 
 See [Configuration](configuration/index.md) for the full settings guide and

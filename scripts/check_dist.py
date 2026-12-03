@@ -5,7 +5,7 @@ deploy / docs / dev scratch) would produce a broken or bloated PyPI release that
 only surfaces after publish. This check runs in CI against freshly built
 artifacts so such a regression fails the gate instead.
 
-Usage: python scripts/check_dist.py <dist-dir>   (default: dist)
+Usage: uv run --locked python scripts/check_dist.py <dist-dir>   (default: dist)
 """
 
 from __future__ import annotations

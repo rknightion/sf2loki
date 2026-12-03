@@ -1,8 +1,9 @@
 # CLI Reference
 
-The `sf2loki` executable (also runnable as `python -m sf2loki`) has one top-level command that
-runs the daemon, plus subcommands for setup, preflight, and operations. All subcommands accept
-`--config PATH` (default: env vars + built-in defaults, no file).
+The `sf2loki` executable has one top-level command that runs the daemon, plus subcommands for
+setup, preflight, and operations. From a source checkout, use `uv run --locked python -m sf2loki`
+in place of the installed executable. All subcommands accept `--config PATH` (default: env vars +
+built-in defaults, no file).
 
 ```console
 $ sf2loki --help
