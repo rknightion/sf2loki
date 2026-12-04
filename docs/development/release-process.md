@@ -15,17 +15,11 @@ bump or tag step.
    - `.release-please-manifest.json` (current released version)
 3. **Merging the release PR** creates a Git tag (format `vX.Y.Z` — `include-v-in-tag: true`) and a
    GitHub Release.
-4. Two follow-on jobs are gated on `release_created` so only one publish path runs per push:
-   - **`docker-release`** (release only) — builds, signs, and publishes the multi-arch container
-     image to `ghcr.io/rknightion/sf2loki` with the new semver tag plus `:latest`, via the local
-     reusable `publish.yml` workflow.
-   - **`pypi-release`** (release only) — builds an sdist + wheel with `uv build`, verifies dist
-     contents, and publishes to PyPI via **Trusted Publishing (OIDC)** — no stored token; the
-     publisher is registered on PyPI for this repo, the `release-please.yml` workflow, and the
-     `pypi` GitHub environment.
-   - An ordinary push to `main` that doesn't trigger a release instead publishes a rolling `:main`
-     edge image (see [Installation](../installation.md#docker-docker-compose)) — no PyPI publish
-     happens for edge pushes.
+4. A release (`release_created`) then runs **`docker-release`**, which builds, signs and publishes
+   the multi-arch container image to `ghcr.io/rknightion/sf2loki` with the new semver tag plus
+   `:latest`, through the local reusable `publish.yml` workflow. An ordinary push to `main` that
+   doesn't trigger a release publishes a rolling `:main` edge image instead (see
+   [Installation](../installation.md#docker-docker-compose)). Nothing is published to PyPI.
 
 5. **Release candidates are automatic.** Every push to `main` that passes `ci-success` also cuts a
    `vX.Y.Z-rc.N` prerelease via `auto-rc.yml`, where `X.Y.Z` is the version release-please is
@@ -73,5 +67,5 @@ release PR by hand from the Actions tab without waiting for the next push to `ma
 - Configuration lives in `release-please-config.json`; the manifest tracking the current released
   version is `.release-please-manifest.json`. Avoid hand-editing either — let the release-please
   flow keep tags, the manifest, and the changelog consistent.
-- See [Security](../security.md) for how release artifacts (container image, PyPI package) relate
+- See [Security](../security.md) for how release artifacts (container image) relate
   to the project's supported-versions policy.
