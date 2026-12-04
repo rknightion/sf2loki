@@ -36,12 +36,15 @@ FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e
 # installer and its independently vendored dependency copies from the image.
 RUN python -m pip uninstall --yes pip
 
-# Pick up Debian security fixes not in the pinned base: zlib1g (CVE-2026-85091)
-# and libzstd1 (CVE-2026-124851). Require the fixed libzstd1 version or newer.
-# Drop this once a newer base digest carries both fixes.
+# Pick up Debian security fixes not in the pinned base: zlib1g (CVE-2026-85091),
+# libzstd1 (CVE-2026-124851) and OpenSSL (CVE-2026-107494, CVE-2026-124709).
+# Require the fixed libzstd1 and libssl3t64 versions or newer.
+# Drop this once a newer base digest carries all of these fixes.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends --only-upgrade zlib1g libzstd1 \
+       openssl libssl3t64 openssl-provider-legacy \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge 1.5.7+dfsg-1+deb13u1 \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge 3.5.10-1~deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Injected by the shared container-publish pipeline (release tag or short SHA).
