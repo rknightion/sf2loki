@@ -14,9 +14,10 @@ import grpc.aio
 import pytest
 import structlog.testing
 
+from sf2loki.app import Pipeline, _drain_with_grace
 from sf2loki.auth.jwt_auth import AccessToken
-from sf2loki.config import PubSubConfig
-from sf2loki.model import CheckpointToken, LogEntry
+from sf2loki.config import LokiBatchConfig, PubSubConfig
+from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce._generated import pubsub_api_pb2 as pb
 from sf2loki.salesforce._generated import pubsub_api_pb2_grpc as pb_grpc
@@ -593,6 +594,126 @@ async def test_stop_event_causes_prompt_return() -> None:
 
     await asyncio.wait_for(consume(), timeout=5.0)
     assert count >= 3
+
+
+@pytest.mark.asyncio
+async def test_quiet_topics_drain_and_commit_without_waiting_for_keepalive() -> None:
+    topics = [TOPIC, "/event/QuietA", "/event/QuietB", "/event/QuietC"]
+    stop = asyncio.Event()
+    receiving = {topic: asyncio.Event() for topic in topics}
+    closed: set[str] = set()
+    silent = asyncio.Event()  # Never set, including after stop.
+    state = FakeCheckpointStore()
+    key = f"pubsub:{TOPIC}"
+    pushed: list[bytes] = []
+
+    class SilentClient:
+        async def subscribe(
+            self, topic: str, **_options: object
+        ) -> AsyncIterator[DecodedEvent | KeepaliveEvent]:
+            try:
+                if topic == TOPIC:
+                    yield make_event(replay_id=REPLAY_ID_1)
+                    yield make_event(replay_id=REPLAY_ID_2)
+                    yield KeepaliveEvent(topic=topic, latest_replay_id=b"later")
+                receiving[topic].set()
+                await silent.wait()
+            finally:
+                closed.add(topic)
+
+    class RecordingSink:
+        async def push(self, batch: Batch) -> None:
+            assert stop.is_set(), "the batch should flush on shutdown"
+            assert await state.load(key) is None, "checkpoint advanced before push"
+            pushed.extend(base64.b64decode(entry.checkpoint.value) for entry in batch.entries)
+
+        async def aclose(self) -> None:
+            pass
+
+    metrics = Metrics()
+    source = PubSubSource(make_cfg(topics=topics), SilentClient(), sm_fields=[], metrics=metrics)
+    pipeline = Pipeline(
+        sources=[source],
+        sink=RecordingSink(),
+        state=state,
+        batch=LokiBatchConfig(max_entries=100, flush_interval=timedelta(hours=1)),
+        metrics=metrics,
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            run = tasks.create_task(pipeline.run(stop))
+            tasks.create_task(_drain_with_grace(run, stop, grace=1.0))
+            for ready in receiving.values():
+                await ready.wait()
+            stop.set()
+
+    assert not any("did not drain" in log["event"] for log in logs), logs
+    assert not run.cancelled(), "the pipeline must finish without force-cancellation"
+    assert closed == set(topics)
+    assert pushed == [REPLAY_ID_1, REPLAY_ID_2]
+    assert await state.load(key) == base64.b64encode(b"later").decode("ascii")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge_max_bytes", [0, 1], ids=["count-bound", "byte-bound"])
+@pytest.mark.parametrize("graceful", [True, False], ids=["stop-and-drain", "close"])
+async def test_stop_or_close_with_full_bridge(bridge_max_bytes: int, graceful: bool) -> None:
+    stop = asyncio.Event()
+    full = asyncio.Event()
+    receive_tail = asyncio.Event()
+    tail_ready = asyncio.Event()
+    closed = asyncio.Event()
+    unexpected_read = asyncio.Event()
+
+    class BufferedClient:
+        async def subscribe(self, topic: str, **_options: object) -> AsyncIterator[DecodedEvent]:
+            try:
+                yield make_event(topic, b"first")
+                yield make_event(topic, b"second")
+                # The second entry has crossed the producer side of the bridge.
+                # The test still holds the consumer at its first yield.
+                full.set()
+                await receive_tail.wait()
+                # Make the pending receive and stop ready in the same turn.
+                stop.set()
+                tail_ready.set()
+                yield make_event(topic, b"third")
+                unexpected_read.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    src = PubSubSource(
+        make_cfg(),
+        BufferedClient(),
+        sm_fields=[],
+        queue_maxsize=1,
+        bridge_max_bytes=bridge_max_bytes,
+    )
+    other_tasks = asyncio.all_tasks()
+    async with asyncio.timeout(5):
+        entries = src.events(FakeCheckpointStore(), stop)
+        try:
+            first = await anext(entries)
+            await full.wait()
+            if graceful:
+                receive_tail.set()
+                await tail_ready.wait()
+                drained = [first, *[entry async for entry in entries]]
+                assert [base64.b64decode(e.checkpoint.value) for e in drained] == [
+                    b"first",
+                    b"second",
+                    b"third",
+                ]
+        finally:
+            # With no drain, this must cancel and join the pending receive
+            # even though the sentinel cannot fit in the bridge queue.
+            await entries.aclose()
+
+    assert closed.is_set()
+    assert not unexpected_read.is_set()
+    assert not (asyncio.all_tasks() - other_tasks), "shutdown left pending tasks"
 
 
 # ---------------------------------------------------------------------------
