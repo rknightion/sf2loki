@@ -316,6 +316,12 @@ class Metrics:
                 description="Loki entries dropped as undeliverable (permanent errors), per reason",
             )
         )
+        self.pipeline_entries_abandoned = _Counter(
+            meter.create_counter(
+                "sf2loki_pipeline_entries_abandoned",
+                description="Log entries abandoned during shutdown and left for replay",
+            )
+        )
         self.loki_push_duration = _Histogram(
             meter.create_histogram(
                 "sf2loki_loki_push_duration_seconds",
