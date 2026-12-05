@@ -30,7 +30,8 @@ resetting the cap. It rolls over at 00:00 UTC. sf2loki logs a WARNING at 80% and
   (`/healthz`) stays green because a restart wouldn't help. `egress_paused` = 1.
 - **`drop` (lossy, counted).** Keep running and discard the over-budget batches. Checkpoints still
   advance (the data is deliberately gone, never retried), and every dropped entry is counted in
-  `loki_entries_dropped{reason="budget"}`. Readiness is not degraded — dropping is the configured
+  [`sf2loki_loki_entries_dropped`](../observability/metrics.md#instruments) with `reason="budget"`,
+  broken down by stream identity. Readiness is not degraded because dropping is the configured
   steady state.
 
 ```yaml
@@ -70,8 +71,15 @@ A common setup: sample the noisy types down to a sensible baseline, then put a `
 behind everything as a backstop so a traffic spike delays rather than overspends. Rate caps sit
 underneath both, pacing the push so you never burst past a per-second ceiling. Metrics to watch:
 `egress_budget_used_bytes`, `egress_paused`, `entries_sampled_out`,
-`loki_entries_dropped{reason="budget"}`. See [Metrics Reference](../observability/metrics.md) for
+`sf2loki_loki_entries_dropped` filtered to `reason="budget"`. See [Metrics Reference](../observability/metrics.md) for
 the full instrument list.
+
+## Historical backfills
+
+`sink.loki.egress` limits only the running daemon. A one-shot backfill is neither capped by
+its rate limits nor counted against its daily byte budget, even if both write to the same Loki
+tenant. Use [`backfill --dry-run`](../reference/cli.md#preview-a-historical-window) to size a
+window before pushing.
 
 ## Cardinality is the other cost
 

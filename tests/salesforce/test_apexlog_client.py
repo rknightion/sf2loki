@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -11,13 +14,15 @@ import pytest
 import respx
 
 from sf2loki.auth.jwt_auth import AccessToken
-from sf2loki.config import SalesforceConfig
+from sf2loki.config import ApexLogConfig, SalesforceConfig
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.apexlog_client import (
     ApexLogClient,
     ApexLogError,
     ApexLogThrottledError,
 )
+from sf2loki.sources.apexlog_source import ApexLogSource
+from sf2loki.state.file_store import FileCheckpointStore
 
 INSTANCE = "https://x.my.salesforce.com"
 TOOLING_QUERY = f"{INSTANCE}/services/data/v60.0/tooling/query"
@@ -131,6 +136,82 @@ async def test_list_logs_preserves_valid_cursor_and_order(cursor: str) -> None:
         f"(StartTime = 2026-07-02T00:00:00.000Z AND Id > '{cursor}')) "
         "ORDER BY StartTime ASC, Id ASC LIMIT 200"
     ) in q
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_logs_since_id_combines_with_username_filter() -> None:
+    route = respx.get(TOOLING_QUERY).mock(
+        return_value=httpx.Response(200, json={"records": [], "done": True})
+    )
+    cursor = "07L00000000000AEAQ"
+    username = "reader@example.invalid"
+    async with httpx.AsyncClient() as client:
+        c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
+        await c.list_logs(
+            since="2026-07-02T00:00:00.000+0000", users=[username], page_size=200, since_id=cursor
+        )
+
+    q = route.calls[0].request.url.params["q"]
+    literal = "2026-07-02T00:00:00.000Z"
+    assert (
+        f"WHERE (StartTime > {literal} OR (StartTime = {literal} AND Id > '{cursor}')) "
+        f"AND LogUser.Username IN ('{username}') ORDER BY StartTime ASC, Id ASC LIMIT 200"
+    ) in q
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_source_drains_tied_pages_through_tooling_api(tmp_path: Path) -> None:
+    page_size = 200
+    tie = "2026-07-02T08:33:23.000+0000"
+    literal = "2026-07-02T08:33:23.000Z"
+    ids = [f"07L{i:012d}" for i in range(page_size + 1)]
+    state = FileCheckpointStore(tmp_path / "state.json")
+    await state.commit("apexlog", json.dumps({"last_ts": tie, "ids": []}))
+    ordered_limit = f"ORDER BY StartTime ASC, Id ASC LIMIT {page_size}"
+    resume = re.compile(
+        rf"\(StartTime > {re.escape(literal)} OR \(StartTime = {re.escape(literal)} "
+        rf"AND Id > '([A-Za-z0-9]{{15}})'\)\) {ordered_limit}"
+    )
+    pages: list[int] = []
+
+    def list_page(request: httpx.Request) -> httpx.Response:
+        clause = request.url.params["q"].partition(" WHERE ")[2]
+        if not pages:
+            assert clause.startswith(f"StartTime >= {literal} ORDER BY ")
+        match = resume.fullmatch(clause)
+        # Only a strict, ordered cursor unlocks the next slice. Otherwise the
+        # tied first page repeats and the source stops without draining it.
+        page = ([log_id for log_id in ids if log_id > match[1]] if match else ids)[:page_size]
+        pages.append(len(page))
+        return httpx.Response(
+            200,
+            json={
+                "records": [_log_record(log_id) | {"StartTime": tie} for log_id in page],
+                "done": True,
+            },
+        )
+
+    def download_body(request: httpx.Request) -> httpx.Response:
+        log_id = request.url.path.split("/")[-2]
+        assert log_id in ids
+        return httpx.Response(200, text=f"DEBUG|{log_id}")
+
+    respx.get(TOOLING_QUERY).mock(side_effect=list_page)
+    body_url = re.escape(f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/")
+    respx.get(url__regex=rf"^{body_url}[A-Za-z0-9]{{15}}/Body$").mock(side_effect=download_body)
+    async with httpx.AsyncClient() as client:
+        apexlog = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
+        source = ApexLogSource(ApexLogConfig(enabled=True), apexlog, sm_fields=[], poll_once=True)
+        entries = [entry async for entry in source.events(state, asyncio.Event())]
+
+    assert [entry.structured_metadata["Id"] for entry in entries] == ids
+    assert [entry.line for entry in entries] == [f"DEBUG|{log_id}" for log_id in ids]
+    assert pages == [page_size, 1]
+    checkpoint = json.loads(entries[-1].checkpoint.value)
+    assert checkpoint["last_ts"] == tie
+    assert checkpoint["ids"][-1] == ids[-1]
 
 
 @pytest.mark.asyncio

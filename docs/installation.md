@@ -14,7 +14,7 @@ tests and ships on.
 | --- | --- | --- |
 | **Run the daemon** (recommended) | `docker pull ghcr.io/rknightion/sf2loki:latest` | The long-running service. Multi-arch image, non-root, slim. |
 | **CLI / setup tooling** | `docker run --rm ghcr.io/rknightion/sf2loki:latest --help` | The image entrypoint *is* the CLI, so `--check`, `doctor`, `backfill` and `config` run straight out of it - handy during Salesforce app setup before any infra exists. |
-| **As a library / from source** | `git clone` then `uv sync --locked` | See [From source (uv)](#from-source-uv). Optional `s3`, `gcs` and `k8s` extras for the non-default checkpoint stores and the Kubernetes-Lease coordinator, installed with `uv sync --extra <name>`. |
+| **As a library / from source** | `git clone` then `uv sync --locked` | See [From source (uv)](#from-source-uv). Optional `s3`, `gcs`, `azure` and `k8s` extras for the non-default checkpoint stores and the Kubernetes-Lease coordinator, installed with `uv sync --extra <name>`. |
 
 ```bash
 docker run --rm ghcr.io/rknightion/sf2loki:latest --version
@@ -32,10 +32,10 @@ The container is the right target for the always-on ingestion daemon and for the
 surfaces (`doctor`, `--check`, `backfill`) you run by hand around setup and troubleshooting.
 
 !!! warning "The published image carries no optional extras"
-    The image build runs a plain `uv sync`, which installs no optional dependency, so the S3 and
-    GCS checkpoint stores and the Kubernetes-Lease coordinator are **not** usable from
-    `ghcr.io/rknightion/sf2loki` as published. Use a source checkout with `uv sync --extra s3`
-    (or `gcs`, `k8s`), or build a derived image that adds the extra you need.
+    The image build installs no optional dependencies. Remote checkpoint stores and the
+    Kubernetes Lease coordinator are not usable from `ghcr.io/rknightion/sf2loki` as published.
+    Use a source checkout with `uv sync --extra <name>`, or build a derived image that includes
+    the extras you need.
 
 ## Docker / docker-compose
 

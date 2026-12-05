@@ -51,7 +51,7 @@ coordinate:
 
 ### `k8s_lease` — Kubernetes `coordination.k8s.io/v1` Lease
 
-No shared volume needed; requires the `sf2loki[k8s]` extra.
+Requires the `sf2loki[k8s]` extra. No shared volume is needed for the Lease itself.
 
 ```yaml
 coordinate:
@@ -66,8 +66,8 @@ coordinate:
 ```
 
 - Optimistic concurrency uses the Lease's `resourceVersion`: a lost update returns HTTP
-  409, which *is* the race signal, so — unlike `file_lease` — there's no
-  pause-then-verify step needed.
+  409, so no extra read is needed to decide who won. Before starting the pipeline,
+  sf2loki checks that the write response confirms its holder and epoch.
 - **No NTP concern.** Staleness is judged by each replica's own **observedTime**
   (the same pattern as client-go's `leaderelection`): a replica tracks, on its own
   monotonic clock, how long it's been since it last saw the Lease's `resourceVersion`
@@ -88,8 +88,10 @@ shared** so the standby resumes exactly where the leader left off:
 
 - `file_lease` — mount the same NFS/EFS export (or shared volume) on both hosts and use
   `state.store: file` pointed at it.
-- `k8s_lease` — use `state.store: s3` or `gcs` (no shared volume available/needed on
-  Kubernetes).
+- `k8s_lease` - prefer `state.store: s3`, `gcs` or `azure`, which need no shared volume. With
+  `state.store: file`, all replicas must mount the same writable checkpoint file. A
+  pod-local volume such as `emptyDir` does not work for failover. `sf2loki doctor`
+  names this pairing but cannot verify that replicas share the mount.
 
 See [State & Checkpoints](state.md) for backend detail and
 [migration steps](state.md#migrating-state-backends) when moving to a shared store.
@@ -108,10 +110,12 @@ a bounded re-ingest after the new leader resumes. Semantics throughout are
 **at-least-once**: expect duplicate log lines around a takeover (Loki's per-stream
 reject window dedupes exact duplicates), never gaps.
 
-With `file_lease` and `state.store: file`, the store re-reads the **checkpoint
-file** at commit time, bypassing its cache. It rejects a leader whose lease epoch is
-older than the epoch last committed to the file, even if that leader has not yet
-noticed it lost the lease. S3 and GCS use their own conditional writes instead.
+Both lease coordinators advance an epoch on each successful election. For
+`k8s_lease` it is recorded in `spec.leaseTransitions`; renewals never advance it.
+At commit time, the file checkpoint store reads the checkpoint document from disk
+and rejects a writer whose epoch is older than the one already committed. This
+catches a stale leader before its next lease check. This check is not a distributed
+compare-and-swap; object stores use ETag or generation preconditions instead.
 
 A fenced commit moves the replica to standby without exiting. The leader gauge drops
 to `0` and `/readyz` reports `503 standby`, even if the coordinator has not yet seen
@@ -140,6 +144,27 @@ sf2loki --config config.yaml state set __fence_epoch__ N --force
 `--force` does not check that the replicas are stopped. Do not guess a value or reset
 the epoch to zero. If the full checkpoint document is corrupt, restore it from a
 known-good backup instead; this command cannot repair invalid JSON.
+
+### Kubernetes Lease recovery with file checkpoints
+
+Stop all replicas before upgrading this pairing from a version that does not
+write `leaseTransitions`, or before repairing the Lease or state file. Do not use
+one Lease for different deployments or let another controller write it.
+
+For a **new** deployment, provision an unheld Lease (`coordination.k8s.io/v1`) in
+advance, with the configured name and namespace and `spec.leaseTransitions: 0`.
+Leave the holder and renewal time unset. sf2loki refuses to create a missing Lease
+when using file checkpoints: even an empty state file cannot prove that no one
+acquired the old Lease before it disappeared.
+
+For an **existing** deployment, back up the checkpoint document and Lease. Preserve
+`__fence_epoch__` in the checkpoint file. If the Lease is missing or its counter is
+behind that epoch, restore the Lease or have an administrator seed an unheld Lease
+with a verified counter at least as high as the durable checkpoint epoch and the last
+known Lease epoch. If the state document cannot be read, restore its access or
+restore a verified backup before starting replicas. Do not delete the fence key or
+reset the counter to zero to unblock startup. See the
+[HA checkpoint repair runbook](state.md#repairing-checkpoints-in-an-ha-pair).
 
 ## Observability
 

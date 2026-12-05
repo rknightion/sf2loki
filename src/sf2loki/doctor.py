@@ -6,9 +6,8 @@ Loki write path, and the state directory — and prints a PASS/WARN/FAIL table
 so first-run problems surface in one command instead of one at a time at
 runtime.
 
-Sequencing: each check after ``config`` assumes the ones before it succeeded
-(a check that needs an access token is SKIPped when ``auth`` failed, etc.) —
-see :func:`run_doctor` for the exact dependency graph.
+All checks need valid config. An auth failure skips only that org's
+Salesforce probes; independent local and deployment checks still run.
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ import importlib.util
 import json
 import os
 import stat
+import sys
 import tempfile
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 import httpx
 
-from sf2loki.app import App, build_static_labels
+from sf2loki.app import App, build_static_labels, deployment_static_labels
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
@@ -39,8 +39,10 @@ from sf2loki.config import (
     FileLeaseConfig,
     FileStateConfig,
     K8sLeaseConfig,
+    OrgConfig,
     PubSubConfig,
     SalesforceConfig,
+    SourcesConfig,
     StateConfig,
     TransformRule,
     as_single_org_view,
@@ -70,7 +72,7 @@ from sf2loki.transforms import unsalted_hash_warnings
 # coupling to App's internals beyond the App.build() call itself.
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
 
-# Probe object suffix for the "state" check (s3/gcs backends) — appended to
+# Probe object suffix for the "state" check (remote backends) — appended to
 # the real key/object name so the probe lives at a doctor-namespaced
 # location in the SAME bucket, never the real checkpoint object.
 _STATE_OBJECT_PROBE_SUFFIX = ".sf2loki-doctor-probe"
@@ -89,6 +91,7 @@ class CheckResult:
     name: str
     status: CheckStatus
     detail: str
+    org: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -107,8 +110,15 @@ async def _check_config(config_path: Path | None) -> tuple[Config | None, CheckR
     except ConfigError as exc:
         return None, CheckResult("config", "FAIL", str(exc))
 
+    # Validate the wiring without starting the periodic OTLP exporter. The
+    # original config stays intact for the one explicit telemetry probe.
+    wiring_cfg = cfg
+    if cfg.service.telemetry.enabled:
+        telemetry = cfg.service.telemetry.model_copy(update={"enabled": False})
+        service = cfg.service.model_copy(update={"telemetry": telemetry})
+        wiring_cfg = cfg.model_copy(update={"service": service})
     try:
-        app = App.build(cfg)
+        app = App.build(wiring_cfg)
     # Wiring failures belong to the config report, not an escaped exception.
     except Exception as exc:  # noqa: BLE001
         return None, CheckResult("config", "FAIL", str(exc))
@@ -362,12 +372,10 @@ async def _check_traceflags(
 # ---------------------------------------------------------------------------
 
 
-def _emits_structured_metadata(cfg: Config) -> bool:
-    """Whether the selected config can send entries with structured metadata."""
-    sources = cfg.sources
+def _sources_emit_structured_metadata(sources: SourcesConfig) -> bool:
+    """Whether these source settings can send entries with structured metadata."""
     return (
-        bool(cfg.sink.loki.structured_metadata_fields)
-        or any(t.structured_metadata_fields for t in sources.eventlogfile.event_types)
+        any(t.structured_metadata_fields for t in sources.eventlogfile.event_types)
         # The shared shaper always adds level. ApexLog adds its own metadata too.
         or sources.pubsub.enabled
         or sources.eventlog_objects.enabled
@@ -396,25 +404,19 @@ async def _loki_rejection(sink: LokiSink, entry: LogEntry, exc: PermanentSinkErr
     )
 
 
-async def _check_loki(cfg: Config, sf: SalesforceConfig, org_id: str | None) -> CheckResult:
+async def _check_loki(
+    cfg: Config, labels: dict[str, str], *, include_metadata: bool
+) -> CheckResult:
     """Push a synthetic line using deployment labels and, if needed, sample metadata."""
     loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
     try:
         sink = LokiSink(cfg.sink.loki, loki_http, metrics=Metrics())
-        labels = build_static_labels(
-            environment=sf.environment,
-            org_id=org_id or sf.org_id or "",
-            operator_labels=cfg.sink.loki.labels,
-        )
-        if not labels.get("sf_org_id"):
-            labels.pop("sf_org_id", None)
-        labels["source"] = "sf2loki-doctor"
         now = datetime.now(UTC)
         entry = LogEntry(
             timestamp=now,
-            labels=labels,
+            labels={**labels, "source": "sf2loki-doctor"},
             line=json.dumps({"msg": "sf2loki doctor test write", "ts": now.isoformat()}),
-            structured_metadata={"sf2loki_doctor": "1"} if _emits_structured_metadata(cfg) else {},
+            structured_metadata={"sf2loki_doctor": "1"} if include_metadata else {},
             checkpoint=CheckpointToken(key="doctor", value="doctor"),
         )
         batch = Batch(entries=[entry])
@@ -447,7 +449,7 @@ def _check_transforms(cfg: Config) -> CheckResult:
     """Warn when any configured ``hash`` transform rule would run unsalted.
 
     Gathers every source's ``transforms`` list (each source config carries
-    its own) and checks them against the deployment-wide
+    its own) and checks them against the org's
     ``sources.transform_salt`` via :func:`sf2loki.transforms.unsalted_hash_warnings`
     — the same helper ``app.py``'s startup/``--check`` path calls.
     """
@@ -637,9 +639,8 @@ def _check_state_file(file_cfg: FileStateConfig, *, exclusive_lock: bool = True)
 def _probe_state_config(state: StateConfig) -> StateConfig:
     """A copy of *state* pointed at a doctor-namespaced probe key/object.
 
-    Same bucket/credentials as *state*, but a different key (s3) / object
-    name (gcs) — so probing an s3/gcs backend never reads or writes the real
-    checkpoint document (mirrors the file backend's separate probe filename).
+    Same storage and credentials as *state*, but a different object name,
+    so the probe never reads or writes the real checkpoint document.
     """
     if state.store == "s3":
         probe_key = f"{state.s3.key}{_STATE_OBJECT_PROBE_SUFFIX}"
@@ -650,17 +651,24 @@ def _probe_state_config(state: StateConfig) -> StateConfig:
             update={"object_name": f"{state.gcs.object_name}{_STATE_OBJECT_PROBE_SUFFIX}"}
         )
         return state.model_copy(update={"gcs": probe_gcs})
+    if state.store == "azure":
+        probe_azure = state.azure.model_copy(
+            update={"blob_name": f"{state.azure.blob_name}{_STATE_OBJECT_PROBE_SUFFIX}"}
+        )
+        return state.model_copy(update={"azure": probe_azure})
     return state
 
 
 def _state_object_target(probe: StateConfig) -> str:
     if probe.store == "s3":
         return f"s3://{probe.s3.bucket}/{probe.s3.key}"
+    if probe.store == "azure":
+        return f"azure://{probe.azure.container}/{probe.azure.blob_name}"
     return f"gs://{probe.gcs.bucket}/{probe.gcs.object_name}"
 
 
 async def _check_state_object(state: StateConfig) -> CheckResult:
-    """s3/gcs: round-trip load+commit through a doctor-namespaced probe object.
+    """Round-trip load+commit through a doctor-namespaced probe object.
 
     Proves auth, bucket/object reachability, and write permission against the
     ACTUAL configured backend — never the real checkpoint key. Reuses
@@ -708,7 +716,16 @@ async def _check_coordinator(cfg: Config) -> CheckResult:
         )
     if coord.type == "file_lease":
         return _check_coordinator_file_lease(coord.file_lease)
-    return await _check_coordinator_k8s_lease(coord.k8s_lease)
+    shared_file = cfg.state.store == "file"
+    result = await _check_coordinator_k8s_lease(coord.k8s_lease, shared_file=shared_file)
+    if not shared_file:
+        return result
+    return replace(
+        result,
+        status="WARN" if result.status == "PASS" else result.status,
+        detail=f"k8s_lease with state.store=file needs the same shared checkpoint file "
+        f"on every replica; this probe cannot verify the mount. {result.detail}",
+    )
 
 
 def _check_coordinator_file_lease(cfg: FileLeaseConfig) -> CheckResult:
@@ -796,6 +813,7 @@ def _default_k8s_api_factory(cfg: K8sLeaseConfig) -> Callable[[], AbstractAsyncC
 async def _check_coordinator_k8s_lease(
     cfg: K8sLeaseConfig,
     *,
+    shared_file: bool = False,
     api_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
 ) -> CheckResult:
     """Prove get/create/update RBAC on the configured Lease without ever taking
@@ -827,6 +845,13 @@ async def _check_coordinator_k8s_lease(
                         "FAIL",
                         f"cannot read Lease {lease_ref}: {exc}. The pod's ServiceAccount "
                         "needs get/create/update on leases in this namespace.",
+                    )
+                if shared_file:
+                    return CheckResult(
+                        "coordinator",
+                        "FAIL",
+                        f"Lease {lease_ref} is missing. Stop all replicas and provision or "
+                        "restore the Lease using the high availability recovery steps.",
                     )
                 try:
                     await api.create_namespaced_lease(
@@ -957,75 +982,113 @@ _CHECKS_AFTER_CONFIG: tuple[str, ...] = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _OrgChecks:
+    org_id: str | None
+    salesforce: list[CheckResult]
+    local: list[CheckResult]
+    limits: CheckResult
+
+
+async def _check_org(cfg: Config, org: OrgConfig) -> _OrgChecks:
+    view = as_single_org_view(cfg, org)
+    sf = org.salesforce
+    metrics = Metrics()
+    async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as sf_http:
+        tokens = TokenProvider(sf, sf_http, metrics=metrics)
+        tok, org_id, auth_result = await _check_auth(sf, tokens)
+        salesforce = [auth_result]
+        if tok is None:
+            _skip_remaining(
+                salesforce, ("permissions", "pubsub", "entitlement", "traceflags"), "auth failed"
+            )
+            limits = CheckResult("limits", "SKIP", "skipped: auth failed")
+        else:
+            salesforce.append(await _check_permissions(view, sf, tok, sf_http, tokens, metrics))
+            salesforce.extend(
+                await _check_pubsub(
+                    view.sources.pubsub, tokens, metrics, MetadataClient(sf, tokens, sf_http)
+                )
+            )
+            salesforce.append(await _check_entitlement(view, sf, tokens, sf_http, metrics))
+            salesforce.append(await _check_traceflags(view, sf, tokens, sf_http, metrics))
+            limits = await _check_limits(sf, tokens, sf_http)
+    return _OrgChecks(org_id, salesforce, [_check_transforms(view)], limits)
+
+
 async def run_doctor(
-    config_path: Path | None, *, json_output: bool = False, org_name: str | None = None
+    config_path: Path | None,
+    *,
+    json_output: bool = False,
+    org_name: str | None = None,
+    all_orgs: bool = False,
 ) -> int:
-    """Run all preflight checks; return 0 (no FAIL), 1 (a check FAILed on a
-    loadable config), or 2 (the config itself could not be loaded/selected —
-    the same config-error code cli.py's --check/run/backfill return).
+    """Check one org by default, or all configured orgs in order with ``all_orgs``.
 
-    Loads the config itself (a config problem is check #1's FAIL row, not a
-    crash before the doctor starts). For a multi-org config the per-org checks
-    (auth/permissions/pubsub/entitlement/limits) run against ONE org — the first
-    configured, or ``--org``; a note names which. The config check validates the
-    WHOLE multi-org config regardless.
+    Validate the whole deployment before probing and run shared checks once.
+    Return 0 for PASS/WARN/SKIP, 1 for any check failure, or 2 for invalid config
+    or org selection.
     """
-    results: list[CheckResult] = []
+    # App.build and the clients can log while probing. Keep stdout machine-readable.
+    with contextlib.redirect_stdout(sys.stderr) if json_output else contextlib.nullcontext():
+        results, exit_code = await _run_checks(config_path, org_name=org_name, all_orgs=all_orgs)
+    return _finish(results, json_output, exit_code=exit_code)
 
+
+async def _run_checks(
+    config_path: Path | None, *, org_name: str | None, all_orgs: bool
+) -> tuple[list[CheckResult], int | None]:
     cfg, config_result = await _check_config(config_path)
-    results.append(config_result)
+    results = [config_result]
     if cfg is None:
         _skip_remaining(results, _CHECKS_AFTER_CONFIG, "config failed")
-        return _finish(results, json_output, exit_code=_CONFIG_ERROR_EXIT_CODE)
+        return results, _CONFIG_ERROR_EXIT_CODE
 
     for warning in url_userinfo_warnings(cfg):
         field, _, _ = warning.partition(" ")
         results.append(CheckResult(f"url-userinfo:{field}", "WARN", warning))
 
-    try:
-        org, note = select_org(cfg, org_name)
-    except ConfigError as exc:
-        results.append(CheckResult("org", "FAIL", str(exc)))
-        _skip_remaining(results, _CHECKS_AFTER_CONFIG, "org selection failed")
-        return _finish(results, json_output, exit_code=_CONFIG_ERROR_EXIT_CODE)
-    if note:
-        results.append(CheckResult("org", "WARN", note))
-    # Scope the per-org checks to the selected org (cfg.sources/salesforce -> org's).
-    cfg = as_single_org_view(cfg, org)
-    sf = org.salesforce
-
-    metrics = Metrics()
-    sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-    try:
-        tokens = TokenProvider(sf, sf_http, metrics=metrics)
-        tok, org_id, auth_result = await _check_auth(sf, tokens)
-        results.append(auth_result)
-
-        if tok is None:
-            _skip_remaining(
-                results, ("permissions", "pubsub", "entitlement", "traceflags"), "auth failed"
-            )
-        else:
-            results.append(await _check_permissions(cfg, sf, tok, sf_http, tokens, metrics))
+    if all_orgs and cfg.orgs:
+        orgs = cfg.resolved_orgs()
+        legacy = None
+        for org in orgs:
+            checks = await _check_org(cfg, org)
             results.extend(
-                await _check_pubsub(
-                    cfg.sources.pubsub, tokens, metrics, MetadataClient(sf, tokens, sf_http)
-                )
+                replace(row, name=f"org={org.name}:{row.name}", org=org.name)
+                for row in [*checks.salesforce, *checks.local, checks.limits]
             )
-            results.append(await _check_entitlement(cfg, sf, tokens, sf_http, metrics))
-            results.append(await _check_traceflags(cfg, sf, tokens, sf_http, metrics))
+        labels = deployment_static_labels(cfg.sink.loki.labels)
+    else:
+        try:
+            org, note = select_org(cfg, org_name)
+        except ConfigError as exc:
+            results.append(CheckResult("org", "FAIL", str(exc)))
+            _skip_remaining(results, _CHECKS_AFTER_CONFIG, "org selection failed")
+            return results, _CONFIG_ERROR_EXIT_CODE
+        if note:
+            results.append(CheckResult("org", "WARN", note))
+        orgs = [org]
+        legacy = await _check_org(cfg, org)
+        results.extend(legacy.salesforce)
+        labels = build_static_labels(
+            environment=org.salesforce.environment,
+            org_id=legacy.org_id or org.salesforce.org_id or "",
+            operator_labels=cfg.sink.loki.labels,
+        )
+        if not labels.get("sf_org_id"):
+            labels.pop("sf_org_id", None)
 
-        results.append(await _check_loki(cfg, sf, org_id))
-        results.append(_check_transforms(cfg))
-        results.append(await _check_telemetry(cfg))
-        results.append(await _check_state(cfg))
-        results.append(await _check_coordinator(cfg))
+    include_metadata = bool(cfg.sink.loki.structured_metadata_fields) or any(
+        _sources_emit_structured_metadata(org.sources) for org in orgs
+    )
+    results.append(await _check_loki(cfg, labels, include_metadata=include_metadata))
+    # Keep the result order of the existing single-org and --org paths.
+    if legacy is not None:
+        results.extend(legacy.local)
+    results.append(await _check_telemetry(cfg))
+    results.append(await _check_state(cfg))
+    results.append(await _check_coordinator(cfg))
+    if legacy is not None:
+        results.append(legacy.limits)
 
-        if tok is None:
-            _skip_remaining(results, ("limits",), "auth failed")
-        else:
-            results.append(await _check_limits(sf, tokens, sf_http))
-    finally:
-        await sf_http.aclose()
-
-    return _finish(results, json_output)
+    return results, None

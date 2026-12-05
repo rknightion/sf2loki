@@ -53,10 +53,11 @@ differently:
 - **`RetryableSinkError`** — transport failure, 429, 5xx, or an auth/config error (401/403).
   The batch is intact; the pipeline backs off and retries the *same* batch, honouring
   `Retry-After` where the sink parses one.
-- **`PermanentSinkError`** — a 400 or 413 the sink cannot recover from even after a 413 splits
-  the batch. The pipeline drops the offending entry/batch, counts it
-  (`sf2loki_loki_entries_dropped{reason=...}`), and advances the checkpoint past it — a single
-  poison payload must never wedge the whole pipeline.
+- **`PermanentSinkError`** - a rejection the sink cannot recover from. Loki 400 and 413
+  responses cause the sink to split a batch and send what it can. Only rejected entries count
+  toward [`sf2loki_loki_entries_dropped`](observability/metrics.md#instruments) once the split
+  finishes. A rejection that reaches the pipeline counts the whole failed batch. The checkpoint
+  can advance past discarded entries so a single bad payload cannot stall delivery.
 
 The only implementation today is `sf2loki.sinks.loki.sink.LokiSink` (protobuf+snappy by default,
 JSON+gzip for debugging), but nothing about the pipeline is Loki-specific — a second `Sink` could
@@ -263,7 +264,7 @@ labels are still allowed.
 
 ## Checkpoint stores
 
-Three `CheckpointStore` backends, same conditional-write shape — a whole checkpoint document per
+All `CheckpointStore` backends share one conditional-write shape: a whole checkpoint document per
 instance, written with a compare-and-swap so a second writer fails fast instead of silently
 clobbering:
 
@@ -273,9 +274,11 @@ clobbering:
   first write); a losing writer gets `StateStoreConflictError` instead of clobbering.
 - **GCS** (`sf2loki[gcs]` extra) — the same shape using GCS **generation preconditions**
   (`ifGenerationMatch`) instead of an ETag, raising the same `StateStoreConflictError`.
+- **Azure Blob** (`sf2loki[azure]` extra) uses the same ETag conditions as S3. After a lost
+  acknowledgement, it accepts the write only if a fresh read proves the exact operation landed.
 
-S3 and GCS need no mounted volume, so they're the fit for stateless compute (Fargate, Cloud Run,
-ECS with ephemeral storage). See [State & Checkpoints](deployment/state.md) for setup, and
+Remote stores need no mounted volume, so they suit stateless compute. See
+[State & Checkpoints](deployment/state.md) for setup, and
 [High Availability](deployment/high-availability.md) for how the file store's exclusive lock
 interacts with a real `Coordinator` (it must **not** also hold its own flock under a coordinated
 HA pair — the coordinator is the exclusivity mechanism there instead).

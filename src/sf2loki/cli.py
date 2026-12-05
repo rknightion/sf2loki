@@ -117,11 +117,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         dest="json_output",
         help="Emit machine-readable JSON instead of the table (for CI).",
     )
-    doctor_parser.add_argument(
+    doctor_scope = doctor_parser.add_mutually_exclusive_group()
+    doctor_scope.add_argument(
         "--org",
         default=None,
-        help="For a multi-org config, which org to check (default: the first "
-        "configured org). Ignored for single-org configs.",
+        help="For a multi-org config, which org to check (default: the first configured org).",
+    )
+    doctor_scope.add_argument(
+        "--all-orgs",
+        action="store_true",
+        help="Check every configured org and run shared deployment checks once.",
     )
 
     backfill_parser = subparsers.add_parser(
@@ -171,6 +176,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="For a multi-org config, which org to backfill (default: the first "
         "configured org). Ignored for single-org configs.",
+    )
+
+    backfill_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Estimate remaining files, source CSV bytes and blob GETs "
+        "without downloading or pushing.",
+    )
+    backfill_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit a machine-readable preview instead of the table (requires --dry-run).",
     )
 
     state_parser = subparsers.add_parser(
@@ -231,9 +249,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "doctor":
         from sf2loki.doctor import run_doctor
 
-        return uvloop.run(run_doctor(args.config, json_output=args.json_output, org_name=args.org))
+        return uvloop.run(
+            run_doctor(
+                args.config, json_output=args.json_output, org_name=args.org, all_orgs=args.all_orgs
+            )
+        )
 
     if args.command == "backfill":
+        if args.json_output and not args.dry_run:
+            backfill_parser.error("--json requires --dry-run")
         from sf2loki.backfill import parse_backfill_date, run_backfill
         from sf2loki.config import as_single_org_view, select_org
 
@@ -273,6 +297,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 concurrency=args.concurrency,
                 org_name=org_name,
                 legacy_fallback=legacy_fallback,
+                dry_run=args.dry_run,
+                json_output=args.json_output,
             )
         )
 

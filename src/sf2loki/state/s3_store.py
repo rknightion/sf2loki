@@ -171,7 +171,9 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, OSError) or type(exc).__name__ in _TRANSIENT_TRANSPORT_ERRORS
 
 
-async def _retry_transient(attempt: Callable[[], Any]) -> Any:
+async def _retry_transient(
+    attempt: Callable[[], Any], *, is_transient: Callable[[BaseException], bool] = _is_transient
+) -> Any:
     """Run *attempt* under a bounded, jittered retry for transient errors only.
 
     Any non-transient exception (including StateStoreConflictError) is
@@ -182,7 +184,7 @@ async def _retry_transient(attempt: Callable[[], Any]) -> Any:
         reraise=True,
         stop=tenacity.stop_after_attempt(_MAX_ATTEMPTS),
         wait=tenacity.wait_random_exponential(min=_WAIT_MIN, max=_WAIT_MAX),
-        retry=tenacity.retry_if_exception(_is_transient),
+        retry=tenacity.retry_if_exception(is_transient),
     )
     return await retrying(attempt)
 

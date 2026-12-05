@@ -12,7 +12,7 @@ replicaCount: 1
 #   * renders the lease RBAC (Role/RoleBinding on the coordination.k8s.io Lease),
 #   * adds best-effort pod anti-affinity + host/zone topology spread,
 #   * expects config.coordinate.type: k8s_lease AND a SHARED state store
-#     (config.state.store: s3 | gcs — the local `file` store is per-pod and INVALID
+#     (config.state.store: s3 | gcs | azure; the local `file` store is per-pod and INVALID
 #     for HA, since each replica would keep its own watermark).
 # Set replicaCount: 2 alongside this (a 3rd replica only adds an idle standby).
 ha:
@@ -51,7 +51,7 @@ serviceAccount:
   # Set true for a sidecar that needs the token. Set false only if no container needs it.
   automount: null
   # Annotations — e.g. an IRSA role-arn (EKS) or iam.gke.io/gcp-service-account (GKE)
-  # so the pod can reach an S3/GCS state store via workload identity.
+  # so the pod can reach a remote state store via workload identity.
   annotations: {}
   # esoName: a SEPARATE, IRSA/workload-identity-annotated SA used ONLY by the ESO
   # SecretStore (externalSecrets.enabled) for secrets-manager access. Provisioned
@@ -187,9 +187,9 @@ securityContext:
 unsafeAllowPrivilegedSecurityContext: false
 
 # State-dir mount path. The `file` checkpoint store writes the watermark here; it's a
-# harmless emptyDir with an s3/gcs store (but REQUIRED because readOnlyRootFilesystem
+# harmless emptyDir with a remote store (but REQUIRED because readOnlyRootFilesystem
 # forbids any unlisted writable path). NOTE: an emptyDir is per-pod and NOT shared, so
-# it is only valid for a single replica — HA needs config.state.store: s3 | gcs.
+# it is only valid for a single replica. HA needs config.state.store: s3 | gcs | azure.
 stateDir: /var/lib/sf2loki
 
 # Extra pod volumes / container mounts / sidecars (default: none).
@@ -226,7 +226,7 @@ networkPolicy:
   # OTLP metrics endpoint (https). Empty ⇒ reuses the Loki rule (same Grafana Cloud host).
   otlpCIDR: ""
   otlpPort: 443
-  # Shared state store egress (S3 / GCS, https). Only needed with state.store: s3 | gcs.
+  # HTTPS egress to a remote state store (S3, GCS or Azure Blob).
   stateCIDR: "0.0.0.0/0"
   statePort: 443
   # Extra egress rules appended verbatim (list of NetworkPolicyEgressRule).
@@ -634,7 +634,7 @@ config:
       labels: {service_name: salesforce}  # Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged.
       structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey]  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
   state:  # Checkpoint/state store settings.
-    store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra).
+    store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra) | azure (Azure Blob Storage, for stateless deployments; needs the sf2loki[azure] extra).
     file:  # File-backed state store settings.
       path: /var/lib/sf2loki/state.json  # Checkpoint file path; persist on a mounted volume for durable resume.
     # The whole checkpoint document lives at one key; commits use conditional
@@ -656,6 +656,11 @@ config:
       bucket: ""  # Bucket name (required when state.store is gcs).
       object_name: sf2loki/state.json  # Object name holding the checkpoint document.
       service_file: null  # Path to a service-account JSON key; omit to use Application Default Credentials.
+    azure:  # Azure Blob state store settings.
+      account_url: ""  # HTTPS storage account URL without credentials or a SAS query; required unless connection_string_file is set.
+      container: ""  # Existing container name (required when state.store is azure).
+      blob_name: sf2loki/state.json  # Blob name holding the checkpoint document.
+      connection_string_file: null  # Path to a mounted connection string; omit to use DefaultAzureCredential.
   # ``noop`` (default) = single instance, always leader. ``file_lease`` lets
   # two replicas share a lease file on common storage; ``k8s_lease`` uses a
   # Kubernetes Lease object instead. Either way the standby takes over within

@@ -34,9 +34,9 @@ See [the architecture docs](docs/architecture.md) for the full architecture, fro
   (`batch.max_line_bytes`, default 256 KiB) that truncates an oversized line before push so one fat row
   can't get its whole batch rejected.
 - **Resumable**: per-topic `replay_id` / per-object watermark checkpointing to a local JSON file or
-  an S3-compatible object store (`sf2loki[s3]` — no persistent volume needed); at-least-once
-  delivery, structural backpressure (no silent drops). Optional active-passive HA via a shared
-  file lease with commit fencing.
+  [remote object storage](docs/deployment/state.md) (S3-compatible, GCS or Azure Blob); at-least-once
+  delivery and structural backpressure (no silent drops). Optional active-passive HA with commit
+  fencing.
 - **Lanes (bulk can't starve streaming)**: realtime Pub/Sub and bulk sources (EventLogFile,
   big-object polling, ApexLog) run on separate internal lanes — each its own queue, push worker, and
   byte budget — so a multi-million-row Daily ELF drain never head-of-line-blocks live streams. Up to
@@ -460,7 +460,7 @@ Apex/performance, an overview, and the connector's own health) plus a **Grafana-
 recording-rule pack** live in [`deploy/grafana/`](deploy/grafana/) — apply them with `gcx`; see
 [deploy/grafana/README.md](deploy/grafana/README.md) and [docs/observability/alerts.md](docs/observability/alerts.md).
 
-### Stateless deployments (S3 checkpoint store)
+### Stateless deployments (remote checkpoint stores)
 
 By default sf2loki persists checkpoints to a local JSON file, which needs a mounted volume that
 survives restarts. For stateless deployments (Fargate, Cloud Run, ECS with ephemeral storage) point
@@ -502,6 +502,10 @@ state:
 Auth is Application Default Credentials by default (workload identity / metadata server / `GOOGLE_APPLICATION_CREDENTIALS`);
 set `service_file` only for an explicit key. The compare-and-swap uses GCS **generation preconditions**
 (`ifGenerationMatch`) instead of an ETag, so the same fail-fast split-brain protection applies.
+
+**Azure Blob Storage** also uses conditional ETag writes. For AKS or Azure Container Apps, see
+[Azure Blob Storage](docs/deployment/state.md#azure-blob-storage) for the `azure` extra,
+workload identity and secret mount setup.
 
 ## Backfilling history
 
@@ -644,7 +648,7 @@ re-read, so two standbys contending for an expired lease never both win. Failove
 reject a commit whose writer's epoch is behind the lease's current epoch — this catches a stale
 leader even before its own local "am I still the leader?" flag has caught up (which only refreshes
 once per `renew_interval`), so a leader that lost the lease during a GC or scheduling pause cannot
-race the new leader's checkpoints. The S3/GCS state stores don't need the epoch mechanism: their own
+race the new leader's checkpoints. The remote state stores don't need the epoch mechanism: their own
 ETag/generation-preconditioned compare-and-swap already rejects a losing writer independently.
 Semantics are **at-least-once**: a mid-batch takeover may re-ingest up to one `ttl` of events, but
 acknowledged data is never lost.
@@ -714,7 +718,7 @@ been since it last saw the Lease's `resourceVersion` change, and only takes over
 has elapsed on *that* clock. The leader's `renewTime` (a wall-clock value) is written for
 observability/`kubectl describe` but never read back for staleness math, so cross-host wall-clock
 skew cannot cause a premature (or delayed) takeover. The state store must still be shared (the
-S3/GCS store above) so the standby resumes from the leader's checkpoints.
+remote store above) so the standby resumes from the leader's checkpoints.
 
 The pod's ServiceAccount needs `get`/`create`/`update` on `leases` in the coordinator's namespace:
 

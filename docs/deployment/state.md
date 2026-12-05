@@ -2,11 +2,11 @@
 
 sf2loki resumes rather than replays from the beginning: per-topic `replay_id` and
 per-object watermarks are durably checkpointed to the configured `state.store` backend
-(`file`, `s3`, or `gcs` — see [Configuration](../configuration/index.md)
+(`file`, `s3`, `gcs`, or `azure`; see [Configuration](../configuration/index.md)
 and the [`StateConfig` reference](../config-reference.md#stateconfig)). `sf2loki state`
 gives operators a supported way to inspect and repair those checkpoints instead of
 hand-editing the file store's JSON (undocumented, risky, and racing the daemon's
-`flock`) or having no option at all on `s3`/`gcs`.
+`flock`) or editing the checkpoint object directly in cloud storage.
 
 It's the tool of last resort for a stuck source once logs and permissions have been
 ruled out and a checkpoint genuinely needs to be moved past a poison record — see
@@ -73,6 +73,7 @@ separately with configs that point directly to the old and new backfill targets.
 | `file` | Exclusive `flock` with `coordinate.type: noop` only | In standalone mode, a `state` command refuses while another process holds the lock. In HA, the daemon does not take the flock, so the CLI refuses based on the configured coordinator instead. |
 | `s3` | Conditional write (`If-Match` ETag, or `If-None-Match: *` for the first write) | No lock file to hold — a concurrent writer (the live daemon, or a second operator) racing the CLI gets a clear "another writer raced; retry" error instead of silently losing data. |
 | `gcs` | Conditional write via generation precondition (`ifGenerationMatch`) | Same fail-fast shape as `s3`, using GCS's generation number instead of an ETag. |
+| `azure` | Conditional block blob write (`If-None-Match: *` on create, `If-Match` with the current ETag on update) | A conflicting writer cannot overwrite the blob with stale checkpoints. |
 
 ## Repairing checkpoints in an HA pair
 
@@ -96,6 +97,33 @@ service cannot read even when the directory is writable. If that happens, restor
 checkpoint file's ownership to the service user (uid `10001` in the container) and check
 its read permissions. Run [`doctor`](../reference/cli.md#sf2loki-doctor) as the service user
 to verify access before restarting.
+
+## Azure Blob Storage
+
+Create the container first. Install the `azure` extra with `uv sync --locked --extra azure`
+from a source checkout, or add it to a derived image. The published image has no extras.
+
+```yaml
+state:
+  store: azure
+  azure:
+    account_url: https://<storage-account>.blob.core.windows.net
+    container: checkpoints
+    blob_name: sf2loki/state.json
+```
+
+By default the store uses Azure Identity's `DefaultAzureCredential`. On AKS, configure
+Microsoft Entra Workload ID for the pod and grant its identity blob read and write access
+in that container (for example, the **Storage Blob Data Contributor** role scoped to the
+container). The Kubernetes Lease and the Azure data permissions are separate grants.
+
+For a connection string, mount a read-only secret and set `state.azure.connection_string_file`
+to its path instead of setting `account_url`. Leave the string out of YAML, environment values
+and command lines. The endpoint must use HTTPS in either mode.
+
+`doctor` checks read and write access by using a separate blob with the suffix
+`.sf2loki-doctor-probe`. Allow access to that blob as well as the checkpoint blob. The probe
+blob is kept and reused. Do not point another deployment's checkpoints at it.
 
 ## Identifying the stuck key from `watermark_ts`
 
@@ -131,6 +159,7 @@ whole document, not just to one checkpoint key.
 | `file` | Sibling of `state.file.path`, named `<stem>-backfill<suffix>` (for example, `state-backfill.json`). |
 | `s3` | Same bucket, with `-backfill` appended to `state.s3.key`. |
 | `gcs` | Same bucket, with `-backfill` appended to `state.gcs.object_name`. |
+| `azure` | Same container, with `-backfill` appended to `state.azure.blob_name`. |
 
 Backfill keys are shaped `backfill:{interval}:{event_type}` or
 `backfill:org={name}:{interval}:{event_type}`. To inspect them with `sf2loki state show`,
@@ -183,10 +212,10 @@ whole lookback period (or, for Pub/Sub, creating a real gap).
 ## See also
 
 - [High Availability](high-availability.md) — why the state store must be shared
-  (`s3`/`gcs`) between replicas in an active-passive pair, and how fencing interacts
+  between replicas in an active-passive pair, and how fencing interacts
   with checkpoint commits.
 - [Kubernetes](kubernetes.md) — the HA manifest example that requires a shared backend.
 - [Alerts](../observability/alerts.md) — the shipped alert pack; the signals that
   typically precede a `sf2loki state` intervention.
 - [Configuration reference](../config-reference.md) — `StateConfig` / `FileStateConfig`
-  / `S3StateConfig` / `GcsStateConfig` field details.
+  / `S3StateConfig` / `GcsStateConfig` / `AzureStateConfig` field details.
