@@ -49,13 +49,13 @@ from sf2loki.config import ConfigError, load
 from sf2loki.state import build_store
 from sf2loki.state.file_store import _EPOCH_KEY as _FILE_STORE_EPOCH_KEY
 from sf2loki.state.file_store import StateFileLockError
-from sf2loki.state.s3_store import StateStoreConflictError
+from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictError
 
 # Mirrors cli.py's _CONFIG_ERROR_EXIT_CODE: a bad/unloadable config, or a
 # state backend selected without its extra installed.
 _CONFIG_ERROR_EXIT_CODE = 2
-# A runtime operational failure once the config itself is fine: the file
-# store's flock is held by another process, or an object-store CAS race.
+# A runtime operational failure: a held file lock, a CAS race, or a corrupt
+# checkpoint object.
 _OPERATION_ERROR_EXIT_CODE = 1
 
 # Reserved keys no operator should ever show/set/delete directly — they are
@@ -130,6 +130,9 @@ async def _run(
             f"sf2loki: {exc}\nAnother writer raced this state object; retry the command.",
             file=sys.stderr,
         )
+        return _OPERATION_ERROR_EXIT_CODE
+    except StateObjectCorruptError as exc:
+        print(f"sf2loki: {exc}", file=sys.stderr)
         return _OPERATION_ERROR_EXIT_CODE
     finally:
         await _close_store(store)
