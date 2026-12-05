@@ -3,7 +3,7 @@
 Wraps the generated PubSubStub to provide:
 - Authenticated bidi-streaming subscriptions with automatic flow-control top-ups.
 - Schema fetching via GetSchema (delegated to AvroCodec for caching/decoding).
-- A single :class:`DecodedEvent` dataclass as the public output type.
+- Decoded subscription events and topic capability metadata.
 """
 
 from __future__ import annotations
@@ -153,6 +153,15 @@ class KeepaliveEvent:
     latest_replay_id: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class TopicProbe:
+    """Topic metadata returned by GetTopic, without tenant identifiers."""
+
+    topic_name: str
+    can_subscribe: bool
+    schema_id: str
+
+
 # ---------------------------------------------------------------------------
 # PubSubClient
 # ---------------------------------------------------------------------------
@@ -235,37 +244,41 @@ class PubSubClient:
         This is also the fetch_schema callback wired into :class:`AvroCodec`,
         so the codec calls it on cache miss — callers rarely need it directly.
         """
+        tok, metadata = await self._metadata()
         try:
             resp = await self._stub().GetSchema(
                 pb.SchemaRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
                     schema_id=schema_id
                 ),
-                metadata=await self._metadata(),
+                metadata=metadata,
             )
         except grpc.aio.AioRpcError as exc:
-            self._handle_rpc_error(exc)
+            self._handle_rpc_error(exc, tok)
             raise
         return resp.schema_json
 
-    async def get_topic(self, topic: str) -> None:
+    async def get_topic(self, topic: str) -> TopicProbe:
         """Probe *topic* via the GetTopic RPC without subscribing.
 
-        Used by ``sf2loki doctor`` to verify per-topic Pub/Sub reachability
-        (a missing RTEM entitlement or a mistyped channel name surfaces as a
-        gRPC error here, e.g. ``NOT_FOUND``, instead of only being discovered
-        once a real subscription is attempted). Raises the underlying
-        :class:`grpc.aio.AioRpcError` on failure; callers handle it.
+        Callers must check ``can_subscribe`` even when the RPC succeeds.
+        RPC failures raise the underlying :class:`grpc.aio.AioRpcError`.
         """
+        tok, metadata = await self._metadata()
         try:
-            await self._stub().GetTopic(
+            resp = await self._stub().GetTopic(
                 pb.TopicRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
                     topic_name=topic
                 ),
-                metadata=await self._metadata(),
+                metadata=metadata,
             )
         except grpc.aio.AioRpcError as exc:
-            self._handle_rpc_error(exc)
+            self._handle_rpc_error(exc, tok)
             raise
+        return TopicProbe(
+            topic_name=resp.topic_name,
+            can_subscribe=resp.can_subscribe,
+            schema_id=resp.schema_id,
+        )
 
     async def subscribe(
         self,
@@ -306,9 +319,10 @@ class PubSubClient:
         n = num_requested if num_requested is not None else self._cfg.default_num_requested
         low_watermark = n // 2
 
+        tok, metadata = await self._metadata()
         call: grpc.aio.StreamStreamCall[Any, Any] | None = None
         try:
-            call = self._stub().Subscribe(metadata=await self._metadata())
+            call = self._stub().Subscribe(metadata=metadata)
             assert call is not None  # narrow for the type checker
 
             # Initial FetchRequest identifies the topic and replay position.
@@ -401,18 +415,13 @@ class PubSubClient:
                     except grpc.aio.AioRpcError as exc:
                         # The server closed the stream between responses (a
                         # benign end-of-stream on the write side). Still
-                        # invalidate on an auth rejection so the reconnect
-                        # re-mints, then stop cleanly.
-                        self._handle_rpc_error(exc)
+                        # invalidate the stream token on rejection, then stop.
+                        self._handle_rpc_error(exc, tok)
                         break
         except grpc.aio.AioRpcError as exc:
-            # The RPC terminated — most commonly Salesforce returning
-            # UNAUTHENTICATED once the access token backing the subscription
-            # expires server-side. Invalidate the cached token so the caller's
-            # reconnect mints a fresh one, then re-raise to trigger that
-            # reconnect/backoff. Without the invalidation the reconnect would
-            # re-present the dead token and the stream would never recover.
-            self._handle_rpc_error(exc)
+            # Reconnect must not reuse a rejected stream token. Use the token
+            # from stream creation, not the one now in the shared cache.
+            self._handle_rpc_error(exc, tok)
             raise
         finally:
             # Cancel the RPC so it doesn't linger when the generator is closed
@@ -430,16 +439,10 @@ class PubSubClient:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _handle_rpc_error(self, exc: grpc.aio.AioRpcError) -> None:
-        """Invalidate the cached token on an auth rejection.
-
-        Mirrors the 401 handling in the REST-based Salesforce clients: an
-        ``UNAUTHENTICATED`` gRPC status means the access token is no longer
-        accepted, so the cache is cleared and the next :meth:`_metadata` call
-        (on reconnect) mints a fresh token.
-        """
+    def _handle_rpc_error(self, exc: grpc.aio.AioRpcError, tok: AccessToken) -> None:
+        """Invalidate only the token used by an unauthenticated RPC."""
         if exc.code() == grpc.StatusCode.UNAUTHENTICATED:
-            self._tokens.invalidate()
+            self._tokens.invalidate(tok)
 
     def _health(self, topic: str) -> _TopicHealth:
         return self._topic_health.setdefault(topic, _TopicHealth())
@@ -495,11 +498,11 @@ class PubSubClient:
             health.consecutive_decode_failure_batches = 0
             health.decode_stall_flagged = False
 
-    async def _metadata(self) -> list[tuple[str, str]]:
-        """Build the gRPC metadata list required for every Salesforce RPC call."""
-        tok: AccessToken = await self._tokens.token()
-        org: str = await self._tokens.org_id()
-        return [
+    async def _metadata(self) -> tuple[AccessToken, list[tuple[str, str]]]:
+        """Build the metadata and retain the exact token presented to the RPC."""
+        tok = await self._tokens.token()
+        org = await self._tokens.org_id()
+        return tok, [
             ("accesstoken", tok.value),
             ("instanceurl", tok.instance_url),
             ("tenantid", org),

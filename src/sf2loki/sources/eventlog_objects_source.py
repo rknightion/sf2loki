@@ -166,6 +166,10 @@ class EventLogObjectsSource:
         self._poll_once = poll_once
         self._consecutive_failures: dict[str, int] = {}
         self._cycle_throttled = False
+        # With settling enabled, remember where this run started until the first
+        # durable checkpoint. An empty poll must not slide the lookback past rows
+        # that only become eligible on a later poll.
+        self._settled_starts: dict[str, str] = {}
         # Per-object watermark stall boundary from the LAST cycle that stalled
         # (issue #38 item 3): a repeat at the SAME boundary escalates WARNING
         # -> ERROR + a metric, since that means the tiebreak/escape itself
@@ -190,10 +194,9 @@ class EventLogObjectsSource:
 
         Each wake of the polling loop, per DUE object (each object is scheduled
         on its OWN ``poll_interval``, with ±10% jitter):
-        1. Load the stored watermark + id window (or default to now-lookback).
-        2. Issue SOQL ``WHERE timestamp_field >= <watermark> ORDER BY ASC LIMIT 200``,
-           repeating while full pages return (drain-until-short-page), deduping
-           already-seen record ids.
+        1. Load the stored watermark + id window, or start from the lookback.
+        2. Query and deduplicate pages, capping the window at the cycle's
+           ``now - settle_window`` cutoff when settling is enabled.
         3. Yield a :class:`~sf2loki.model.LogEntry` per new record, with a
            :class:`~sf2loki.model.CheckpointToken` carrying the advanced
            watermark + id window (so the pipeline can commit it after push).
@@ -277,26 +280,42 @@ class EventLogObjectsSource:
         else:
             watermark, window = _parse_checkpoint(raw, big_object=obj.big_object)
 
-        if not _is_valid_watermark(watermark):
+        settled_before = None
+        if obj.settle_window:
+            cutoff = datetime.now(UTC) - obj.settle_window
+            # SOQL literals truncate to milliseconds. Use that same exclusive
+            # instant for both the query and the DESC response-bound check.
+            settled_before = cutoff.replace(microsecond=cutoff.microsecond // 1000 * 1000)
+
+        if _is_valid_watermark(watermark):
+            self._settled_starts.pop(key, None)
+        else:
             if raw is not None:
                 # A stored-but-garbage watermark ("", "None", junk) would render a
                 # malformed WHERE clause and crash-loop until hand-edited.
                 _log.warning(
                     "eventlog_objects[%s]: stored watermark %r is not a valid "
-                    "datetime; falling back to now-lookback (%s)",
+                    "datetime; falling back to lookback (%s)",
                     obj.name,
                     watermark,
                     obj.lookback,
                 )
-            default_wm = datetime.now(UTC) - obj.lookback
-            # Format as SOQL datetime literal: ISO-8601 with Z suffix.
-            watermark = default_wm.strftime("%Y-%m-%dT%H:%M:%SZ")
+            if settled_before is None:
+                default_wm = datetime.now(UTC) - obj.lookback
+                watermark = default_wm.strftime("%Y-%m-%dT%H:%M:%SZ")
+            else:
+                if key not in self._settled_starts:
+                    start = settled_before - obj.lookback
+                    self._settled_starts[key] = start.isoformat(timespec="milliseconds")
+                watermark = self._settled_starts[key]
             if obj.big_object:
                 window = []  # Those keys were scoped to a watermark we no longer know.
 
         if obj.big_object:
             try:
-                records = await self._drain_big_object(obj, watermark, set(window), stop)
+                records = await self._drain_big_object(
+                    obj, watermark, set(window), stop, settled_before=settled_before
+                )
             except SoqlThrottledError as exc:
                 self._cycle_throttled = True
                 self._metrics.soql_poll_errors.labels(
@@ -334,6 +353,10 @@ class EventLogObjectsSource:
         # issue #64: a fully filtered/sampled ASC cycle needs a checkpoint-only token.
         initial_watermark, initial_window = watermark, window
         emitted_any = False
+        settled_clause = ""
+        if settled_before is not None:
+            literal = to_soql_datetime_literal(settled_before.isoformat())
+            settled_clause = f" AND {obj.timestamp_field} < {literal}"
 
         # --- 2/3. Drain pages until a short page (or no progress) ---
         while True:
@@ -358,7 +381,7 @@ class EventLogObjectsSource:
                 where = f"{obj.timestamp_field} >= {ts_lit}"
             soql = (
                 f"SELECT FIELDS(ALL) FROM {obj.name} "
-                f"WHERE {where} "
+                f"WHERE {where}{settled_clause} "
                 f"ORDER BY {obj.timestamp_field} ASC, Id ASC "
                 f"LIMIT {_PAGE_LIMIT}"
             )
@@ -599,6 +622,8 @@ class EventLogObjectsSource:
         watermark: str,
         seen: set[str],
         stop: asyncio.Event,
+        *,
+        settled_before: datetime | None,
     ) -> list[_BigObjectRow]:
         """Sweep newest-first, then emit the oldest uncommitted slice first.
 
@@ -608,8 +633,8 @@ class EventLogObjectsSource:
         cap = obj.max_catchup_records
         collected: OrderedDict[str, _BigObjectRow] = OrderedDict()
         floor = f"{obj.timestamp_field} >= {to_soql_datetime_literal(watermark)}"
-        upper: datetime | None = None
-        upper_exclusive = False
+        upper = settled_before
+        upper_exclusive = upper is not None
         boundary_keys: set[str] = set()
 
         def collect(row: _BigObjectRow) -> None:

@@ -13,20 +13,24 @@ import asyncio
 import io
 import json
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import Any
 
 import fastavro
 import grpc
 import grpc.aio
+import httpx
 import pytest
+from pydantic import SecretStr
 
-from sf2loki.auth.jwt_auth import AccessToken
-from sf2loki.config import PubSubConfig
+from sf2loki.auth.jwt_auth import AccessToken, TokenProvider
+from sf2loki.config import PubSubConfig, SalesforceConfig
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce._generated import pubsub_api_pb2 as pb
 from sf2loki.salesforce._generated import pubsub_api_pb2_grpc as pb_grpc
 from sf2loki.salesforce.avro_codec import SchemaFetchError
+from sf2loki.salesforce.limits_client import LimitsClient
 from sf2loki.salesforce.pubsub_client import (
     DecodedEvent,
     KeepaliveEvent,
@@ -34,6 +38,7 @@ from sf2loki.salesforce.pubsub_client import (
     StreamStalledError,
     preset_for,
 )
+from sf2loki.salesforce.soql_client import SoqlClient
 
 # ---------------------------------------------------------------------------
 # Test schema + encoding helpers
@@ -99,7 +104,7 @@ class FakeTokenProvider:
     async def org_id(self) -> str:
         return self._org
 
-    def invalidate(self) -> None:
+    def invalidate(self, failed: AccessToken | None = None) -> None:
         self.invalidate_calls += 1
 
 
@@ -482,6 +487,98 @@ async def test_subscribe_passes_auth_metadata(
 # ---------------------------------------------------------------------------
 # Tests: auth-failure handling (token invalidation on UNAUTHENTICATED)
 # ---------------------------------------------------------------------------
+
+
+class _ExpiringStream(pb_grpc.PubSubServicer):
+    def __init__(self) -> None:
+        self.reject = asyncio.Event()
+
+    async def Subscribe(  # type: ignore[override]
+        self,
+        request_iterator: AsyncIterator[pb.FetchRequest],
+        context: grpc.aio.ServicerContext[Any, Any],
+    ) -> AsyncIterator[pb.FetchResponse]:
+        metadata = context.invocation_metadata()
+        assert metadata is not None
+        self.token = next(value for key, value in metadata if key == "accesstoken")
+        request = await anext(request_iterator)
+        yield pb.FetchResponse(
+            latest_replay_id=b"initial", pending_num_requested=request.num_requested
+        )
+        await self.reject.wait()
+        await context.abort(grpc.StatusCode.UNAUTHENTICATED, "session expired")
+
+
+async def test_shared_token_refresh_survives_staggered_auth_rejections(
+    pubsub_cfg: PubSubConfig,
+) -> None:
+    """A SOQL 401 refreshes the shared cache; late limits/stream rejections must not."""
+    instance = "https://mock.my.salesforce.com"
+    cfg = SalesforceConfig(
+        login_url=instance,
+        auth_mode="client_credentials",
+        client_id="dummy",
+        client_secret=SecretStr("dummy"),
+        org_id="00Dtest000org",
+    )
+    limits_started = asyncio.Event()
+    reject_limits = asyncio.Event()
+    mints = 0
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        nonlocal mints
+        if request.url.path == "/services/oauth2/token":
+            mints += 1
+            return httpx.Response(
+                200, json={"access_token": f"tok-{mints}", "instance_url": instance}
+            )
+        path = request.url.path.rsplit("/", 1)[-1]
+        assert path in {"query", "limits"}
+        if request.headers["Authorization"] == "Bearer tok-1":
+            if path == "limits":
+                limits_started.set()
+                await reject_limits.wait()
+            return httpx.Response(401, text="session expired")
+        assert request.headers["Authorization"] == f"Bearer tok-{mints}"
+        if path == "query":
+            return httpx.Response(200, json={"records": [{"Id": "row"}], "done": True})
+        return httpx.Response(200, json={"DailyApiRequests": {"Max": 10, "Remaining": 9}})
+
+    servicer = _ExpiringStream()
+    server = grpc.aio.server()
+    pb_grpc.add_PubSubServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    try:
+        async with (
+            grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel,
+            httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http,
+            asyncio.timeout(5),
+        ):
+            tokens = TokenProvider(cfg, http)
+            pubsub = PubSubClient(pubsub_cfg, tokens, channel=channel)
+            async with aclosing(pubsub.subscribe("/event/X", replay_preset=pb.LATEST)) as stream:
+                assert await anext(stream) == KeepaliveEvent("/event/X", b"initial")
+                assert servicer.token == "tok-1"
+                async with asyncio.TaskGroup() as group:
+                    limits = group.create_task(LimitsClient(cfg, tokens, http).fetch())
+                    await limits_started.wait()
+                    soql = SoqlClient(cfg, tokens, http)
+                    assert [row async for row in soql.query("SELECT Id FROM Example__c")] == [
+                        {"Id": "row"}
+                    ]
+                    assert mints == 2
+                    reject_limits.set()
+                assert limits.result() == {"DailyApiRequests": {"Max": 10, "Remaining": 9}}
+                servicer.reject.set()
+                with pytest.raises(grpc.aio.AioRpcError) as error:
+                    await anext(stream)
+                assert error.value.code() == grpc.StatusCode.UNAUTHENTICATED
+            ready = tokens.has_token()
+            recovered = await tokens.token()
+            assert (ready, mints, recovered.value) == (True, 2, "tok-2")
+    finally:
+        await server.stop(None)
 
 
 @pytest.mark.asyncio
@@ -885,19 +982,27 @@ class GetTopicFakeServicer(pb_grpc.PubSubServicer):
 
 
 @pytest.mark.asyncio
-async def test_get_topic_returns_none_and_sends_metadata(
-    pubsub_cfg: PubSubConfig, token_provider: FakeTokenProvider
+@pytest.mark.parametrize("can_subscribe", [False, True], ids=["denied", "allowed"])
+async def test_get_topic_returns_subscription_capability_and_sends_metadata(
+    pubsub_cfg: PubSubConfig, token_provider: FakeTokenProvider, can_subscribe: bool
 ) -> None:
-    """get_topic() succeeds (returns None) and sends the topic name + auth metadata."""
     topic = "/event/ApexCalloutEventStream"
     servicer = GetTopicFakeServicer(
-        topic_info=pb.TopicInfo(topic_name=topic, can_subscribe=True, schema_id=_SCHEMA_ID)
+        topic_info=pb.TopicInfo(
+            topic_name=topic,
+            can_subscribe=can_subscribe,
+            schema_id=_SCHEMA_ID,
+            tenant_guid="synthetic-response-tenant",
+        )
     )
     server, client = await _make_server_and_client(servicer, pubsub_cfg, token_provider)
 
     try:
         result = await client.get_topic(topic)
-        assert result is None
+        assert result.can_subscribe is can_subscribe
+        assert result.topic_name == topic
+        assert result.schema_id == _SCHEMA_ID
+        assert not hasattr(result, "tenant_guid")
         assert servicer.received_topic_name == topic
         meta = dict(servicer.received_metadata)
         assert meta.get("accesstoken") == token_provider._token.value

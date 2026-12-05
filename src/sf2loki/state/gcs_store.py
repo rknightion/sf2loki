@@ -18,7 +18,7 @@ factory without the extra installed raises ``ImportError``.
 from __future__ import annotations
 
 import asyncio
-import json
+import logging
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
@@ -29,19 +29,21 @@ from sf2loki.state.s3_store import (
     StateObjectCorruptError,
     StateStoreConflictError,
     _decode_state_object,
+    _encode_state_write,
 )
 
 if TYPE_CHECKING:
     from sf2loki.config import GcsStateConfig
 
 GcsClientFactory = Callable[[], AbstractAsyncContextManager[Any]]
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Module-level retry knobs — monkeypatched in tests to keep them fast.
 # Mirrors sinks/loki/sink.py's discipline: bounded, jittered retry around
 # transient object-store errors (5xx, TCP reset, ...). The precondition-
 # conflict (412) CAS failure is classified separately below and is never
-# retried — it means another writer won the race, not a transient blip.
+# retried. After an ambiguous retry we can verify our own earlier write.
 # ---------------------------------------------------------------------------
 _MAX_ATTEMPTS: int = 4
 _WAIT_MIN: float = 0.1
@@ -74,18 +76,21 @@ _PRECONDITION_FAILED = 412
 def _is_transient(exc: BaseException) -> bool:
     """True for a transient GCS error that is safe to retry.
 
-    Never true for the precondition-conflict CAS failure (already converted
-    to :class:`StateStoreConflictError` by the time this predicate sees it,
-    which has no ``.status`` attribute) — that one must fail fast, not retry.
+    Precondition failures are handled outside the retry loop.
     """
     if not isinstance(exc, Exception):
         return False
     status = _status_code(exc)
+    if status == _PRECONDITION_FAILED:
+        return False
     if status is not None and status >= 500:
         return True
-    # TCP resets / connection drops surface as bare OSError-family exceptions
-    # with no aiohttp response shape at all.
-    return isinstance(exc, TimeoutError | ConnectionError | OSError)
+    # The aiohttp transport also raises these on a truncated response body
+    # or disconnect before headers; neither inherits from OSError.
+    return isinstance(exc, OSError) or type(exc).__name__ in {
+        "ClientPayloadError",
+        "ServerDisconnectedError",
+    }
 
 
 async def _retry_transient(attempt: Callable[[], Any]) -> Any:
@@ -175,10 +180,7 @@ class GcsCheckpointStore:
             self._client = await self._client_cm.__aenter__()
         return self._client
 
-    async def _ensure_loaded(self) -> None:
-        """Load the JSON document into the in-memory cache if not already loaded."""
-        if self._cache is not None:
-            return
+    async def _read_generation(self) -> str | None:
         client = await self._get_client()
 
         async def _do_download_metadata() -> dict[str, Any] | None:
@@ -193,18 +195,30 @@ class GcsCheckpointStore:
                 raise
 
         meta = await _retry_transient(_do_download_metadata)
-        if meta is None:
-            self._cache = {}
-            self._generation = None
-            return
-        self._generation = str(meta["generation"])
+        return None if meta is None else str(meta["generation"])
+
+    async def _read_body(self) -> bytes:
+        client = await self._get_client()
 
         async def _do_download() -> bytes:
             result: bytes = await client.download(self._cfg.bucket, self._cfg.object_name)
             return result
 
-        body = await _retry_transient(_do_download)
+        body: bytes = await _retry_transient(_do_download)
+        return body
+
+    async def _ensure_loaded(self) -> None:
+        """Load the JSON document into the in-memory cache if not already loaded."""
+        if self._cache is not None:
+            return
+        generation = await self._read_generation()
+        if generation is None:
+            self._cache = {}
+            self._generation = None
+            return
+        body = await self._read_body()
         self._cache = _decode_state_object(body, f"gs://{self._cfg.bucket}/{self._cfg.object_name}")
+        self._generation = generation
 
     async def load(self, key: str) -> str | None:
         async with self._lock:
@@ -226,38 +240,7 @@ class GcsCheckpointStore:
                 self._fence()
             await self._ensure_loaded()
             assert self._cache is not None
-            new_cache = {**self._cache, **items}
-            client = await self._get_client()
-            body = json.dumps(new_cache).encode("utf-8")
-            precondition = (
-                {"ifGenerationMatch": "0"}
-                if self._generation is None
-                else {"ifGenerationMatch": self._generation}
-            )
-
-            async def _do_upload() -> dict[str, Any]:
-                try:
-                    result: dict[str, Any] = await client.upload(
-                        self._cfg.bucket,
-                        self._cfg.object_name,
-                        body,
-                        parameters=precondition,
-                    )
-                    return result
-                except Exception as exc:
-                    if _status_code(exc) == _PRECONDITION_FAILED:
-                        raise StateStoreConflictError(
-                            f"commit to gs://{self._cfg.bucket}/{self._cfg.object_name} lost "
-                            "a compare-and-swap race — another sf2loki instance is writing "
-                            "the same state object. Two instances sharing GCS checkpoint "
-                            "state would double-ingest and clobber each other's "
-                            "checkpoints; point each instance at its own object."
-                        ) from exc
-                    raise
-
-            resp = await _retry_transient(_do_upload)
-            self._cache = new_cache
-            self._generation = str(resp["generation"])
+            await self._write({**self._cache, **items}, "commit to")
 
     async def delete(self, key: str) -> None:
         """Remove *key* from the state document (issue #63: checkpoint repair).
@@ -276,38 +259,64 @@ class GcsCheckpointStore:
             assert self._cache is not None
             if key not in self._cache:
                 return
-            new_cache = {k: v for k, v in self._cache.items() if k != key}
-            client = await self._get_client()
-            body = json.dumps(new_cache).encode("utf-8")
-            precondition = (
-                {"ifGenerationMatch": "0"}
-                if self._generation is None
-                else {"ifGenerationMatch": self._generation}
+            await self._write({k: v for k, v in self._cache.items() if k != key}, "delete on")
+
+    async def _write(self, new_cache: dict[str, str], action: str) -> None:
+        client = await self._get_client()
+        body = _encode_state_write(new_cache)
+        previous_generation = self._generation
+        attempts = 0
+
+        async def _do_upload() -> dict[str, Any]:
+            nonlocal attempts
+            if attempts and self._fence is not None:
+                self._fence()
+            attempts += 1
+            result: dict[str, Any] = await client.upload(
+                self._cfg.bucket,
+                self._cfg.object_name,
+                body,
+                parameters={"ifGenerationMatch": previous_generation or "0"},
             )
+            return result
 
-            async def _do_upload() -> dict[str, Any]:
-                try:
-                    result: dict[str, Any] = await client.upload(
-                        self._cfg.bucket,
-                        self._cfg.object_name,
-                        body,
-                        parameters=precondition,
-                    )
-                    return result
-                except Exception as exc:
-                    if _status_code(exc) == _PRECONDITION_FAILED:
-                        raise StateStoreConflictError(
-                            f"delete on gs://{self._cfg.bucket}/{self._cfg.object_name} lost "
-                            "a compare-and-swap race — another sf2loki instance is writing "
-                            "the same state object. Two instances sharing GCS checkpoint "
-                            "state would double-ingest and clobber each other's "
-                            "checkpoints; point each instance at its own object."
-                        ) from exc
-                    raise
-
+        try:
             resp = await _retry_transient(_do_upload)
-            self._cache = new_cache
-            self._generation = str(resp["generation"])
+        except Exception as exc:
+            if _status_code(exc) != _PRECONDITION_FAILED:
+                raise
+            generation = None
+            if attempts > 1:
+                generation = await self._verify_write(body, previous_generation)
+            if generation is None:
+                raise StateStoreConflictError(
+                    f"{action} gs://{self._cfg.bucket}/{self._cfg.object_name} lost "
+                    "a compare-and-swap race — another sf2loki instance is writing "
+                    "the same state object. Two instances sharing GCS checkpoint "
+                    "state would double-ingest and clobber each other's "
+                    "checkpoints; point each instance at its own object."
+                ) from exc
+            if self._fence is not None:
+                self._fence()
+            log.warning("Recovered GCS checkpoint write after losing its acknowledgement")
+        else:
+            generation = str(resp["generation"])
+        self._cache = new_cache
+        self._generation = generation
+
+    async def _verify_write(self, intended: bytes, previous_generation: str | None) -> str | None:
+        try:
+            generation = await self._read_generation()
+            if generation is None or generation == previous_generation:
+                return None
+            # The SDK's public download does not accept generation preconditions.
+            # Bracket the bytes with live generation reads so we never adopt a
+            # token from an object version other than the one we inspected.
+            if await self._read_body() == intended and await self._read_generation() == generation:
+                return generation
+        except Exception:  # noqa: BLE001 - no proof after any failed read; keep the 412
+            return None
+        return None
 
     async def close(self) -> None:
         if self._client_cm is not None:

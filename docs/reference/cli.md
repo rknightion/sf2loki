@@ -80,7 +80,9 @@ normal on first boot.
 sf2loki doctor --config config.yaml
 ```
 
-See [Troubleshooting](../troubleshooting.md) for how to read specific WARN/FAIL rows.
+An explicit Pub/Sub topic can report `FAIL` even when Salesforce finds it. See
+[Pub/Sub subscription permissions](../troubleshooting.md#pubsub-subscription-permissions)
+for what to check, or [Troubleshooting](../troubleshooting.md) for other WARN/FAIL rows.
 
 ## `sf2loki backfill`
 
@@ -91,7 +93,7 @@ One-shot, resumable historical EventLogFile backfill into Loki. Uses its own che
 |---|---|---|
 | `--since DATE` | *(required)* | Start of the backfill window, `YYYY-MM-DD` (UTC, inclusive). |
 | `--until DATE` | now | End of the backfill window, `YYYY-MM-DD` (UTC, exclusive). |
-| `--event-types LIST` | configured types | Comma-separated ELF EventTypes to backfill. |
+| `--event-types LIST` | named types in config, or discovery if none | Comma-separated ELF EventType names (ASCII letters, digits and underscores), or `'*'` alone to discover types for the selected interval even if names are configured. |
 | `--interval {Daily,Hourly}` | `Daily` | Which ELF interval to backfill (Daily is complete per Salesforce docs). |
 | `--ingest-timestamps` | off | Push at ingest time instead of true event time (event time preserved in structured metadata key `event_time`); skips the default `backfill="true"` label strategy. |
 | `--concurrency N` | `2` | Concurrent file downloads (each spools up to 8 MiB). |
@@ -101,6 +103,10 @@ One-shot, resumable historical EventLogFile backfill into Loki. Uses its own che
 sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
+
+An invalid name or a wildcard mixed with any other entry exits with code `2` before making any
+requests. Quote `'*'` so the shell passes it as a wildcard argument instead of expanding it to
+filenames.
 
 Prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls used,
 elapsed time).
@@ -124,8 +130,9 @@ sf2loki config example > config.yaml
 Inspects and repairs checkpoints in the configured state store. See the
 [state runbook](../deployment/state.md) for stuck-watermark recovery walkthroughs.
 
-All three subcommands share `--force`, which bypasses the file store's exclusive lock — unsafe if
-the daemon is still running against the same state file.
+All three subcommands refuse by default when the config selects an HA coordinator.
+`--force` bypasses that refusal and the file store's exclusive lock. Stop the leader
+and all standbys before using it.
 
 ### `state show`
 
@@ -134,10 +141,10 @@ Pretty-prints checkpoints from the configured store. Nothing is redacted.
 | Flag | Default | Description |
 |---|---|---|
 | `--key GLOB` | `*` | `fnmatch` glob to filter checkpoint keys. |
-| `--force` | off | Bypass the exclusive lock. |
+| `--force` | off | Bypass the exclusive state-file lock and the HA refusal. |
 
 ```bash
-sf2loki state show --config config.yaml --key 'pubsub:*'
+sf2loki --config config.yaml state show --key 'pubsub:*'
 ```
 
 ### `state set`
@@ -145,7 +152,7 @@ sf2loki state show --config config.yaml --key 'pubsub:*'
 CAS-safe write of a single checkpoint key.
 
 ```bash
-sf2loki state set --config config.yaml 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
+sf2loki --config config.yaml state set 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
 ```
 
 ### `state delete`
@@ -153,5 +160,5 @@ sf2loki state set --config config.yaml 'pubsub:/event/LoginEventStream' '{"repla
 Removes a checkpoint key so its source restarts from its preset/lookback.
 
 ```bash
-sf2loki state delete --config config.yaml 'pubsub:/event/LoginEventStream'
+sf2loki --config config.yaml state delete 'pubsub:/event/LoginEventStream'
 ```

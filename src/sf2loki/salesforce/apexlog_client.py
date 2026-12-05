@@ -214,7 +214,7 @@ class ApexLogClient:
             self._metrics.apexlog_download_errors.labels(reason=f"HTTP {resp.status_code}").inc()
             if resp.status_code == 401 and not refreshed:
                 refreshed = True
-                self._tokens.invalidate()
+                self._tokens.invalidate(tok)
                 tok = await self._tokens.token()
                 continue
             if resp.status_code == 403 and _REQUEST_LIMIT_ERROR_CODE in resp.text:
