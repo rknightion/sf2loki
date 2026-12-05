@@ -498,11 +498,13 @@ sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
 
-`--since`/`--until` are `YYYY-MM-DD` (UTC); `--until` defaults to now. `--event-types` defaults to
-the types configured under `sources.eventlogfile.event_types` (or discovers all types the org
-produces if only `["*"]` is configured). `--concurrency` (default 2) bounds concurrent file
-downloads. Configured `sources.eventlogfile.transforms` (PII redaction) apply to backfilled rows
-too; sampling does not.
+`--since`/`--until` are `YYYY-MM-DD` (UTC); `--until` defaults to now. Pass comma-separated bare
+EventType names (ASCII letters, digits and underscores), or pass `--event-types '*'` on its own
+to discover all types for the selected interval, even if the config names specific types. Without
+the flag, backfill uses the named types in `sources.eventlogfile.event_types` and falls back to
+discovery if there are none. See the [CLI reference](docs/reference/cli.md#sf2loki-backfill).
+`--concurrency` (default 2) bounds concurrent file downloads. Configured
+`sources.eventlogfile.transforms` (PII redaction) apply to backfilled rows too; sampling does not.
 
 Loki rejects samples with timestamps older than its out-of-order window
 (`reject_old_samples_max_age`, default 168h/7d), so there are two strategies for pushing history:

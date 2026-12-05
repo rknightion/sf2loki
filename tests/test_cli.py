@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -305,3 +306,45 @@ sink:
     capsys.readouterr()
 
     assert rc_check == rc_run == rc_backfill == 2
+
+
+@pytest.mark.parametrize(
+    ("event_types", "diagnostics"),
+    [
+        ("Login,Report'", (repr("Report'"), "[A-Za-z0-9_]+")),
+        (r"Login,Report\Export", (repr(r"Report\Export"), "[A-Za-z0-9_]+")),
+        ("Login,*", ("'*' cannot be combined",)),
+        ("", ("at least 1 character",)),
+    ],
+    ids=["stray-quote", "stray-backslash", "mixed-wildcard", "empty-flag"],
+)
+def test_backfill_rejects_invalid_event_types_before_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    event_types: str,
+    diagnostics: tuple[str, ...],
+) -> None:
+    # Stop at dispatch even on a regression: the invalid tokens must never
+    # enter the backfill runner or reach any outbound call.
+    runner = Mock(side_effect=AssertionError("backfill entered with invalid event types"))
+    monkeypatch.setattr("sf2loki.backfill.run_backfill", runner)
+
+    rc = main(
+        [
+            "--config",
+            str(_valid_config(tmp_path)),
+            "backfill",
+            "--since",
+            "2026-01-01",
+            "--event-types",
+            event_types,
+        ]
+    )
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "--event-types" in err
+    for diagnostic in diagnostics:
+        assert diagnostic in err
+    runner.assert_not_called()

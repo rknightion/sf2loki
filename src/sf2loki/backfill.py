@@ -229,14 +229,15 @@ async def _resolve_event_types(
     event_types: list[str] | None,
     interval: str,
 ) -> list[str]:
-    """Resolve which ELF EventTypes to backfill (see module docstring §1)."""
-    if event_types:
-        return list(event_types)
-    configured = [
-        t.name for t in cfg.sources.eventlogfile.event_types if t.name != EVENT_TYPE_WILDCARD
-    ]
-    if configured:
-        return configured
+    """Resolve which ELF EventTypes to backfill for the selected interval."""
+    if event_types != [EVENT_TYPE_WILDCARD]:
+        if event_types:
+            return list(event_types)
+        configured = [
+            t.name for t in cfg.sources.eventlogfile.event_types if t.name != EVENT_TYPE_WILDCARD
+        ]
+        if configured:
+            return configured
     try:
         return await client.list_event_types(interval)
     except EventLogFileError as exc:
@@ -721,6 +722,8 @@ async def run_backfill(
 
     ``cfg`` must be a single-org view (see ``config.as_single_org_view``): the CLI
     resolves ``--org`` to one org before calling, so ``cfg.salesforce`` is set.
+    ``event_types`` is a validated list of names, ``["*"]`` to force discovery for
+    ``interval``, or ``None`` to use the configured types and their discovery fallback.
 
     ``org_name`` namespaces the checkpoint key per org (issue #40) — the CLI
     should pass the resolved org's ``name`` (``config.select_org``/

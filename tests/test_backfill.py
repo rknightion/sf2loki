@@ -25,6 +25,7 @@ from pydantic import SecretStr
 
 from sf2loki import backfill as backfill_module
 from sf2loki.backfill import parse_backfill_date, run_backfill
+from sf2loki.cli import main
 from sf2loki.config import Config
 from sf2loki.salesforce.eventlogfile_client import EventLogFileMeta
 from sf2loki.sinks.loki import sink as sink_module
@@ -838,6 +839,41 @@ async def test_wildcard_only_config_triggers_discovery(tmp_path, private_key_pem
     )
 
     assert code == 0
+
+
+@pytest.mark.parametrize(
+    ("event_types", "expected_listings"),
+    [("*", ["API"]), ("Login, API", ["Login", "API"]), (None, ["Report"])],
+    ids=["force-discovery", "named-types", "use-config"],
+)
+@respx.mock
+def test_cli_backfill_resolves_event_types_for_selected_interval(
+    tmp_path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    event_types: str | None,
+    expected_listings: list[str],
+) -> None:
+    cfg = _make_cfg(
+        tmp_path, private_key_pem, sources={"eventlogfile": {"event_types": ["Report"]}}
+    )
+    monkeypatch.setattr("sf2loki.cli.load", lambda _path: cfg)
+    _mock_token()
+    requests = _mock_list_files({"API": []})
+    argv = ["backfill", "--since", "2026-06-01", "--interval", "Hourly"]
+    if event_types is not None:
+        argv += ["--event-types", event_types]
+
+    assert main(argv) == 0
+
+    queries = [request.url.params["q"] for request in requests]
+    assert all("Interval='Hourly'" in query for query in queries)
+    discovery = [query for query in queries if "GROUP BY EventType" in query]
+    assert len(discovery) == (1 if event_types == "*" else 0)
+    listings = [query for query in queries if "GROUP BY EventType" not in query]
+    assert len(listings) == len(expected_listings)
+    for query, event_type in zip(listings, expected_listings, strict=True):
+        assert f"WHERE EventType='{event_type}'" in query
 
 
 # ---------------------------------------------------------------------------
