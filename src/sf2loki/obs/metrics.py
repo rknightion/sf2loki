@@ -11,7 +11,8 @@ are unchanged.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol, cast
 
 from opentelemetry.sdk.metrics import MeterProvider
@@ -26,6 +27,26 @@ from sf2loki import __version__
 
 if TYPE_CHECKING:
     from sf2loki.config import TelemetryConfig
+    from sf2loki.model import LogEntry
+
+_DROP_ATTR_KEYS = ("source", "event_type", "org")
+
+
+def record_entries_dropped(metrics: Metrics, entries: Sequence[LogEntry], reason: str) -> None:
+    """Count losses by stream identity, omitting missing or empty attributes.
+
+    Only source, event type and configured org name are copied from the
+    entry labels. Salesforce IDs and payload metadata are not attributes.
+    """
+    groups: Counter[tuple[tuple[str, str], ...]] = Counter()
+    for entry in entries:
+        key = tuple(
+            (name, entry.labels[name]) for name in _DROP_ATTR_KEYS if entry.labels.get(name)
+        )
+        groups[key] += 1
+    for key, count in groups.items():
+        metrics.loki_entries_dropped.labels(reason=reason, **dict(key)).inc(count)
+
 
 # Empty attribute mapping reused for unlabelled instruments.
 _NO_ATTRS: dict[str, str] = {}
@@ -248,6 +269,16 @@ class _MetricsView:
         rec = self._cache.get((base, want))
         return None if rec is None else rec.get(field)
 
+    def sum_samples(self, name: str) -> float:
+        """Sum one sample across every attribute set; return zero if absent."""
+        self._refresh()
+        base, field = self._candidate(name)
+        return sum(
+            rec.get(field, 0.0)
+            for (instrument, _), rec in self._cache.items()
+            if instrument == base
+        )
+
 
 class Metrics:
     """Container for all sf2loki metrics, backed by an OTel ``MeterProvider``.
@@ -315,7 +346,7 @@ class Metrics:
         self.loki_entries_dropped = _Counter(
             meter.create_counter(
                 "sf2loki_loki_entries_dropped",
-                description="Loki entries dropped as undeliverable (permanent errors), per reason",
+                description="Loki entries dropped by rejection or budget, by stream and reason",
             )
         )
         self.pipeline_entries_abandoned = _Counter(

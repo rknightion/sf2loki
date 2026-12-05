@@ -53,10 +53,11 @@ differently:
 - **`RetryableSinkError`** — transport failure, 429, 5xx, or an auth/config error (401/403).
   The batch is intact; the pipeline backs off and retries the *same* batch, honouring
   `Retry-After` where the sink parses one.
-- **`PermanentSinkError`** — a 400 or 413 the sink cannot recover from even after a 413 splits
-  the batch. The pipeline drops the offending entry/batch, counts it
-  (`sf2loki_loki_entries_dropped{reason=...}`), and advances the checkpoint past it — a single
-  poison payload must never wedge the whole pipeline.
+- **`PermanentSinkError`** - a rejection the sink cannot recover from. Loki 400 and 413
+  responses cause the sink to split a batch and send what it can. Only rejected entries count
+  toward [`sf2loki_loki_entries_dropped`](observability/metrics.md#instruments) once the split
+  finishes. A rejection that reaches the pipeline counts the whole failed batch. The checkpoint
+  can advance past discarded entries so a single bad payload cannot stall delivery.
 
 The only implementation today is `sf2loki.sinks.loki.sink.LokiSink` (protobuf+snappy by default,
 JSON+gzip for debugging), but nothing about the pipeline is Loki-specific — a second `Sink` could
