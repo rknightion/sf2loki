@@ -39,6 +39,4 @@ sink:
     url: https://logs-prod-xx.grafana.net/loki/api/v1/push
     tenant_id: "123456"
     auth_token_file: /etc/sf2loki/secrets/loki-token
-    structured_metadata_fields:
-      - user_id
-      - username
+    structured_metadata_fields: [CreatedById]

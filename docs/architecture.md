@@ -250,9 +250,9 @@ job, service_name, source, event_type, sf_org_id, environment, org
 A startup guard (`guard_labels`/`guard_static_labels`) rejects any operator-supplied
 `sink.loki.labels` key outside that set, and separately rejects `source`/`event_type` from ever
 appearing there — those two are per-entry identity set by the sources themselves, and a static
-override would collapse stream separation across every entry. Everything high-cardinality
-(`user_id`, `source_ip`, `replay_id`, session keys, arbitrary object/CSV columns) goes into
-`structured_metadata` or the JSON `line`, never a label. That discipline is what keeps active
+override would collapse stream separation across every entry. Keep high-cardinality data out of
+stream labels. See [structured metadata and labels](sources/index.md#label-cardinality-discipline)
+for how to make fields filterable without adding streams. That discipline is what keeps active
 Loki streams in roughly the 30–90 range for a typical deployment regardless of event volume — see
 [Metrics](observability/metrics.md) for the cardinality-relevant gauges to watch.
 

@@ -6,52 +6,24 @@ Supports any sObject that Salesforce surfaces as a queryable EventLog object
 (e.g. LoginEvent, ApiEvent). Uses FIELDS(ALL) which requires LIMIT <=200
 (Salesforce documented constraint).
 
-Checkpoint format (JSON string, per ``eventlog_objects:<name>`` key):
-``{"last_ts": "<timestamp_field value>", "ids": ["<record Id>", ...]}``.
-The query cursor is ``timestamp_field >= last_ts`` (not ``>``): with a strict
-``>`` a timestamp tie at the page boundary (the 201st record sharing the
-200th's timestamp) would be skipped forever. The re-fetched boundary records
-are deduped via the rolling ``ids`` window (mirroring the ELF source's
-carried-ids design). Within a cycle, full pages trigger follow-up queries
-(drain-until-short-page) so throughput is not capped at 200 per poll interval.
-Backward compatibility: a pre-upgrade checkpoint is the bare timestamp string;
-it loads as ``last_ts`` with an empty id window (the single boundary record is
-re-emitted once — an accepted at-least-once duplicate).
+Checkpoints store ``last_ts`` and, for standard objects, a rolling ``ids``
+window. The ASC path adds the usual ``Id`` tiebreak once an Id is known. A
+record with an invalid timestamp can ship with the previous good watermark.
 
-Checkpoint poisoning guards: a record with a null/unparseable timestamp is
-still shipped but carries the previous good watermark (never ``""``/``"None"``,
-which would render ``WHERE EventDate > `` -> MALFORMED_QUERY -> crash-loop),
-and a loaded watermark is validated before being interpolated into SOQL —
-garbage falls back to the lookback default with a WARNING.
+Stored RTEM Big Objects reject ascending and compound order. Their ``Id`` is
+a placeholder, so the DESC drain uses ``EventIdentifier`` and stores all
+committed keys at ``last_ts`` in the additive ``event_identifiers`` field.
+The inclusive timestamp cursor can then refetch the boundary without
+re-emitting any recorded row. Bare timestamp and older JSON checkpoints
+retain their watermark, but carry no usable Big Object dedup keys.
 
-Big Objects (the stored RTEM event family — LoginEvent, ApiEvent,
-FileEventStore, *EventStore, ...) reject ORDER BY ASC and have no
-nextRecordsUrl pagination. Set ``big_object: true`` per object to poll them:
-the source then drains newest-first (ORDER BY <ts> DESC) with a ratcheting
-upper bound and re-sorts each cycle's window ascending before emitting, so the
-watermark/dedup/checkpoint semantics match the ASC path. FIELDS(ALL) itself
-works on Big Objects; only the ASC order was the problem.
-
-Tie-boundary progress (issue #38): a full page (``_PAGE_LIMIT``) can consist
-entirely of records sharing one timestamp (bulk loads, second-granularity
-fields) — without a secondary cursor the watermark could never rise past that
-instant. The ASC path adds an ``Id`` tiebreak (``ts > wm OR (ts = wm AND Id >
-last_id)``, ``ORDER BY ts ASC, Id ASC``) once a prior id is known. Big Objects
-reject a compound ``ORDER BY``, so the DESC drain gets the same guarantee via
-a page-aware ``Id NOT IN (...)`` escape at the stuck boundary instead. A stall
-that repeats at the exact same boundary across POLL CYCLES (not just within
-one cycle's drain-until-short-page loop) escalates from WARNING to ERROR and
-increments ``metrics.watermark_stalls`` — that pattern means the tiebreak
-itself can't make progress (e.g. every id at that instant is already
-committed), a permanent halt worth alerting on.
-
-Catch-up memory bound (issue #46): the DESC drain fully sweeps a cycle's
-window (needed to find the true oldest boundary) but RETAINS at most
-``max_catchup_records`` (0 = unbounded) — once exceeded, the newest-collected
-overflow is evicted. Nothing is lost: the committed watermark only advances
-through the retained (oldest) slice, so a later cycle's ordinary ``>=`` cursor
-naturally re-discovers the evicted newer slice. This bounds memory for a
-post-outage catch-up without changing per-cycle checkpoint semantics.
+A full page at one timestamp is drained through bounded identifier ranges at
+that instant before moving below it. If the sweep fails, no partial window is
+emitted. Otherwise the oldest uncommitted slice (at most ``max_catchup_records``,
+0 = unbounded) ships oldest-first. Newer overflow is picked up on a later poll;
+the cap is not a limit on the number of committed keys at one timestamp.
+Big Object entries share immutable cursor snapshots within a timestamp to
+bound serialization work; a crash between snapshots can replay a suffix.
 
 checkpoint_only advance (issue #64): when a cycle's cursor advances (rows were
 fetched and their ids entered the dedup window) but every row was dropped by a
@@ -71,7 +43,8 @@ import json
 import logging
 import random
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sf2loki.config import EventLogObjectConfig, EventLogObjectsConfig
@@ -90,8 +63,8 @@ from sf2loki.transforms import compile_rules
 # FIELDS(ALL) requires LIMIT <=200 (Salesforce documented constraint).
 _PAGE_LIMIT = 200
 
-# Rolling id-dedup window carried in the checkpoint. Must exceed _PAGE_LIMIT so
-# a full page of boundary ties can never evict its own ids mid-drain.
+# Rolling Id tail for the ASC path only. Big Objects keep the whole current
+# boundary and do not carry keys from older timestamps.
 _MAX_CARRIED_IDS = 500
 
 # Consecutive per-object cycle failures at which the skip log escalates to ERROR.
@@ -117,19 +90,15 @@ def _watermark_datetime(value: str) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
-def _parse_checkpoint(raw: str) -> tuple[str, list[str]]:
-    """Decode a stored checkpoint, accepting both formats.
-
-    New format: JSON ``{"last_ts": ..., "ids": [...]}``. Legacy format: the bare
-    timestamp string (loads with an empty id window).
-    """
+def _parse_checkpoint(raw: str, *, big_object: bool = False) -> tuple[str, list[str]]:
+    """Read the same watermark across modes, but never trust a legacy Big Object Id."""
     try:
         parsed = json.loads(raw)
     except ValueError:
         return raw, []
     if isinstance(parsed, dict):
         wm = str(parsed.get("last_ts") or "")
-        raw_ids = parsed.get("ids", [])
+        raw_ids = parsed.get("event_identifiers" if big_object else "ids", [])
         ids = [str(i) for i in raw_ids] if isinstance(raw_ids, list) else []
         return wm, ids
     # Some other JSON scalar (a legacy value that happened to parse): treat the
@@ -141,6 +110,15 @@ def _id_of(record: dict[str, object]) -> str:
     return str(record.get("Id") or "")
 
 
+def _event_identifier_of(record: dict[str, object]) -> str:
+    value = record.get("EventIdentifier")
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise SoqlError(
+            "Big Object row has no usable EventIdentifier; check field access and object support"
+        )
+    return value
+
+
 def _ts_of(record: dict[str, object], field: str) -> str:
     return str(record.get(field) or "")
 
@@ -150,9 +128,11 @@ def _escape_soql_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
-def _soql_id_list(ids: Sequence[str]) -> str:
-    """A quoted, comma-separated SOQL literal list for an ``Id IN``/``NOT IN`` clause."""
-    return ", ".join(f"'{_escape_soql_string(i)}'" for i in ids)
+@dataclass(frozen=True, slots=True)
+class _BigObjectRow:
+    identifier: str
+    timestamp: datetime
+    record: dict[str, object]
 
 
 class EventLogObjectsSource:
@@ -295,7 +275,7 @@ class EventLogObjectsSource:
             watermark = ""
             window: list[str] = []
         else:
-            watermark, window = _parse_checkpoint(raw)
+            watermark, window = _parse_checkpoint(raw, big_object=obj.big_object)
 
         if not _is_valid_watermark(watermark):
             if raw is not None:
@@ -311,16 +291,12 @@ class EventLogObjectsSource:
             default_wm = datetime.now(UTC) - obj.lookback
             # Format as SOQL datetime literal: ISO-8601 with Z suffix.
             watermark = default_wm.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        # issue #64: track whether the cursor moves without anything actually
-        # being emitted (every row dropped/sampled out), so a checkpoint_only
-        # token can still durably commit the advance at cycle end.
-        initial_watermark, initial_window = watermark, list(window)
-        emitted_any = False
+            if obj.big_object:
+                window = []  # Those keys were scoped to a watermark we no longer know.
 
         if obj.big_object:
             try:
-                records = await self._drain_big_object(obj, watermark, stop)
+                records = await self._drain_big_object(obj, watermark, set(window), stop)
             except SoqlThrottledError as exc:
                 self._cycle_throttled = True
                 self._metrics.soql_poll_errors.labels(
@@ -350,20 +326,14 @@ class EventLogObjectsSource:
                 )
                 return
 
-            seen = set(window)
-            records = [r for r in records if _id_of(r) not in seen]
-
-            for record in records:
-                if stop.is_set():
-                    return
-                entry, watermark, window = self._emit_record(obj, key, record, watermark, window)
-                if entry is not None:
-                    emitted_any = True
-                    yield entry
+            for entry in self._big_object_entries(obj, key, records, watermark, window, stop):
+                yield entry
             self._consecutive_failures.pop(obj.name, None)
-            if not emitted_any and (watermark, window) != (initial_watermark, initial_window):
-                yield self._checkpoint_only_entry(key, watermark, window)
             return
+
+        # issue #64: a fully filtered/sampled ASC cycle needs a checkpoint-only token.
+        initial_watermark, initial_window = watermark, window
+        emitted_any = False
 
         # --- 2/3. Drain pages until a short page (or no progress) ---
         while True:
@@ -462,6 +432,51 @@ class EventLogObjectsSource:
         if not emitted_any and (watermark, window) != (initial_watermark, initial_window):
             yield self._checkpoint_only_entry(key, watermark, window)
 
+    def _big_object_entries(
+        self,
+        obj: EventLogObjectConfig,
+        key: str,
+        records: list[_BigObjectRow],
+        watermark: str,
+        window: list[str],
+        stop: asyncio.Event,
+    ) -> Iterator[LogEntry]:
+        """Emit forward-only snapshots of the processed prefix of each timestamp."""
+        timestamp = _watermark_datetime(watermark)
+        snapshot: CheckpointToken | None = None
+        # JSON key bytes are within a constant factor of this weight, even
+        # with escaping. Include the durable prefix: doubling just the new
+        # key count would copy a large resumed boundary at every checkpoint.
+        weight = sum(len(identifier) + 1 for identifier in window)
+        next_snapshot_at = 0
+        dirty = False
+        for index, row in enumerate(records):
+            if stop.is_set():
+                return
+            if row.timestamp != timestamp:
+                timestamp = row.timestamp
+                snapshot, window, weight = None, [], 0
+            watermark = _ts_of(row.record, obj.timestamp_field)
+            window.append(row.identifier)
+            weight += len(row.identifier) + 1
+            dirty = True
+            if not self._keep_record(obj, row.record, row.identifier):
+                continue
+            group_end = index + 1 == len(records) or records[index + 1].timestamp != timestamp
+            if snapshot is None or weight >= next_snapshot_at or group_end:
+                value = self._checkpoint_value(key, window, watermark, big_object=True)
+                snapshot = CheckpointToken(key=key, value=value)
+                next_snapshot_at = 2 * weight
+                dirty = False
+            # Only this entry and entries yielded earlier (or intentionally
+            # filtered/sampled) can be covered by the token.
+            yield self._build_entry(obj, row.record, timestamp, snapshot)
+
+        if dirty and not stop.is_set():
+            # The retained slice ended with filtered/sampled rows. Queue their
+            # advance behind the real entries, never ahead of them.
+            yield self._checkpoint_only_entry(key, watermark, window, big_object=True)
+
     def _emit_record(
         self,
         obj: EventLogObjectConfig,
@@ -470,66 +485,74 @@ class EventLogObjectsSource:
         watermark: str,
         window: list[str],
     ) -> tuple[LogEntry | None, str, list[str]]:
-        """Advance the cursor from *record* and build its LogEntry (or None if dropped).
-
-        Shared by the ASC and big-object fetch paths — the ONLY difference between
-        the two modes is how records are fetched/ordered; per-record shaping,
-        watermark/id-window advance, transforms, sampling, and checkpointing are
-        identical. Returns the advanced (watermark, window) so the caller threads
-        them into the next record (and into the committed CheckpointToken).
-
-        The watermark/window advance from the ORIGINAL record BEFORE transforms —
-        the watermark is the query cursor and the id is the dedup key, so both must
-        use the real Salesforce values even when a transform redacts them. This runs
-        for dropped/sampled-out records too, so their Id enters the dedup window.
-        The watermark advances only on a VALID timestamp; a null/garbage one keeps
-        the previous good watermark (never ""/"None", which would poison the next
-        WHERE clause).
-        """
-        ts_field_val = str(record.get(obj.timestamp_field) or "")
-        if _is_valid_watermark(ts_field_val):
-            watermark = ts_field_val
-        record_id = str(record.get("Id") or "")
+        """Advance the ASC cursor from the original record before shaping."""
+        ts_field_val = _ts_of(record, obj.timestamp_field)
+        timestamp = _watermark_datetime(ts_field_val)
+        record_id = _id_of(record)
         if record_id:
             window = [*window, record_id][-_MAX_CARRIED_IDS:]
+        if timestamp is not None:
+            watermark = ts_field_val
 
-        if self._transforms.apply(record) is None:
+        if not self._keep_record(obj, record, record_id):
             return None, watermark, window
+        checkpoint = CheckpointToken(key=key, value=self._checkpoint_value(key, window, watermark))
+        entry = self._build_entry(
+            obj, record, timestamp or _watermark_datetime(watermark), checkpoint
+        )
+        return entry, watermark, window
+
+    def _keep_record(
+        self, obj: EventLogObjectConfig, record: dict[str, object], record_id: str
+    ) -> bool:
+        """Apply transforms in place, then decide whether to sample out the row."""
+        if self._transforms.apply(record) is None:
+            return False
         if obj.sample < 1.0 and not should_keep(
             record_id or json.dumps(record, sort_keys=True, default=str), obj.sample
         ):
             self._metrics.entries_sampled_out.labels(
                 source="eventlog_objects", event_type=obj.name
             ).inc()
-            return None, watermark, window
+            return False
+        return True
 
+    def _build_entry(
+        self,
+        obj: EventLogObjectConfig,
+        record: dict[str, object],
+        fallback: datetime | None,
+        checkpoint: CheckpointToken,
+    ) -> LogEntry:
         ts, used_fallback = extract_timestamp_checked(
             record,
             field_names=(obj.timestamp_field, "EventDate", "CreatedDate"),
-            fallback=_watermark_datetime(watermark),
+            fallback=fallback,
         )
         if used_fallback:
             self._metrics.timestamp_fallbacks.labels(source="eventlog_objects").inc()
         line, sm = route_fields(record, self._sm_fields)
 
-        labels: dict[str, str] = {"source": "eventlog_objects", "event_type": obj.name}
-        checkpoint = CheckpointToken(key=key, value=self._checkpoint_value(key, window, watermark))
-        entry = LogEntry(
+        return LogEntry(
             timestamp=ts,
-            labels=labels,
+            labels={"source": "eventlog_objects", "event_type": obj.name},
             line=line,
             structured_metadata=sm,
             checkpoint=checkpoint,
         )
-        return entry, watermark, window
 
-    def _checkpoint_value(self, key: str, window: list[str], watermark: str) -> str:
+    def _checkpoint_value(
+        self, key: str, window: list[str], watermark: str, *, big_object: bool = False
+    ) -> str:
         """Serialize the checkpoint JSON, reusing the previous string verbatim
         when (watermark, window) is unchanged since the last call for *key*
         (issue #69) — avoids re-serializing the up-to-500-entry id window when
         nothing actually changed (e.g. consecutive rows with no Id and no
         valid timestamp).
         """
+        if big_object:
+            return json.dumps({"last_ts": watermark, "ids": [], "event_identifiers": window})
+
         window_t = tuple(window)
         cached = self._checkpoint_cache.get(key)
         if cached is not None and cached[0] == watermark and cached[1] == window_t:
@@ -538,15 +561,11 @@ class EventLogObjectsSource:
         self._checkpoint_cache[key] = (watermark, window_t, value)
         return value
 
-    def _checkpoint_only_entry(self, key: str, watermark: str, window: list[str]) -> LogEntry:
-        """A checkpoint_only LogEntry so a fully-filtered/sampled cycle still
-        durably advances the stored watermark (issue #64; mirrors
-        ``pubsub_source._keepalive_entry``): the cursor moved (rows were
-        dropped/sampled, each still entering the id-dedup window) but nothing
-        was emitted, so without this token the next cycle would deterministically
-        re-fetch and re-drop the identical window forever.
-        """
-        value = self._checkpoint_value(key, window, watermark)
+    def _checkpoint_only_entry(
+        self, key: str, watermark: str, window: list[str], *, big_object: bool = False
+    ) -> LogEntry:
+        """Advance a filtered/sampled tail through the FIFO queue without a log line."""
+        value = self._checkpoint_value(key, window, watermark, big_object=big_object)
         return LogEntry(
             timestamp=datetime.now(UTC),
             labels={},
@@ -575,137 +594,143 @@ class EventLogObjectsSource:
         self._stall_boundaries[obj.name] = boundary
 
     async def _drain_big_object(
-        self, obj: EventLogObjectConfig, watermark: str, stop: asyncio.Event
-    ) -> list[dict[str, object]]:
-        """Fetch this cycle's window for a Big Object, returned sorted ASC.
+        self,
+        obj: EventLogObjectConfig,
+        watermark: str,
+        seen: set[str],
+        stop: asyncio.Event,
+    ) -> list[_BigObjectRow]:
+        """Sweep newest-first, then emit the oldest uncommitted slice first.
 
-        Big Objects reject ORDER BY ASC and expose no nextRecordsUrl pagination
-        (verified against the dev org), so we page newest-first with ORDER BY
-        <ts> DESC and a ratcheting upper bound: each full page lowers the bound to
-        its oldest timestamp (``<=`` so a tie straddling the 200-row boundary is
-        re-fetched and deduped, never skipped — the mirror of the ASC path's
-        ``>=`` + id-window). The collected window is sorted ASCENDING before
-        return so :meth:`_emit_record` advances the watermark forward monotonically
-        exactly as in the ASC mode — keeping crash-safety identical.
-
-        Tie escape (issue #38): a full page can consist entirely of records
-        sharing ONE timestamp (the ratchet can't lower the bound at all). Big
-        Objects reject a compound ``ORDER BY`` (no ``, Id`` tiebreak like the
-        ASC path), so instead this pages through that exact boundary via
-        ``Id NOT IN (...)`` (a page-aware id window scoped to just this tied
-        timestamp) until a short page confirms it is exhausted, then resumes
-        the normal ratchet strictly below it. Only if THAT escape also makes no
-        progress is it a genuine stall.
-
-        Memory bound (issue #46): ``collected`` is bounded to
-        ``obj.max_catchup_records`` (0 = unbounded) via an
-        insertion-ordered eviction — since pages arrive newest-first, the
-        OLDEST-inserted entries are the NEWEST timestamps, so evicting from the
-        front once over the cap keeps exactly the oldest-known records so far.
-        Nothing is lost: the full sweep still runs to completion (needed to
-        find the true oldest boundary), and the discarded newest overflow is
-        naturally re-discovered by a LATER cycle's ordinary ``>=`` cursor once
-        the watermark has advanced through this cycle's retained (older) slice.
-
-        Shutdown note: ``stop`` is checked before each page query, so a large
-        multi-page catch-up aborts promptly on shutdown instead of draining to
-        completion. On abort the whole window is discarded (returns empty — emit
-        nothing, leave the watermark uncommitted) rather than returning the
-        partially-drained *newest* slice: emitting that would advance the
-        watermark past the un-drained older records and lose them. Next cycle
-        re-drains from the same watermark (at-least-once, no gap).
+        Never return a partial sweep on shutdown or a failed query: its newer
+        rows could move the watermark past an unproven older boundary.
         """
         cap = obj.max_catchup_records
-        collected: OrderedDict[str, dict[str, object]] = OrderedDict()
-        upper: str | None = None
+        collected: OrderedDict[str, _BigObjectRow] = OrderedDict()
+        floor = f"{obj.timestamp_field} >= {to_soql_datetime_literal(watermark)}"
+        upper: datetime | None = None
         upper_exclusive = False
-        tie_ts: str | None = None
-        tie_ids: list[str] = []
+        boundary_keys: set[str] = set()
 
-        def oldest_dt(value: str) -> datetime:
-            return _watermark_datetime(value) or datetime.max.replace(tzinfo=UTC)
+        def collect(row: _BigObjectRow) -> None:
+            # Committed boundary rows must not take up buffer slots. Otherwise
+            # a cap smaller than a tie can keep admitting only known rows.
+            if row.identifier not in seen and row.identifier not in collected:
+                collected[row.identifier] = row
+                if cap and len(collected) > cap:
+                    collected.popitem(last=False)
 
-        while True:
-            if stop.is_set():
-                return []
-            clauses = [f"{obj.timestamp_field} >= {to_soql_datetime_literal(watermark)}"]
-            if tie_ts is not None:
-                clauses.append(f"{obj.timestamp_field} = {to_soql_datetime_literal(tie_ts)}")
-                if tie_ids:
-                    clauses.append(f"Id NOT IN ({_soql_id_list(tie_ids)})")
-            elif upper is not None:
+        while not stop.is_set():
+            where = floor
+            if upper is not None:
                 op = "<" if upper_exclusive else "<="
-                clauses.append(f"{obj.timestamp_field} {op} {to_soql_datetime_literal(upper)}")
-            soql = (
-                f"SELECT FIELDS(ALL) FROM {obj.name} "
-                f"WHERE {' AND '.join(clauses)} "
-                f"ORDER BY {obj.timestamp_field} DESC "
-                f"LIMIT {_PAGE_LIMIT}"
-            )
-            page = [record async for record in self._soql.query(soql)]
+                literal = to_soql_datetime_literal(upper.isoformat())
+                where += f" AND {obj.timestamp_field} {op} {literal}"
+            page = await self._query_big_object_page(obj, where)
+            if upper is not None and page:
+                newest = page[0].timestamp
+                if newest > upper or (upper_exclusive and newest == upper):
+                    raise SoqlError("Big Object DESC page did not respect its upper time bound")
 
-            new_ids: list[str] = []
-            for record in page:
-                rid = _id_of(record)
-                if rid and rid not in collected:
-                    collected[rid] = record
-                    new_ids.append(rid)
-            if new_ids:
-                self._stall_boundaries.pop(obj.name, None)
-            if cap:
-                while len(collected) > cap:
-                    collected.popitem(last=False)  # evict newest-so-far overflow
-
-            distinct_ts = {_ts_of(r, obj.timestamp_field) for r in page}
-            short_page = len(page) < _PAGE_LIMIT
-
-            if tie_ts is not None:
-                if short_page:
-                    # Tie group at tie_ts fully drained: resume the normal
-                    # ratchet strictly below it.
-                    upper, upper_exclusive, tie_ts, tie_ids = tie_ts, True, None, []
-                    continue
-                if not new_ids:
-                    self._record_watermark_stall(
-                        obj,
-                        tie_ts,
-                        f"eventlog_objects[{obj.name}]: a full DESC page at the tied "
-                        f"boundary {tie_ts} added no new records even via the Id NOT IN "
-                        f"escape (>{_PAGE_LIMIT} rows share one timestamp?); stopping "
-                        "drain to avoid a hot loop",
-                    )
-                    break
-                tie_ids.extend(new_ids)
-                continue
-
-            if short_page:
-                break  # window fully drained
-
-            if len(distinct_ts) == 1:
-                # The WHOLE page shares one timestamp: the ratchet can't lower
-                # the bound at all. Switch to the Id NOT IN escape instead of
-                # giving up.
-                tie_ts = next(iter(distinct_ts))
-                tie_ids = [rid for r in page if (rid := _id_of(r))]
-                continue
-
-            if not new_ids:
-                self._record_watermark_stall(
-                    obj,
-                    upper or watermark,
-                    f"eventlog_objects[{obj.name}]: a full DESC page at bound {upper} "
-                    "added no new records; stopping drain to avoid a hot loop",
-                )
+            if len(page) < _PAGE_LIMIT:
+                for row in page:
+                    collect(row)
                 break
 
-            # Lower the bound to this page's oldest timestamp for the next sub-query.
-            upper = min(distinct_ts, key=oldest_dt)
-            upper_exclusive = False
+            oldest = page[-1].timestamp
+            if oldest != upper:
+                boundary_keys.clear()
+            upper = oldest
+            upper_exclusive = page[0].timestamp == upper
+            if upper_exclusive:
+                # Timestamp alone cannot page through this group. Only move
+                # strictly below it after every identifier range is drained.
+                async for row in self._drain_big_object_tie(obj, page, boundary_keys, stop):
+                    collect(row)
+                boundary_keys.clear()
+                if upper == _watermark_datetime(watermark):
+                    break  # The inclusive lower boundary was just drained.
+            else:
+                for row in page:
+                    collect(row)
+                    if row.timestamp == upper:
+                        boundary_keys.add(row.identifier)
+        if stop.is_set():
+            return []
+        return sorted(collected.values(), key=lambda r: r.timestamp)
 
-        return sorted(
-            collected.values(),
-            key=lambda r: (
-                _watermark_datetime(_ts_of(r, obj.timestamp_field))
-                or datetime.min.replace(tzinfo=UTC)
-            ),
+    async def _query_big_object_page(
+        self, obj: EventLogObjectConfig, where: str
+    ) -> list[_BigObjectRow]:
+        soql = (
+            f"SELECT FIELDS(ALL) FROM {obj.name} "
+            f"WHERE {where} ORDER BY {obj.timestamp_field} DESC LIMIT {_PAGE_LIMIT}"
         )
+        page: list[_BigObjectRow] = []
+        page_keys: set[str] = set()
+        async for record in self._soql.query(soql):
+            identifier = _event_identifier_of(record)
+            timestamp = _watermark_datetime(_ts_of(record, obj.timestamp_field))
+            if timestamp is None or (page and timestamp > page[-1].timestamp):
+                raise SoqlError("Big Object DESC page has an invalid or out-of-order timestamp")
+            if identifier in page_keys:
+                raise SoqlError("Big Object page has duplicate EventIdentifier values")
+            page_keys.add(identifier)
+            page.append(_BigObjectRow(identifier, timestamp, record))
+        return page
+
+    async def _drain_big_object_tie(
+        self,
+        obj: EventLogObjectConfig,
+        seed: list[_BigObjectRow],
+        boundary_keys: set[str],
+        stop: asyncio.Event,
+    ) -> AsyncIterator[_BigObjectRow]:
+        """Bisect a full timestamp page using bounded EventIdentifier predicates.
+
+        Pivot on a key from a full page so both children narrow the range even
+        if keys cluster. Bounds are inclusive; the right child does not emit
+        its shared endpoint twice. Short leaves, not the parent samples, are
+        the proof that a range was drained.
+        """
+        timestamp = seed[0].timestamp
+        literal = to_soql_datetime_literal(timestamp.isoformat())
+        # The original full page already proves the whole domain needs splitting.
+        pending: list[tuple[str | None, str | None, list[_BigObjectRow] | None]] = [
+            (None, None, seed)
+        ]
+        expected = boundary_keys | {r.identifier for r in seed}
+        while pending and not stop.is_set():
+            lower, upper, page = pending.pop()
+            if page is None:
+                where = f"{obj.timestamp_field} = {literal}"
+                if lower is not None:
+                    where += f" AND EventIdentifier >= '{_escape_soql_string(lower)}'"
+                if upper is not None:
+                    where += f" AND EventIdentifier <= '{_escape_soql_string(upper)}'"
+                page = await self._query_big_object_page(obj, where)
+            if any(
+                r.timestamp != timestamp
+                or (lower is not None and r.identifier < lower)
+                or (upper is not None and r.identifier > upper)
+                for r in page
+            ):
+                raise SoqlError("Big Object tie page did not respect its timestamp or key bounds")
+            if len(page) >= _PAGE_LIMIT:
+                keys = sorted(r.identifier for r in page)
+                pivot = keys[len(keys) // 2]
+                if (lower is not None and pivot <= lower) or (upper is not None and pivot >= upper):
+                    raise SoqlError("Big Object tie range cannot be split safely")
+                # The pivot must be returned by its owning leaf before the
+                # neighbouring leaf can ignore the overlap.
+                expected.add(pivot)
+                pending.append((pivot, upper, None))
+                pending.append((lower, pivot, None))
+            else:
+                for row in page:
+                    if lower is None or row.identifier != lower:
+                        expected.discard(row.identifier)
+                        yield row
+
+        if expected and not stop.is_set():
+            raise SoqlError("Big Object tie ranges omitted a key observed at that timestamp")

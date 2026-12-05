@@ -71,21 +71,29 @@ SOQL polling by object name; see
 
 ## Label cardinality discipline
 
-Whichever source you use, only a fixed set of labels is ever promoted to a Loki stream label —
-a startup allowlist guard rejects any other static label
-(`src/sf2loki/sinks/loki/labels.py:ALLOWED_LABELS`):
+A startup guard restricts static Loki stream labels to a fixed allowlist:
 
 ```text
 job, service_name, source, event_type, sf_org_id, environment, org
 ```
 
-Everything else — `user_id`, `source_ip`, `session_key`, custom-object fields, ELF columns —
-goes into either the structured-metadata block or the JSON log line, never a label, so
-per-user/per-IP/per-session values never multiply your stream count. Loki prices and indexes by
-label cardinality, so this allowlist is the load-bearing control that keeps a busy Salesforce org
-from turning into an unbounded number of streams.
+To filter by user, IP or session without creating more streams, select fields in
+`sink.loki.structured_metadata_fields`. This copies selected non-null, top-level fields
+from the transformed payload into structured metadata and leaves them in the JSON line.
+Names match exactly and are case-sensitive: use `UserId`, `Username`, `SourceIp` and
+`SessionKey` on RTEM topics that supply them, `CreatedById` for `SetupAuditTrail`, and
+CSV column names like `USER_ID`, `SOURCE_IP` and `SESSION_KEY` for EventLogFile. Missing
+fields are ignored, so a shared list can cover several source shapes.
 
-`eventlogfile` has a deliberate, narrow escape hatch to promote a genuinely low-cardinality
-column to a real label per event type — see
-[EventLogFile: per-type routing](eventlogfile.md#per-type-routing). Adding a stream label
-anywhere needs a deliberate reason.
+For Pub/Sub only, selecting `replay_id` attaches the source's opaque replay cursor as
+base64, in the same format as the checkpoint. This is a position for the org and topic,
+not a unique event ID. If the payload also has a key named `replay_id`, the source cursor
+wins in structured metadata only; the JSON line still contains the transformed payload.
+Payload transforms do not edit the cursor. Omit `replay_id` from the list to keep the
+cursor out of Loki; checkpointing is unchanged. `schema_id` and `event_uuid` are not
+added automatically.
+
+[EventLogFile per-type routing](eventlogfile.md#per-type-routing) can override the global
+metadata list. It also lets you opt into a stream label for a genuinely low-cardinality
+column. Do not use that override for per-user, per-IP or per-session fields: each distinct
+label value can create another stream.
