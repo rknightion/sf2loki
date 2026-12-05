@@ -37,13 +37,23 @@ inside the debug-log text.
 
 ## API cost
 
-Each poll is one Tooling `SELECT` plus **one body download per new log**
-(`GET /tooling/sobjects/ApexLog/<id>/Body`). `max_body_bytes` is the guard: a log whose
-`LogLength` exceeds it skips the body download entirely (saving that API call) and still ships
-the metadata line, flagged `body_skipped="true"` (`body_skip_reason="size"`). On a busy org with
-verbose trace levels this can be a meaningful chunk of the daily API budget — keep `poll_interval`
-sane, scope `users` tightly, and watch `apexlog_logs_ingested`, `apexlog_download_bytes`, and
-`apexlog_bodies_skipped`.
+Each poll lists new logs with one or more Tooling `SELECT` calls and normally makes one body
+request per log. A transport failure, HTTP 429 or HTTP 5xx can add up to two retries with a
+short, jittered delay. A 401 can trigger one token refresh independently. A Salesforce
+`REQUEST_LIMIT_EXCEEDED` response ends the poll immediately rather than spending more API calls.
+
+`max_body_bytes` saves the API call for large logs. They ship as metadata only, flagged
+`body_skipped="true"` (`body_skip_reason="size"`). On busy orgs, keep `poll_interval` sensible,
+scope `users` tightly, and watch `apexlog_download_errors` and `apexlog_bodies_skipped`.
+
+## When a body cannot be downloaded
+
+If a body download still fails, a log at most `download_max_age` old is deferred along with
+any logs after it. The source does not emit a skip or advance the checkpoint past that log.
+The next poll starts from the saved checkpoint and tries it again. This protects recoverable
+bodies, but later logs can be delayed while the first failed body is still within the age cap.
+Once the log is older than the cap, the source emits its metadata with
+`body_skip_reason="download_error"` and advances the checkpoint so the source cannot get stuck.
 
 ## Config keys (`ApexLogConfig`)
 
@@ -54,9 +64,10 @@ sane, scope `users` tightly, and watch `apexlog_logs_ingested`, `apexlog_downloa
 | `lookback` | `1h` | Initial window on first run (no checkpoint). |
 | `users` | `[]` | Usernames to filter on (`LogUser.Username`); empty = every `ApexLog` visible to the integration user. |
 | `max_body_bytes` | `5242880` (5 MiB) | Skip the body download above this size. |
+| `download_max_age` | `2h` | Maximum log age for deferring a failed body download instead of shipping metadata only. |
 | `sample` | `1.0` | Keep-fraction, deterministic. See [PII Redaction & Sampling](pii-and-sampling.md). |
 
-Watermark/resume works like the SOQL-polled object source: a `StartTime >=` cursor plus a rolling
-`Id` dedup window (checkpoint key `apexlog`), so restarts resume without gaps or (beyond
-at-least-once) duplicates. See [SOQL-Polled Objects](eventlog-objects.md) for the general
-watermark mechanics this mirrors.
+The checkpoint (`apexlog`) resumes from the last saved `(StartTime, Id)` position with a rolling
+`Id` dedup window. With no saved checkpoint, a running source keeps its initial `lookback`
+boundary while a body is deferred. A restart without a saved checkpoint starts a new `lookback`
+window. See [SOQL-Polled Objects](eventlog-objects.md) for the general watermark mechanics.
