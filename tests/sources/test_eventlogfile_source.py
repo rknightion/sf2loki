@@ -217,6 +217,72 @@ def make_elf_cfg(
 
 
 @pytest.mark.asyncio
+async def test_promoted_column_overflow_is_sticky_across_files_and_polls(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json")
+    api = make_file_meta(id="api", event_type="API", created_date=_created_ago(timedelta(hours=3)))
+    report = make_file_meta(
+        id="report", event_type="Report", created_date=_created_ago(timedelta(hours=2))
+    )
+    next_api = make_file_meta(
+        id="next-api", event_type="API", created_date=_created_ago(timedelta(hours=1))
+    )
+    api_values = [f"value-{i}" for i in range(101)]
+    client = FakeEventLogFileClient(
+        files=[],
+        files_by_type={"API": [api], "Report": [report]},
+        rows_by_id={
+            "api": [{"COLUMN": value, "MODE": "fixed"} for value in api_values],
+            "report": [{"COLUMN": "independent"}],
+            "next-api": [{"COLUMN": api_values[0], "MODE": "fixed"}],
+        },
+    )
+    cfg = EventLogFileConfig(
+        enabled=True,
+        event_types=[
+            EventLogFileTypeConfig(name="API", labels=["COLUMN", "MODE"]),
+            EventLogFileTypeConfig(name="Report", labels=["COLUMN"]),
+        ],
+        concurrency=1,
+    )
+    metrics = Metrics()
+    source = EventLogFileSource(cfg, client, sm_fields=[], metrics=metrics, poll_once=True)
+    entries = [entry async for entry in source.events(store, asyncio.Event())]
+    api_entries = [entry for entry in entries if entry.labels["event_type"] == "API"]
+    assert [entry.labels["COLUMN"] for entry in api_entries[:-1]] == api_values[:-1]
+    overflow = api_entries[-1]
+    assert overflow.labels == {"source": "eventlogfile", "event_type": "API", "MODE": "fixed"}
+    assert overflow.structured_metadata["COLUMN"] == api_values[-1]
+    assert json.loads(overflow.line)["COLUMN"] == api_values[-1]
+    report_entry = next(entry for entry in entries if entry.labels["event_type"] == "Report")
+    assert report_entry.labels["COLUMN"] == "independent"
+
+    for entry in (overflow, report_entry):
+        await store.commit(entry.checkpoint.key, entry.checkpoint.value)
+    client.files_by_type = {"API": [next_api]}
+    [sticky] = await _run_cycle(source, store)
+    assert sticky.labels == overflow.labels
+    assert sticky.structured_metadata["COLUMN"] == api_values[0]
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_label_cardinality_exceeded_total", {"event_type": "API", "label": "COLUMN"}
+        )
+        == 1
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_label_cardinality_exceeded_total", {"event_type": "Report", "label": "COLUMN"}
+        )
+        is None
+    )
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert all(part in errors[0] for part in ("API", "COLUMN", "101", "structured_metadata_fields"))
+    assert api_values[-1] not in errors[0]
+
+
+@pytest.mark.asyncio
 async def test_no_checkpoint_uses_now_lookback_and_yields_entry_per_row(
     tmp_path: pytest.TempPathFactory,
 ) -> None:

@@ -1221,6 +1221,38 @@ async def test_state_check_wired_for_s3_via_run_doctor(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("labels", "expected"), [(["USER_ID"], "WARN"), ([], "PASS")], ids=["unsafe", "empty"]
+)
+@respx.mock
+async def test_eventlogfile_label_preflight_reports_promotion_risk(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    labels: list[str],
+    expected: str,
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    _mock_soql_default()
+    cfg = base_config()
+    sources = cfg.sources.model_dump()
+    sources["eventlogfile"] = {
+        "enabled": True,
+        "event_types": [{"name": "Login", "labels": labels}],
+    }
+    config_path = _write_yaml(base_config(sources=sources))
+
+    assert await run_doctor(config_path, json_output=True) == 0
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    (row,) = [row for row in checks if row["name"] == "labels"]
+    assert row["status"] == expected
+    if labels:
+        assert "USER_ID" in row["detail"] and "100" in row["detail"]
+
+
+@pytest.mark.asyncio
 async def test_transforms_check_skips_when_no_hash_rules(
     base_config: Callable[..., Config],
 ) -> None:
