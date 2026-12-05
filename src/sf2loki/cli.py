@@ -159,6 +159,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "docs/deployment/state.md for stuck-watermark recovery).",
     )
     state_subparsers = state_parser.add_subparsers(dest="state_command", required=True)
+    state_force_help = (
+        "Bypass the exclusive state-file lock and the HA refusal. "
+        "Use only after stopping all daemons that share the state store."
+    )
 
     state_show_parser = state_subparsers.add_parser(
         "show", help="Pretty-print checkpoints from the configured store (nothing is redacted)."
@@ -169,36 +173,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="*",
         help="fnmatch glob to filter checkpoint keys (default: show all).",
     )
-    state_show_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_show_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     state_set_parser = state_subparsers.add_parser(
         "set", help="CAS-safe write of a single checkpoint key."
     )
     state_set_parser.add_argument("key")
     state_set_parser.add_argument("value")
-    state_set_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_set_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     state_delete_parser = state_subparsers.add_parser(
         "delete",
         help="Remove a checkpoint key so its source restarts from its preset/lookback.",
     )
     state_delete_parser.add_argument("key")
-    state_delete_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_delete_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     args = parser.parse_args(argv)
 

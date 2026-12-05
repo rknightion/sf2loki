@@ -117,8 +117,9 @@ sf2loki config example > config.yaml
 Inspects and repairs checkpoints in the configured state store. See the
 [state runbook](../deployment/state.md) for stuck-watermark recovery walkthroughs.
 
-All three subcommands share `--force`, which bypasses the file store's exclusive lock — unsafe if
-the daemon is still running against the same state file.
+All three subcommands refuse by default when the config selects an HA coordinator.
+`--force` bypasses that refusal and the file store's exclusive lock. Stop the leader
+and all standbys before using it.
 
 ### `state show`
 
@@ -127,10 +128,10 @@ Pretty-prints checkpoints from the configured store. Nothing is redacted.
 | Flag | Default | Description |
 |---|---|---|
 | `--key GLOB` | `*` | `fnmatch` glob to filter checkpoint keys. |
-| `--force` | off | Bypass the exclusive lock. |
+| `--force` | off | Bypass the exclusive state-file lock and the HA refusal. |
 
 ```bash
-sf2loki state show --config config.yaml --key 'pubsub:*'
+sf2loki --config config.yaml state show --key 'pubsub:*'
 ```
 
 ### `state set`
@@ -138,7 +139,7 @@ sf2loki state show --config config.yaml --key 'pubsub:*'
 CAS-safe write of a single checkpoint key.
 
 ```bash
-sf2loki state set --config config.yaml 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
+sf2loki --config config.yaml state set 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
 ```
 
 ### `state delete`
@@ -146,5 +147,5 @@ sf2loki state set --config config.yaml 'pubsub:/event/LoginEventStream' '{"repla
 Removes a checkpoint key so its source restarts from its preset/lookback.
 
 ```bash
-sf2loki state delete --config config.yaml 'pubsub:/event/LoginEventStream'
+sf2loki --config config.yaml state delete 'pubsub:/event/LoginEventStream'
 ```

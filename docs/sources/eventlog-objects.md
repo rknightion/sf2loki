@@ -32,12 +32,34 @@ LIMIT 200
 200/interval, though: a full page triggers follow-up queries within the same cycle
 (drain-until-short-page), so backlogs catch up in one poll.
 
-For standard and custom objects on the ASC path, the inclusive timestamp boundary and the `Id`
-tiebreak keep rows sharing a timestamp from being skipped. State is stored per object under
-`eventlog_objects:<name>` as `{"last_ts": ..., "ids": [...]}`. A restart resumes from the last
-committed checkpoint. On the ASC path a record with a missing or unparseable timestamp ships
-without advancing the watermark. An invalid stored watermark falls back to `lookback` with a
-warning.
+For standard and custom objects on the ASC path, the `Id` tiebreak lets a poll page through
+rows that share a timestamp. State is stored per object under `eventlog_objects:<name>` as
+`{"last_ts": ..., "ids": [...]}`. A restart resumes from the last committed checkpoint. On
+the ASC path a record with a missing or unparseable timestamp ships without advancing the
+watermark. An invalid stored watermark falls back to `lookback` with a warning.
+
+### Late-arriving rows
+
+Salesforce can make a newer row queryable before an older one. Once the saved watermark passes
+the older timestamp, later polls cannot see that row. On the ASC path, this can also happen at the
+same timestamp if the late row's `Id` sorts before the last recorded `Id`.
+
+`settle_window` gives rows time to become queryable. Both query modes read only timestamps strictly
+before local UTC now minus the window, using one millisecond cutoff per poll of an object. Rows
+at or above that cutoff wait for a later poll. Keep the connector's host clock synchronised (for
+example, with NTP). A clock that runs fast shortens the effective wait.
+
+Use a window long enough for the delay you observe between the configured timestamp and query
+visibility, with room for clock skew. A longer window increases ingest lag. Big Objects default
+to `5m` because stored RTEM rows are written asynchronously; standard and custom objects default
+to `0`. Explicit `0` keeps the unbounded query. The window cannot guarantee completeness:
+rows delayed longer than it can still be missed, and it does not rewind a stored watermark.
+
+`lookback` is the initial history depth, not a visibility delay or a repeated scan behind the
+watermark. With settling enabled and no usable checkpoint, the first poll starts `lookback`
+before its cutoff. Empty polls keep that starting point in memory until a checkpoint is loaded,
+so a short lookback does not slide past deferred rows during startup. A restart without a
+checkpoint calculates a new starting point.
 
 ## Config keys (`EventLogObjectConfig`, per object)
 
@@ -46,7 +68,8 @@ warning.
 | `name` | _required_ | The sObject API name — standard or custom (e.g. `MyAudit__c`). Must be a bare identifier. |
 | `timestamp_field` | `EventDate` | Must be set to a real field on a custom object; `EventDate` only exists on EventLog objects. |
 | `poll_interval` | `5m` | Duration shorthand (`5m`, `1h30m`), ISO-8601 (`PT5M`), or plain seconds. |
-| `lookback` | `1h` | Initial query window when no checkpoint exists yet (first run, or after a watermark reset). |
+| `lookback` | `1h` | Initial history without a checkpoint, measured back from the first poll's cutoff when settling is enabled. |
+| `settle_window` | `5m` for Big Objects, `0` otherwise | Wait before polling rows near the watermark. See [Late-arriving rows](#late-arriving-rows). |
 | `big_object` | `false` | See [Big Objects](#big-objects-descending-drain) below. |
 | `max_catchup_records` | `200000` | Cap on records buffered per `big_object` DESC drain cycle; `0` = unbounded. Ignored on the `ASC` path. |
 | `sample` | `1.0` | Keep-fraction, deterministic by `Id` on the ASC path or `EventIdentifier` on the Big Object path. See [PII Redaction & Sampling](pii-and-sampling.md). |
@@ -109,7 +132,7 @@ org's event-delivery allocation; see
 
 | | SOQL polling (`eventlog_objects`) | Change Data Capture (`pubsub`) |
 |---|---|---|
-| Latency | Up to `poll_interval` | Seconds |
+| Latency | Poll interval plus any configured `settle_window` | Seconds |
 | Deletes and undeletes | Not seen | Seen |
 | Old values | Only through the history object | Not included, only the new values |
 | Allocation cost | API calls only | Counts against event delivery |
