@@ -117,11 +117,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         dest="json_output",
         help="Emit machine-readable JSON instead of the table (for CI).",
     )
-    doctor_parser.add_argument(
+    doctor_scope = doctor_parser.add_mutually_exclusive_group()
+    doctor_scope.add_argument(
         "--org",
         default=None,
-        help="For a multi-org config, which org to check (default: the first "
-        "configured org). Ignored for single-org configs.",
+        help="For a multi-org config, which org to check (default: the first configured org).",
+    )
+    doctor_scope.add_argument(
+        "--all-orgs",
+        action="store_true",
+        help="Check every configured org and run shared deployment checks once.",
     )
 
     backfill_parser = subparsers.add_parser(
@@ -218,7 +223,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "doctor":
         from sf2loki.doctor import run_doctor
 
-        return uvloop.run(run_doctor(args.config, json_output=args.json_output, org_name=args.org))
+        return uvloop.run(
+            run_doctor(
+                args.config, json_output=args.json_output, org_name=args.org, all_orgs=args.all_orgs
+            )
+        )
 
     if args.command == "backfill":
         from sf2loki.backfill import parse_backfill_date, run_backfill

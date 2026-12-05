@@ -79,7 +79,8 @@ Exactly **one** of these is set, never both:
   entries, each with its own connection and source selection, ingesting into
   one shared sink/state/service. Each org gets its own `org` stream label and
   checkpoint-key prefix; a per-org outage doesn't stop the others. See
-  [Presets](presets.md) for a worked multi-org example.
+  [Presets](presets.md) for a worked multi-org example and
+  [`doctor --all-orgs`](../reference/cli.md#sf2loki-doctor) to preflight the deployment.
 
 Salesforce-side setup (External Client App, OAuth flow, entitlements) is
 covered in the

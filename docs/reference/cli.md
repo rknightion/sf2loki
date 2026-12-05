@@ -53,16 +53,18 @@ sf2loki --check --config config.yaml
 Live end-to-end preflight: authenticates for real, checks the integration user's permissions,
 probes Pub/Sub topic reachability, reports which configured EventLogFile types the org has
 produced files for, and pushes a synthetic test line to Loki. The probe uses deployment labels
-for the selected org (omitting an unknown `sf_org_id`) and `source=sf2loki-doctor`. The probe
-carries a sample metadata field when a source is enabled or the config selects metadata fields.
+and `source=sf2loki-doctor`. With one org selected, it also uses that org's label defaults
+(omitting an unknown `sf_org_id`). With `--all-orgs` on a named-org deployment, the line has no
+per-org identity. The probe carries a sample metadata field when any checked org has an enabled
+source or the config selects metadata fields.
 Enabled sources can send built-in metadata, such as log level, even without explicit field
 routing. The probe checks backend acceptance, not Salesforce field mapping.
 If Loki returns HTTP 400 for a probe with structured metadata, `doctor` tries the same line once
 without metadata. A bare line that succeeds in this case still produces a Loki FAIL.
 
 `doctor` prints a PASS/WARN/FAIL table and exits `1` if anything FAILed, `0` otherwise (WARNs are
-fine). Checks that need a failed dependency report SKIP; the Loki check still runs if Salesforce
-authentication fails.
+fine). Invalid configuration or org selection exits `2`. Checks that need a failed dependency
+report SKIP; one org's authentication failure does not stop the other orgs or the shared checks.
 
 Run `doctor` as the service user with the same mounts. For file-backed state and file leases,
 it uses scratch files to test the directories and checks that the service can open the
@@ -73,11 +75,15 @@ normal on first boot.
 
 | Flag | Description |
 |---|---|
-| `--json` | Emit machine-readable JSON instead of the table (for CI). |
-| `--org NAME` | For a multi-org config, which org to check (default: the first configured org). Ignored for single-org configs. |
+| `--json` | Emit machine-readable JSON instead of the table (for CI). Each row includes `org`, empty for shared rows and runs that check only a selected org. |
+| `--org NAME` | For a multi-org config, which org to check (default: the first configured org). |
+| `--all-orgs` | Check all configured orgs in order. Cannot be combined with `--org`. On a top-level `salesforce` config, this behaves like the default. |
+
+With `--all-orgs`, named-org rows use `org=<name>:<check>`. Salesforce API calls scale with the
+number of orgs, but config, Loki, telemetry, state and coordinator are checked once per run.
 
 ```bash
-sf2loki --config config.yaml doctor
+sf2loki --config config.yaml doctor --all-orgs
 ```
 
 An explicit Pub/Sub topic can report `FAIL` even when Salesforce finds it. See
