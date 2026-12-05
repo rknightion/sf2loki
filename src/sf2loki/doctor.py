@@ -50,6 +50,7 @@ from sf2loki.config import (
     telemetry_headers,
 )
 from sf2loki.model import Batch, CheckpointToken, LogEntry
+from sf2loki.obs.logging import redact_url_userinfo, url_userinfo_warnings
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.apexlog_client import ApexLogClient, ApexLogError
 from sf2loki.salesforce.eventlogfile_client import EventLogFileClient, EventLogFileError
@@ -495,6 +496,10 @@ async def _check_telemetry(cfg: Config) -> CheckResult:
             "telemetry", "FAIL", "service.telemetry.enabled is true but endpoint is empty"
         )
 
+    endpoint = redact_url_userinfo(telemetry.endpoint)
+    # Transport errors and response bodies can echo credentials. Only include
+    # their raw text when the configured endpoint did not need redacting.
+    show_raw_detail = endpoint == telemetry.endpoint
     headers = telemetry_headers(telemetry, cfg.sink.loki)
     headers.setdefault("Content-Type", "application/x-protobuf")
     otlp_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
@@ -502,31 +507,32 @@ async def _check_telemetry(cfg: Config) -> CheckResult:
         try:
             resp = await otlp_http.post(telemetry.endpoint, content=b"", headers=headers)
         except httpx.HTTPError as exc:
+            detail = str(exc) if show_raw_detail else type(exc).__name__
             return CheckResult(
-                "telemetry", "FAIL", f"OTLP endpoint {telemetry.endpoint} unreachable: {exc}"
+                "telemetry", "FAIL", f"OTLP endpoint {endpoint} unreachable: {detail}"
             )
     finally:
         await otlp_http.aclose()
 
     if resp.status_code in (401, 403):
+        response_detail = f": {resp.text}" if show_raw_detail else ""
         return CheckResult(
             "telemetry",
             "FAIL",
-            f"OTLP endpoint {telemetry.endpoint} returned HTTP {resp.status_code} — check "
+            f"OTLP endpoint {endpoint} returned HTTP {resp.status_code} — check "
             "service.telemetry.basic_auth_user/basic_auth_token (defaults to the Loki "
             "sink's tenant_id/auth_token — a common mistake is the OTLP instance id vs "
-            f"the Loki tenant id): {resp.text}",
+            f"the Loki tenant id){response_detail}",
         )
     if not resp.is_success:
+        response_detail = f" — {resp.text}" if show_raw_detail else ""
         return CheckResult(
             "telemetry",
             "FAIL",
-            f"OTLP endpoint {telemetry.endpoint} rejected an empty test export: "
-            f"HTTP {resp.status_code} — {resp.text}",
+            f"OTLP endpoint {endpoint} rejected an empty test export: "
+            f"HTTP {resp.status_code}{response_detail}",
         )
-    return CheckResult(
-        "telemetry", "PASS", f"OTLP endpoint {telemetry.endpoint} reachable and authorized"
-    )
+    return CheckResult("telemetry", "PASS", f"OTLP endpoint {endpoint} reachable and authorized")
 
 
 # ---------------------------------------------------------------------------
@@ -978,6 +984,10 @@ async def run_doctor(
     if cfg is None:
         _skip_remaining(results, _CHECKS_AFTER_CONFIG, "config failed")
         return _finish(results, json_output, exit_code=_CONFIG_ERROR_EXIT_CODE)
+
+    for warning in url_userinfo_warnings(cfg):
+        field, _, _ = warning.partition(" ")
+        results.append(CheckResult(f"url-userinfo:{field}", "WARN", warning))
 
     try:
         org, note = select_org(cfg, org_name)

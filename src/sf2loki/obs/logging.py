@@ -12,10 +12,14 @@ configure_logging() once at startup; subsequent calls re-configure in place
 from __future__ import annotations
 
 import logging
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
+import httpx
 import structlog
 import structlog.stdlib
+
+if TYPE_CHECKING:
+    from sf2loki.config import Config
 
 _LEVEL_MAP: dict[str, int] = {
     "debug": logging.DEBUG,
@@ -43,6 +47,46 @@ _CHATTY_LOGGERS: tuple[str, ...] = (
     "google",
     "gcloud",
 )
+
+
+def redact_url_userinfo(url: str) -> str:
+    """Strip inline credentials for display only, using the HTTP client's URL parser."""
+    try:
+        parsed = httpx.URL(url)
+        return str(parsed.copy_with(userinfo=b"")) if parsed.userinfo else url
+    except httpx.InvalidURL, UnicodeError:
+        return "<unparseable url>"
+
+
+def url_userinfo_warnings(cfg: Config) -> list[str]:
+    """Return one value-free advisory per configured URL with inline credentials.
+
+    Each message starts with the configuration key, not its value.
+    """
+    fields = (
+        (
+            "sink.loki.url",
+            cfg.sink.loki.url,
+            "sink.loki.tenant_id and sink.loki.auth_token(_file)",
+        ),
+        (
+            "service.telemetry.endpoint",
+            cfg.service.telemetry.endpoint,
+            "service.telemetry.basic_auth_user and service.telemetry.basic_auth_token(_file)",
+        ),
+    )
+    warnings: list[str] = []
+    for field, url, replacement in fields:
+        try:
+            has_userinfo = bool(httpx.URL(url).userinfo)
+        except httpx.InvalidURL, UnicodeError:
+            continue  # Not a parseable URL; leave validation to the client.
+        if has_userinfo:
+            warnings.append(
+                f"{field} contains inline credentials that can override configured auth; "
+                f"remove them from the URL and use {replacement} instead"
+            )
+    return warnings
 
 
 def configure_logging(
