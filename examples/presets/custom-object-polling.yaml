@@ -76,9 +76,8 @@ sink:
     # Fields you want filterable but not a label. eventlog_objects has no
     # per-object override, so this global list applies to every object. Names
     # are Salesforce field names, matched exactly and case-sensitively.
-    structured_metadata_fields:
-      - CreatedById
-      - LastModifiedById
+    # CreatedById is shared by the record and both history objects above.
+    structured_metadata_fields: [CreatedById]
 
 # Alternative: stream the same object with Change Data Capture instead of
 # polling it. Select the object under Setup > Change Data Capture first; its

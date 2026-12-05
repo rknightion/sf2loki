@@ -41,11 +41,10 @@ than left to configuration discipline. Without it the same login appears twice f
 sources and every count downstream is quietly wrong — a failure that looks like data, not
 like an error.
 
-**A fixed Loki label allowlist, enforced at startup.** `user_id`, `source_ip`, `replay_id`
-and similar are structural cardinality bombs in a Loki stream, so they cannot become labels;
-they travel as structured metadata instead. The allowlist is checked when the process starts,
-which means a misconfiguration fails immediately rather than after it has created a few
-million streams. See [Cost Controls](sources/cost-controls.md).
+**A fixed allowlist for static Loki stream labels, enforced at startup.** Per-user and per-IP
+labels would create a stream for each distinct value. Select those fields as
+[structured metadata](sources/index.md#label-cardinality-discipline) instead so you can filter
+on them without multiplying streams.
 
 **HA that respects the API's actual constraint.** Salesforce allows one Pub/Sub subscriber,
 so the model is active-passive with a file lease or a Kubernetes `Lease`, not active-active.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from sf2loki import __version__
 from sf2loki.obs.metrics import Metrics
 
 
@@ -153,7 +154,7 @@ def test_separate_registries_no_collision() -> None:
 
 def test_default_version_in_build_info() -> None:
     m = make_metrics()
-    val = m.registry.get_sample_value("sf2loki_build_info", {"version": "0.1.0"})
+    val = m.registry.get_sample_value("sf2loki_build_info", {"version": __version__})
     assert val == 1.0
 
 
