@@ -49,7 +49,7 @@ from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.apexlog_source import ApexLogSource
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.sources.eventlogfile_source import EventLogFileSource
-from sf2loki.sources.org_adapter import OrgSource
+from sf2loki.sources.org_adapter import OrgIdentity, OrgSource
 from sf2loki.sources.overlap import (
     category_of_elf,
     category_of_pubsub,
@@ -684,6 +684,7 @@ class _OrgAuth:
     name: str
     tokens: TokenProvider
     environment: str
+    identity: OrgIdentity | None = None
 
 
 @dataclass
@@ -1000,9 +1001,12 @@ class App:
         for index, org in enumerate(resolved):
             org_metrics = metrics.for_org(org.name)
             org_tokens = TokenProvider(org.salesforce, sf_http, metrics=org_metrics)
-            org_auths.append(
-                _OrgAuth(name=org.name, tokens=org_tokens, environment=org.salesforce.environment)
+            identity = (
+                OrgIdentity(org_tokens.org_id, org=org.name, org_id=org.salesforce.org_id)
+                if org.name
+                else None
             )
+            org_auths.append(_OrgAuth(org.name, org_tokens, org.salesforce.environment, identity))
             built = _build_org_sources(
                 org, tokens=org_tokens, metrics=org_metrics, sf_http=sf_http, sm_fields=sm_fields
             )
@@ -1011,18 +1015,23 @@ class App:
             agg_objects.extend(built.stored_objects)
             agg_elf.extend(built.elf_event_types)
 
-            if org.name:
+            if identity is not None:
                 # Multi-org: scope each source (org label, sf_org_id/environment
                 # per entry, prefixed checkpoints). The FIRST org falls back to
                 # unprefixed legacy checkpoint keys so an upgraded single-org
                 # deployment migrates its existing state transparently.
                 for src in built.sources:
+                    # Pub/Sub must resolve identity for its tenant header before
+                    # producing entries. Read that cached success even during a
+                    # cooldown for optional REST labels.
+                    streaming = src.name == "pubsub"
                     sources.append(
                         OrgSource(
                             src,
                             org=org.name,
                             environment=org.salesforce.environment,
-                            org_id_provider=org_tokens.org_id,
+                            org_id_provider=org_tokens.org_id if streaming else None,
+                            identity=None if streaming else identity,
                             legacy_fallback=(index == 0),
                         )
                     )
@@ -1268,19 +1277,23 @@ class App:
         ERROR, recorded for the degraded-org readiness reason, and left to retry
         auth reactively (its sources mint on their own API calls). All-fail means
         nothing can run, so we re-raise (exit nonzero → restart), as before.
+        Identity lookup is separately bounded and log-only: a working token is
+        enough to ingest from REST sources, even without the sf_org_id label.
         """
 
         async def _probe(org: _OrgAuth) -> tuple[_OrgAuth, BaseException | None]:
             try:
                 await org.tokens.token()
-                log.info(
-                    "authenticated to salesforce org",
-                    org=org.name,
-                    environment=org.environment,
-                )
-                return (org, None)
             except AuthError as exc:
                 return (org, exc)
+            org_id = await org.identity.resolve() if org.identity is not None else ""
+            log.info(
+                "authenticated to salesforce org",
+                org=org.name,
+                environment=org.environment,
+                org_id=org_id or None,
+            )
+            return (org, None)
 
         # Probe all orgs concurrently (10 orgs x ~300 ms serial = multi-second
         # startup otherwise); the per-org some-fail/all-fail semantics below are
