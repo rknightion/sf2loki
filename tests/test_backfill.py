@@ -15,10 +15,11 @@ import importlib.util
 import json
 import re
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
@@ -1515,7 +1516,8 @@ async def test_backfill_preview_reports_remaining_source_bytes_without_writes(
     ).encode()
     state.write_bytes(saved)
 
-    code = await run_backfill(
+    preview = cast("Callable[..., Awaitable[int]]", run_backfill)
+    code = await preview(
         cfg,
         since=datetime(2000, 1, 1, tzinfo=UTC),
         until=_parse_created_for_test(login[-1].created_date),
@@ -1668,7 +1670,8 @@ async def test_backfill_preview_marks_a_salesforce_query_failure_incomplete(
     _mock_token()
     respx.get(QUERY_URL).mock(return_value=httpx.Response(400, json=[]))
 
-    code = await run_backfill(
+    preview = cast("Callable[..., Awaitable[int]]", run_backfill)
+    code = await preview(
         cfg,
         since=datetime(2026, 6, 1, tzinfo=UTC),
         until=None,
