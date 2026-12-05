@@ -128,6 +128,7 @@ class ApexLogSource:
         self._metrics = metrics if metrics is not None else Metrics()
         self._poll_once = poll_once
         self._consecutive_failures = 0
+        self._deferred_lookback: str | None = None
         # Consecutive cycles where a full page at the current watermark was
         # entirely already-seen (see #39) — 1 is logged at WARNING (could be a
         # transient replication skew); a repeat escalates to ERROR + a metric,
@@ -163,14 +164,20 @@ class ApexLogSource:
             watermark, window = _parse_checkpoint(raw)
         window = window[-_MAX_CARRIED_IDS:]
 
-        if not _is_valid_watermark(watermark):
+        lookback_start = None
+        if _is_valid_watermark(watermark):
+            self._deferred_lookback = None
+        else:
             if raw is not None:
                 _log.warning(
-                    "apexlog: stored watermark %r invalid; falling back to now-lookback (%s)",
+                    "apexlog: stored watermark %r invalid; falling back to lookback (%s)",
                     watermark,
                     self._cfg.lookback,
                 )
-            watermark = (datetime.now(UTC) - self._cfg.lookback).strftime("%Y-%m-%dT%H:%M:%SZ")
+            lookback_start = self._deferred_lookback or (
+                datetime.now(UTC) - self._cfg.lookback
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            watermark = lookback_start
 
         # Compound-cursor tiebreak (#39): the most recently advanced id at the
         # current watermark, so the listing query resumes exactly after it
@@ -239,7 +246,8 @@ class ApexLogSource:
             for m in new_logs:
                 if stop.is_set():
                     return
-                if _is_valid_watermark(m.start_time):
+                start_time = _watermark_datetime(m.start_time)
+                if start_time is not None:
                     watermark = m.start_time
                 # Mutate in place (append + trim) rather than rebuilding the
                 # whole list via `[*window, m.id][-N:]` every row (#69) — each
@@ -260,19 +268,45 @@ class ApexLogSource:
                     ).inc()
                     continue
 
-                # Build the checkpoint HERE — `window` lives in this scope; the
-                # committed value is the advanced watermark + rolling id window.
+                body = ""
+                skip_reason = ""
+                if m.log_length > self._cfg.max_body_bytes:
+                    skip_reason = "size"
+                else:
+                    try:
+                        body = await self._client.download_body(m.id)
+                    except ApexLogThrottledError as exc:
+                        self._metrics.soql_poll_errors.labels(
+                            source="apexlog", object="apexlog"
+                        ).inc()
+                        _log.error("apexlog: body download throttled; backing off: %s", exc)
+                        return
+                    except ApexLogError as exc:
+                        if (
+                            start_time is not None
+                            and datetime.now(UTC) - start_time <= self._cfg.download_max_age
+                        ):
+                            _log.warning(
+                                "apexlog: body download failed for %s; deferring to next poll: %s",
+                                m.id,
+                                exc,
+                            )
+                            # On a fresh store, don't let the moving lookback drop the
+                            # deferred row (or an earlier entry not yet committed).
+                            self._deferred_lookback = lookback_start
+                            # Do not fall through to the checkpoint-only path: our
+                            # in-memory cursor already includes the failed row.
+                            return
+                        _log.warning(
+                            "apexlog: body download failed for %s outside the retry window; "
+                            "shipping metadata only: %s",
+                            m.id,
+                            exc,
+                        )
+                        skip_reason = "download_error"
+
                 ckpt = json.dumps({"ids": list(window), "last_ts": watermark}, sort_keys=True)
-                try:
-                    entry = await self._build_entry(m, payload, watermark, ckpt)
-                except ApexLogThrottledError as exc:
-                    # A 403 on the body download exhausts the same API budget as
-                    # the listing — abort the cycle and back off (the checkpoint
-                    # from the last yielded entry is already safe).
-                    self._metrics.soql_poll_errors.labels(source="apexlog", object="apexlog").inc()
-                    _log.error("apexlog: body download throttled; backing off: %s", exc)
-                    return
-                yield entry
+                yield self._build_entry(payload, watermark, ckpt, body, skip_reason)
                 emitted_any = True
                 self._metrics.apexlog_logs_ingested.inc()
                 self._consecutive_failures = 0
@@ -280,6 +314,7 @@ class ApexLogSource:
             if len(page) < _PAGE_LIMIT:
                 break
 
+        self._deferred_lookback = None
         if any_progress and not emitted_any:
             # #64: every row this cycle was filtered/sampled out, but the
             # cursor still advanced — without a durable token the next cycle
@@ -296,12 +331,13 @@ class ApexLogSource:
                 checkpoint_only=True,
             )
 
-    async def _build_entry(
+    def _build_entry(
         self,
-        m: ApexLogMeta,
         payload: dict[str, object],
         watermark: str,
         checkpoint_value: str,
+        body: str,
+        skip_reason: str,
     ) -> LogEntry:
         # route_fields on the metadata gives us the configured sm_fields + level;
         # we then always promote the core metadata and use the body as the line.
@@ -310,7 +346,12 @@ class ApexLogSource:
             if v is not None and str(v) != "":
                 sm.setdefault(k, str(v))
 
-        line = await self._resolve_line(m, payload, sm)
+        line = body
+        if skip_reason:
+            self._metrics.apexlog_bodies_skipped.labels(reason=skip_reason).inc()
+            sm["body_skipped"] = "true"
+            sm["body_skip_reason"] = skip_reason
+            line = json.dumps(payload, sort_keys=True, default=str)
 
         ts, used_fallback = extract_timestamp_checked(
             payload, field_names=("StartTime",), fallback=_watermark_datetime(watermark)
@@ -325,30 +366,3 @@ class ApexLogSource:
             structured_metadata=sm,
             checkpoint=CheckpointToken(key=_CHECKPOINT_KEY, value=checkpoint_value),
         )
-
-    async def _resolve_line(
-        self, m: ApexLogMeta, payload: dict[str, object], sm: dict[str, str]
-    ) -> str:
-        """Return the log line: the body when downloaded, else a metadata JSON line.
-
-        Skips the download (and its API call) for oversize logs; on a download
-        error, ships metadata-only. Re-raises :class:`ApexLogThrottledError` so the
-        caller aborts the whole cycle (never swallowed as a per-log skip).
-        """
-        if m.log_length > self._cfg.max_body_bytes:
-            self._metrics.apexlog_bodies_skipped.labels(reason="size").inc()
-            sm["body_skipped"] = "true"
-            sm["body_skip_reason"] = "size"
-            return json.dumps(payload, sort_keys=True, default=str)
-        try:
-            return await self._client.download_body(m.id)
-        except ApexLogThrottledError:
-            raise  # propagate: caller aborts the cycle
-        except ApexLogError as exc:
-            self._metrics.apexlog_bodies_skipped.labels(reason="download_error").inc()
-            _log.warning(
-                "apexlog: body download failed for %s; shipping metadata only: %s", m.id, exc
-            )
-            sm["body_skipped"] = "true"
-            sm["body_skip_reason"] = "download_error"
-            return json.dumps(payload, sort_keys=True, default=str)
