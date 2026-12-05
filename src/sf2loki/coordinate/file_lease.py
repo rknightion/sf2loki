@@ -25,6 +25,8 @@ may pause and verify in ``_hold`` to ride out a brief storage blip. If reads
 are still failing, it may renew only before the last confirmed expiry and
 less than one ttl since the last successful read. At either limit it
 surrenders rather than guessing. An unverified write extends neither limit.
+After a failed renewal write, retries stop at the confirmed expiry; a visible
+rename is not proof that a write which raised an error was durable.
 
 ``epoch`` is a monotonically increasing integer fence token written into the
 lease: it bumps by one on every *winning* acquire/takeover and is otherwise
@@ -244,25 +246,50 @@ class FileLeaseCoordinator:
 
     async def _hold(self, stop: asyncio.Event) -> None:
         """Renew the lease until leadership is lost or stop fires."""
-        last_ok = last_confirmed = self._utcnow()
-        # Use the expiry seen on acquisition, not a fresh ttl at _hold entry:
-        # on_acquire may have taken up some or all of the lease's lifetime.
-        confirmed_until = self._acquired_expires_at
+        ttl = timedelta(seconds=self._ttl)
+        last_confirmed = self._utcnow()
+        # on_acquire may have taken up some or all of the original lifetime.
+        durable_until = confirmed_until = self._acquired_expires_at
 
-        def confirmation_expired(now: datetime) -> bool:
-            return (now - last_confirmed).total_seconds() >= self._ttl or (
-                confirmed_until is not None and now >= confirmed_until
+        def confirm_read(lease: _Lease | None) -> datetime:
+            nonlocal last_confirmed, confirmed_until
+            last_confirmed = self._utcnow()
+            if lease is not None:
+                # A rename can be visible even if syncing the directory failed.
+                confirmed_until = lease.expires_at
+                if durable_until is not None:
+                    confirmed_until = min(confirmed_until, durable_until)
+            return last_confirmed
+
+        def confirmation_deadline() -> datetime:
+            read_until = last_confirmed + ttl
+            return min(read_until, confirmed_until) if confirmed_until is not None else read_until
+
+        retry_until: datetime | None = None
+
+        def retry_expired() -> bool:
+            if retry_until is None or self._utcnow() < retry_until:
+                return False
+            log.warning(
+                "file lease expired while retrying renewal; surrendering", holder=self._holder
             )
+            return True
+
+        async def pause_while_holding(seconds: float) -> bool:
+            if retry_until is not None:
+                remaining = (retry_until - self._utcnow()).total_seconds()
+                seconds = min(seconds, max(0.0, remaining))
+            return await self._pause(seconds, stop) or retry_expired()
 
         while not stop.is_set():
-            if await self._pause(self._renew, stop):
+            if await pause_while_holding(self._renew):
                 return
             # Pause and verify a missing or unreadable lease so that a
             # concurrent standby's claim is honoured rather than overwritten.
             try:
                 lease = self._read()
             except _LeaseReadError as exc:
-                if confirmation_expired(self._utcnow()):
+                if self._utcnow() >= confirmation_deadline():
                     log.warning(
                         "cannot read file lease before renew past confirmed validity; surrendering",
                         holder=self._holder,
@@ -283,20 +310,18 @@ class FileLeaseCoordinator:
                         new_holder=lease.holder,
                     )
                     return
-                last_confirmed = self._utcnow()
-                if lease is not None:
-                    confirmed_until = lease.expires_at
+                confirm_read(lease)
 
             unverified = False
             now = last_confirmed
             if lease is None:
-                if await self._pause(self._verify_delay, stop):
+                if await pause_while_holding(self._verify_delay):
                     return
                 try:
                     verify = self._read()
                 except _LeaseReadError as exc:
                     now = self._utcnow()
-                    if confirmed_until is None or confirmation_expired(now):
+                    if confirmed_until is None or now >= confirmation_deadline():
                         log.warning(
                             "cannot verify file lease past confirmed validity; surrendering",
                             holder=self._holder,
@@ -317,26 +342,26 @@ class FileLeaseCoordinator:
                             new_holder=verify.holder,
                         )
                         return
-                    now = last_confirmed = self._utcnow()
-                    if verify is not None:
-                        confirmed_until = verify.expires_at
+                    now = confirm_read(verify)
+            if retry_expired():
+                return
             try:
                 self._write(now, self._epoch)
-                last_ok = now
-                if not unverified:
-                    confirmed_until = now + timedelta(seconds=self._ttl)
             except OSError as exc:
-                # Can't reach shared storage. Tolerate transient failures, but
-                # if we've been unable to renew for a full ttl the lease has
-                # (or will have) expired for everyone — assume we've lost it.
-                if (now - last_ok).total_seconds() >= self._ttl:
+                retry_until = confirmation_deadline()
+                if confirmed_until is None or self._utcnow() >= retry_until:
                     log.warning(
-                        "file lease renewal failing past ttl; surrendering",
+                        "cannot renew file lease past confirmed validity; surrendering",
                         holder=self._holder,
                         error=str(exc),
                     )
                     return
                 log.warning("file lease renewal failed; will retry", error=str(exc))
+            else:
+                durable_until = now + ttl
+                if not unverified:
+                    confirmed_until = durable_until
+                retry_until = None
 
     # ------------------------------------------------------------------
     # Timing helper
@@ -374,14 +399,14 @@ class FileLeaseCoordinator:
         this field existed) defaults to epoch 0.
         """
         try:
-            raw = self._path.read_text()
-        except FileNotFoundError:
+            raw = self._path.read_text(encoding="utf-8")
+        except FileNotFoundError, UnicodeDecodeError:
             return None
         except OSError as exc:
             raise _LeaseReadError(str(exc)) from exc
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError, UnicodeDecodeError:
+        except json.JSONDecodeError:
             return None
         if not isinstance(data, dict):
             return None
