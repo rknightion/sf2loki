@@ -34,6 +34,13 @@ they work identically against every backend. `--key` on `show` is an `fnmatch` g
 | `s3` | Conditional write (`If-Match` ETag, or `If-None-Match: *` for the first write) | No lock file to hold — a concurrent writer (the live daemon, or a second operator) racing the CLI gets a clear "another writer raced; retry" error instead of silently losing data. |
 | `gcs` | Conditional write via generation precondition (`ifGenerationMatch`) | Same fail-fast shape as `s3`, using GCS's generation number instead of an ETag. |
 
+For the file backend, run `state set` and `state delete` as the same user as the service.
+These commands replace the checkpoint file, so repairing it as root can leave a file the
+service cannot read even when the directory is writable. If that happens, restore the
+checkpoint file's ownership to the service user (uid `10001` in the container) and check
+its read permissions. Run [`doctor`](../reference/cli.md#sf2loki-doctor) as the service user
+to verify access before restarting.
+
 ## Identifying the stuck key from `watermark_ts`
 
 The `sf2loki_watermark_timestamp_seconds` gauge (`source`, `object` labels) tracks
