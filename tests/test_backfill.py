@@ -9,11 +9,13 @@ seam to substitute fakes for.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.util
 import json
 import re
-from collections.abc import Callable
+import weakref
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -30,7 +32,13 @@ from sf2loki import backfill as backfill_module
 from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.cli import main
 from sf2loki.config import Config
-from sf2loki.salesforce.eventlogfile_client import EventLogFileMeta
+from sf2loki.model import Batch
+from sf2loki.salesforce.eventlogfile_client import (
+    EventLogFileClient,
+    EventLogFileError,
+    EventLogFileMeta,
+)
+from sf2loki.sinks.base import RetryableSinkError
 from sf2loki.sinks.loki import sink as sink_module
 from sf2loki.state.file_store import FileCheckpointStore
 from sf2loki.state.gcs_store import GcsCheckpointStore
@@ -327,6 +335,220 @@ async def test_files_pushed_oldest_file_first(tmp_path, private_key_pem: str) ->
     second_labels = [_row_label(v[1]) for v in bodies[1]["streams"][0]["values"]]  # type: ignore[index]
     assert first_labels == ["old-row"]
     assert second_labels == ["new-row"]
+
+
+class _TrackedRow(dict[str, str]):
+    """A CSV row whose lifetime can be observed without retaining it."""
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+@respx.mock
+async def test_slow_push_bounds_download_lookahead_and_row_retention(
+    tmp_path, private_key_pem: str, monkeypatch: pytest.MonkeyPatch, concurrency: int
+) -> None:
+    cfg = _make_cfg(
+        tmp_path, private_key_pem, sink={"loki": {"batch": {"max_entries": 3, "max_bytes": 200}}}
+    )
+    _mock_token()
+    files = [_file(f"f{i:02}", "Login", _created(1)) for i in range(12)]
+    _mock_list_files({"Login": files})
+    yielded: dict[str, list[weakref.ReferenceType[_TrackedRow]]] = {}
+    oversized = "x" * 65_536
+    first_packets = ["a", "b", "c", oversized, "x" * 120, "y" * 120, "d"]
+
+    async def download(
+        _client: EventLogFileClient, file_meta: EventLogFileMeta
+    ) -> AsyncIterator[dict[str, str]]:
+        refs = yielded[file_meta.id] = []
+        packets = first_packets if file_meta == files[0] else [file_meta.id]
+        for packet in packets:
+            row = _TrackedRow(ROW=packet)
+            refs.append(weakref.ref(row))
+            yield row
+
+    pushes: list[list[str]] = []
+    before_first_push_finishes: tuple[int, int] | None = None
+    live_rows_during_pushes: list[int] = []
+    retained_first_file_rows: list[int] = []
+    state_path = tmp_path / "state-backfill.json"
+
+    async def push(_sink: sink_module.LokiSink, batch: Batch) -> None:
+        nonlocal before_first_push_finishes
+        packets = [_row_label(entry.line) for entry in batch.entries]
+        if not pushes:
+            # Suspend the sink while immediately runnable downloads get a turn.
+            gate = asyncio.Event()
+            asyncio.get_running_loop().call_soon(gate.set)
+            await gate.wait()
+            before_first_push_finishes = (len(yielded), len(yielded[files[0].id]))
+        live_rows_during_pushes.append(
+            sum(ref() is not None for refs in yielded.values() for ref in refs)
+        )
+        if packets == [files[1].id]:
+            retained_first_file_rows.append(sum(ref() is not None for ref in yielded[files[0].id]))
+            saved = json.loads(state_path.read_text())
+            assert json.loads(saved["backfill:Daily:Login"])["done_ids"] == [files[0].id]
+        elif not retained_first_file_rows:
+            assert not state_path.exists()
+        pushes.append(packets)
+        assert len(batch.entries) <= 3
+        assert sum(len(e.line.encode("utf-8")) for e in batch.entries) <= 200 or packets == [
+            oversized
+        ]
+
+    monkeypatch.setattr(EventLogFileClient, "download", download)
+    monkeypatch.setattr(sink_module.LokiSink, "push", push)
+    assert (
+        await run_backfill(
+            cfg,
+            since=datetime(2026, 6, 1, tzinfo=UTC),
+            until=None,
+            event_types=None,
+            interval="Daily",
+            ingest_timestamps=False,
+            concurrency=concurrency,
+        )
+        == 0
+    )
+
+    assert before_first_push_finishes is not None
+    files_ahead, rows_yielded = before_first_push_finishes
+    assert files_ahead == concurrency
+    assert 0 < rows_yielded < len(first_packets)
+    assert max(live_rows_during_pushes) <= concurrency + 1
+    assert retained_first_file_rows == [0]
+    assert pushes == [
+        ["a", "b", "c"],
+        [oversized],
+        first_packets[4:5],
+        first_packets[5:7],
+        *[[file.id] for file in files[1:]],
+    ]
+
+
+@pytest.mark.parametrize("interruption", ["retry_exhaustion", "cancel", "parse_error"])
+@respx.mock
+async def test_interrupted_file_closes_prefetch_without_committing(
+    tmp_path, private_key_pem: str, monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem, sink={"loki": {"batch": {"max_entries": 1}}})
+    _mock_token()
+    files = [_file(f"f{i}", "Login", _created(1)) for i in range(4)]
+    _mock_list_files({"Login": files})
+    streaming: set[str] = set()
+    closed: set[str] = set()
+    pending_fetch_started = asyncio.Event()
+
+    async def download(
+        _client: EventLogFileClient, file_meta: EventLogFileMeta
+    ) -> AsyncIterator[dict[str, str]]:
+        file_id = file_meta.id
+        streaming.add(file_id)
+        try:
+            if file_id == "f2":
+                pending_fetch_started.set()
+                await asyncio.Event().wait()
+            yield {"ROW": file_id}
+            if file_id == "f0" and interruption == "parse_error":
+                raise EventLogFileError("synthetic late CSV parse failure")
+            yield {"ROW": f"{file_id}-second"}
+        finally:
+            if file_id == "f2":
+                # Cancellation must settle the in-flight download, not merely signal it.
+                gate = asyncio.Event()
+                asyncio.get_running_loop().call_soon(gate.set)
+                await gate.wait()
+            closed.add(file_id)
+
+    attempts: list[str] = []
+    closed_during_push: list[set[str]] = []
+
+    async def push(_sink: sink_module.LokiSink, batch: Batch) -> None:
+        await pending_fetch_started.wait()
+        attempts.extend(_row_label(entry.line) for entry in batch.entries)
+        closed_during_push.append(closed.copy())
+        if interruption == "retry_exhaustion":
+            raise RetryableSinkError("synthetic outage")
+        if interruption == "cancel":
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(EventLogFileClient, "download", download)
+    monkeypatch.setattr(sink_module.LokiSink, "push", push)
+    monkeypatch.setattr(backfill_module, "_RETRY_BACKOFF_BASE", 0.0)
+    run = asyncio.create_task(
+        run_backfill(
+            cfg,
+            since=datetime(2026, 6, 1, tzinfo=UTC),
+            until=None,
+            event_types=None,
+            interval="Daily",
+            ingest_timestamps=False,
+            concurrency=3,
+        )
+    )
+    async with asyncio.timeout(5):
+        if interruption == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        else:
+            assert await run == (1 if interruption == "retry_exhaustion" else 0)
+
+    expected_attempts = (
+        backfill_module._MAX_CONSECUTIVE_PUSH_FAILURES if interruption == "retry_exhaustion" else 1
+    )
+    assert attempts == ["f0"] * expected_attempts
+    assert not any(closed_during_push)
+    assert streaming == closed == {"f0", "f1", "f2"}
+    assert not (tmp_path / "state-backfill.json").exists()
+
+
+@respx.mock
+async def test_empty_and_filtered_files_do_not_advance_checkpoint(
+    tmp_path, private_key_pem: str
+) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        sources={
+            "eventlogfile": {"transforms": [{"action": "drop_row", "match": {"ROW": "drop"}}]}
+        },
+    )
+    _mock_token()
+    files = [_file(file_id, "Login", _created(1)) for file_id in ["a", "b", "c", "d"]]
+    _mock_list_files({"Login": files})
+    _mock_downloads(
+        {
+            "a": CSV_HEADER,
+            "b": _csv([(_ts(1), "drop")]),
+            "c": _csv([(_ts(1), "keep")]),
+            "d": CSV_HEADER,
+        }
+    )
+    route = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    assert (
+        await run_backfill(
+            cfg,
+            since=datetime(2026, 6, 1, tzinfo=UTC),
+            until=None,
+            event_types=None,
+            interval="Daily",
+            ingest_timestamps=False,
+            concurrency=2,
+        )
+        == 0
+    )
+
+    values = _all_values(_decode_pushes(route))
+    assert [_row_label(value[1]) for value in values] == ["keep"]  # type: ignore[arg-type]
+    saved = json.loads((tmp_path / "state-backfill.json").read_text())
+    assert json.loads(saved["backfill:Daily:Login"]) == {
+        "last_created": files[2].created_date,
+        "done_ids": ["c"],
+    }
 
 
 # ---------------------------------------------------------------------------

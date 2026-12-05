@@ -18,15 +18,15 @@ file at exactly the watermark boundary is skipped only if its id is in
 filtered out) never advances the checkpoint — mirrors the daemon's own
 "nothing to lose, safe to re-list" behavior (see eventlogfile_source.py).
 
-Ordering: EventLogFileClient.list_files already orders ``(CreatedDate, Id)``
-ascending; this module defensively re-sorts client-side after the
-``until``/resume filters (which can reorder nothing but keeps the invariant
-explicit). Concurrent file DOWNLOADS are bounded by a semaphore, but the
-downloaded rows are always shaped and pushed to Loki in strict file order —
-concurrency only overlaps network I/O, never emission order. Because a
-backfill window can exceed the SOQL ``LIMIT`` used for one listing call, each
-event type is listed repeatedly (checkpointing between pages) until a short
-page (or the ``until`` cutoff) signals the window is exhausted.
+Files are pushed oldest first by ``(CreatedDate, Id)``, regardless of download
+completion order. A sliding window holds at most ``concurrency`` spooled
+files (8 MiB per spool before rollover to disk), including the file being
+pushed. Prefetch reads only the first row; remaining rows are shaped into
+one batch at a time, with at most one entry carried across a byte boundary.
+Label mode sorts timestamps within each batch, not across an entire file;
+Loki's out-of-order window must cover any regression between batches.
+Ingest timestamps remain monotonic across batches. Each event type is listed
+in pages until a short page or the ``until`` cutoff exhausts the window.
 """
 
 from __future__ import annotations
@@ -37,11 +37,12 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -276,88 +277,46 @@ def _resolve_type_overrides(cfg: Config, event_type: str) -> tuple[Sequence[str]
     return sm_fields, label_fields
 
 
-def _shape_file_rows(
-    rows: list[dict[str, str]],
+def _shape_row(
+    raw_row: dict[str, str],
     *,
     event_type: str,
     key: str,
-    file_meta: EventLogFileMeta,
+    created: datetime | None,
     timestamp_column: str,
     sm_fields: Sequence[str],
     label_fields: Sequence[str],
     static_labels: Mapping[str, str],
     ingest_timestamps: bool,
     ingest_clock: _IngestClock,
-    row_filter: RowFilter = _apply_row_filters,
-) -> list[LogEntry]:
-    """Filter + shape one file's rows into LogEntry objects, ready to batch/push.
-
-    Default (label) strategy: true event timestamps, ``backfill="true"``
-    label. ``--ingest-timestamps``: monotonically ticking ingest-time
-    timestamps, true event time preserved in structured metadata
-    ``event_time``, no backfill label. Entries are sorted by timestamp in
-    label mode only — rows within one ELF CSV are "approximately"
-    time-ordered, so this guarantees per-stream ordering for that file's
-    push(es); ingest-timestamps mode is already non-decreasing by
-    construction (the clock only ticks forward).
-    """
-    created = _parse_created(file_meta.created_date)
-    entries: list[LogEntry] = []
-    for raw_row in rows:
-        row = row_filter(dict(raw_row))
-        if row is None:
-            continue
-        line, sm = route_fields(row, sm_fields)
-        labels: dict[str, str] = {
-            **promote_labels(row, label_fields),
-            **static_labels,
-            "source": "eventlogfile",
-            "event_type": event_type,
-        }
-        if ingest_timestamps:
-            event_ts, _ = extract_timestamp_checked(
-                row, field_names=(timestamp_column, "TIMESTAMP"), fallback=created
-            )
-            sm = {**sm, "event_time": event_ts.isoformat()}
-            ts = ingest_clock.next()
-        else:
-            labels["backfill"] = "true"
-            ts, _ = extract_timestamp_checked(
-                row, field_names=(timestamp_column, "TIMESTAMP"), fallback=created
-            )
-        entries.append(
-            LogEntry(
-                timestamp=ts,
-                labels=labels,
-                line=line,
-                structured_metadata=sm,
-                checkpoint=CheckpointToken(key=key, value=""),
-            )
-        )
-    if not ingest_timestamps:
-        entries.sort(key=lambda e: e.timestamp)
-    return entries
-
-
-def _chunk_entries(
-    entries: list[LogEntry], *, max_entries: int, max_bytes: int
-) -> list[list[LogEntry]]:
-    """Greedily split *entries* into pushable chunks respecting the batch config."""
-    chunks: list[list[LogEntry]] = []
-    current: list[LogEntry] = []
-    current_bytes = 0
-    for entry in entries:
-        entry_bytes = len(entry.line.encode("utf-8"))
-        over_count = max_entries > 0 and len(current) >= max_entries
-        over_bytes = max_bytes > 0 and current and current_bytes + entry_bytes > max_bytes
-        if current and (over_count or over_bytes):
-            chunks.append(current)
-            current, current_bytes = [], 0
-        current.append(entry)
-        current_bytes += entry_bytes
-    if current:
-        chunks.append(current)
-    return chunks
+    row_filter: RowFilter,
+) -> LogEntry | None:
+    """Filter and shape a single CSV row, preserving true event time in either mode."""
+    row = row_filter(dict(raw_row))
+    if row is None:
+        return None
+    line, sm = route_fields(row, sm_fields)
+    labels: dict[str, str] = {
+        **promote_labels(row, label_fields),
+        **static_labels,
+        "source": "eventlogfile",
+        "event_type": event_type,
+    }
+    ts, _ = extract_timestamp_checked(
+        row, field_names=(timestamp_column, "TIMESTAMP"), fallback=created
+    )
+    if ingest_timestamps:
+        sm = {**sm, "event_time": ts.isoformat()}
+        ts = ingest_clock.next()
+    else:
+        labels["backfill"] = "true"
+    return LogEntry(
+        timestamp=ts,
+        labels=labels,
+        line=line,
+        structured_metadata=sm,
+        checkpoint=CheckpointToken(key=key, value=""),
+    )
 
 
 async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bool:
@@ -401,22 +360,19 @@ async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bo
             return True
 
 
-async def _download_file(
-    client: EventLogFileClient, file_meta: EventLogFileMeta, stats: _RunStats
-) -> tuple[EventLogFileMeta, list[dict[str, str]], EventLogFileError | None]:
-    """Download one file's rows. Each call is exactly one metered blob GET."""
+async def _prime_download(
+    rows: AsyncGenerator[dict[str, str]], stats: _RunStats
+) -> dict[str, str] | None:
+    """Fetch the body to the spool and read just its first row, if any."""
     stats.api_calls += 1
-    try:
-        rows = [row async for row in client.download(file_meta)]
-    except EventLogFileError as exc:
-        return file_meta, [], exc
-    return file_meta, rows, None
+    return await anext(rows, None)
 
 
 async def _process_file(
     *,
     file_meta: EventLogFileMeta,
-    rows: list[dict[str, str]],
+    rows: AsyncGenerator[dict[str, str]],
+    first_row: dict[str, str] | None,
     event_type: str,
     key: str,
     cfg: Config,
@@ -439,37 +395,63 @@ async def _process_file(
     still a "success" from this file's point of view: it was disposed of and
     the checkpoint can safely advance past it.
     """
-    stats.files_processed += 1
-    entries = _shape_file_rows(
-        rows,
-        event_type=event_type,
-        key=key,
-        file_meta=file_meta,
-        timestamp_column=cfg.sources.eventlogfile.timestamp_column,
-        sm_fields=sm_fields,
-        label_fields=label_fields,
-        static_labels=static_labels,
-        ingest_timestamps=ingest_timestamps,
-        ingest_clock=ingest_clock,
-        row_filter=row_filter,
-    )
-    if not entries:
-        # Nothing to push (empty CSV, or every row filtered): the checkpoint is
-        # intentionally NOT advanced — harmless to re-list/re-download later,
-        # same convention as the daemon (eventlogfile_source.py docstring).
-        return True
 
-    batch_cfg = cfg.sink.loki.batch
-    for chunk in _chunk_entries(
-        entries, max_entries=batch_cfg.max_entries, max_bytes=batch_cfg.max_bytes
-    ):
+    async def push_chunk(chunk: list[LogEntry], size: int) -> bool:
+        if not ingest_timestamps:
+            chunk.sort(key=lambda entry: entry.timestamp)
         stats.rows_attempted += len(chunk)
-        stats.bytes_attempted += sum(len(e.line.encode("utf-8")) for e in chunk)
-        if not await _push_with_retry(sink, Batch(entries=chunk), metrics):
-            return False
+        stats.bytes_attempted += size
+        return await _push_with_retry(sink, Batch(entries=chunk), metrics)
 
-    cursor.advance(file_meta)
-    await store.commit(key, cursor.serialize())
+    created = _parse_created(file_meta.created_date)
+    batch_cfg = cfg.sink.loki.batch
+    max_bytes = batch_cfg.max_bytes
+    max_entries = batch_cfg.max_entries
+    if max_bytes <= 0 and max_entries <= 0:
+        max_entries = 1  # Never accumulate a whole file if both limits are disabled.
+
+    row = first_row
+    chunk: list[LogEntry] = []
+    size = 0
+    pushed = False
+    while row is not None:
+        entry = _shape_row(
+            row,
+            event_type=event_type,
+            key=key,
+            created=created,
+            timestamp_column=cfg.sources.eventlogfile.timestamp_column,
+            sm_fields=sm_fields,
+            label_fields=label_fields,
+            static_labels=static_labels,
+            ingest_timestamps=ingest_timestamps,
+            ingest_clock=ingest_clock,
+            row_filter=row_filter,
+        )
+        if entry is not None:
+            entry_bytes = len(entry.line.encode("utf-8"))
+            if chunk and max_bytes > 0 and size + entry_bytes > max_bytes:
+                if not await push_chunk(chunk, size):
+                    return False
+                pushed = True
+                chunk, size = [], 0
+            chunk.append(entry)
+            size += entry_bytes
+            # An oversized entry goes alone, leaving the sink's line handling intact.
+            if (0 < max_entries <= len(chunk)) or (0 < max_bytes <= size):
+                if not await push_chunk(chunk, size):
+                    return False
+                pushed = True
+                chunk, size = [], 0
+        row = await anext(rows, None)
+
+    if chunk and not await push_chunk(chunk, size):
+        return False
+    stats.files_processed += 1
+    if pushed or chunk:
+        # Commit only after the iterator has reached EOF and all batches are disposed of.
+        cursor.advance(file_meta)
+        await store.commit(key, cursor.serialize())
     return True
 
 
@@ -518,48 +500,70 @@ async def _process_files(
     row_filter: RowFilter = _apply_row_filters,
 ) -> str:
     """Download (bounded concurrency) and push *files* in order; return an outcome."""
-    sem = asyncio.Semaphore(max(1, concurrency))
+    remaining = iter(files)
+    window: deque[
+        tuple[EventLogFileMeta, AsyncGenerator[dict[str, str]], asyncio.Task[dict[str, str] | None]]
+    ] = deque()
 
-    async def _bounded(
-        file_meta: EventLogFileMeta,
-    ) -> tuple[EventLogFileMeta, list[dict[str, str]], EventLogFileError | None]:
-        async with sem:
-            return await _download_file(client, file_meta, stats)
+    def start_download(file_meta: EventLogFileMeta) -> None:
+        # The concrete client's download is an async generator owning the spool.
+        rows = cast("AsyncGenerator[dict[str, str]]", client.download(file_meta))
+        task = asyncio.create_task(_prime_download(rows, stats))
+        window.append((file_meta, rows, task))
 
-    tasks = [asyncio.ensure_future(_bounded(fm)) for fm in files]
     try:
-        for task in tasks:
-            file_meta, rows, error = await task
-            if error is not None:
-                msg = f"{_LOG_PREFIX}: download of {file_meta.id} ({event_type}) failed: {error}"
+        for _ in range(max(1, concurrency)):
+            file_meta = next(remaining, None)
+            if file_meta is None:
+                break
+            start_download(file_meta)
+
+        while window:
+            file_meta, rows, task = window[0]
+            try:
+                ok = await _process_file(
+                    file_meta=file_meta,
+                    rows=rows,
+                    first_row=await task,
+                    event_type=event_type,
+                    key=key,
+                    cfg=cfg,
+                    sink=sink,
+                    store=store,
+                    metrics=metrics,
+                    sm_fields=sm_fields,
+                    label_fields=label_fields,
+                    static_labels=static_labels,
+                    ingest_timestamps=ingest_timestamps,
+                    ingest_clock=ingest_clock,
+                    stats=stats,
+                    cursor=cursor,
+                    row_filter=row_filter,
+                )
+            except EventLogFileError as exc:
+                msg = f"{_LOG_PREFIX}: download of {file_meta.id} ({event_type}) failed: {exc}"
                 log.error(msg)
                 print(msg, file=sys.stderr)
                 return _STOP_TYPE
-            ok = await _process_file(
-                file_meta=file_meta,
-                rows=rows,
-                event_type=event_type,
-                key=key,
-                cfg=cfg,
-                sink=sink,
-                store=store,
-                metrics=metrics,
-                sm_fields=sm_fields,
-                label_fields=label_fields,
-                static_labels=static_labels,
-                ingest_timestamps=ingest_timestamps,
-                ingest_clock=ingest_clock,
-                stats=stats,
-                cursor=cursor,
-                row_filter=row_filter,
-            )
             if not ok:
                 return _ABORT_RUN
+
+            await rows.aclose()
+            window.popleft()
+            del rows, task  # Drop the task's first-row result before starting a replacement.
+            next_file = next(remaining, None)
+            if next_file is not None:
+                start_download(next_file)
         return _CONTINUE
     finally:
-        for task in tasks:
+        for _, _, task in window:
             if not task.done():
                 task.cancel()
+        if window:
+            # Settle readers (including failed prefetches) before closing their generators.
+            await asyncio.gather(*(task for _, _, task in window), return_exceptions=True)
+        for _, rows, _ in window:
+            await rows.aclose()
 
 
 async def _process_event_type(

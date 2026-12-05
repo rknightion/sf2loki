@@ -98,8 +98,17 @@ an S3 key ending in `-backfill`, or a GCS object name ending in `-backfill`. See
 | `--event-types LIST` | named types in config, or discovery if none | Comma-separated ELF EventType names (ASCII letters, digits and underscores), or `'*'` alone to discover types for the selected interval even if names are configured. |
 | `--interval {Daily,Hourly}` | `Daily` | Which ELF interval to backfill (Daily is complete per Salesforce docs). |
 | `--ingest-timestamps` | off | Push at ingest time instead of true event time (event time preserved in structured metadata key `event_time`); skips the default `backfill="true"` label strategy. |
-| `--concurrency N` | `2` | Concurrent file downloads (each spools up to 8 MiB). |
+| `--concurrency N` | `2` | Maximum open EventLogFiles, including the file being pushed. Each spool rolls to disk after 8 MiB. |
 | `--org NAME` | first configured org | For a multi-org config, which org to backfill. Ignored for single-org configs. |
+
+Each lookahead file holds only its first parsed row. The active file streams into one batch,
+plus at most one entry carried to the next batch. Batches follow `sink.loki.batch.max_entries`
+and `max_bytes`; a single oversized entry goes to the sink on its own. If both limits are
+non-positive, backfill sends one entry per batch.
+
+Files are pushed oldest first. In the default label mode, timestamps are sorted within each
+batch rather than across the file. Loki's out-of-order window must allow any regression between
+batches. Use `--ingest-timestamps` for monotonically increasing timestamps instead.
 
 ```bash
 sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
