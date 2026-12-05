@@ -360,11 +360,15 @@ async def _check_traceflags(
 
 def _emits_structured_metadata(cfg: Config) -> bool:
     """Whether the selected config can send entries with structured metadata."""
+    sources = cfg.sources
     return (
         bool(cfg.sink.loki.structured_metadata_fields)
-        or any(t.structured_metadata_fields for t in cfg.sources.eventlogfile.event_types)
-        # ApexLog promotes its own fields even with no configured mapping.
-        or cfg.sources.apexlog.enabled
+        or any(t.structured_metadata_fields for t in sources.eventlogfile.event_types)
+        # The shared shaper always adds level. ApexLog adds its own metadata too.
+        or sources.pubsub.enabled
+        or sources.eventlog_objects.enabled
+        or sources.eventlogfile.enabled
+        or sources.apexlog.enabled
     )
 
 
@@ -383,8 +387,8 @@ async def _loki_rejection(sink: LokiSink, entry: LogEntry, exc: PermanentSinkErr
         "FAIL",
         "Loki accepted a bare line but rejected structured metadata (HTTP 400). "
         "Check that the backend uses schema v13 with TSDB and allows structured metadata "
-        "(allow_structured_metadata: true). To avoid sending it, clear the global and any "
-        "EventLogFile structured_metadata_fields; ApexLog always sends it when enabled.",
+        "(allow_structured_metadata: true). Enabled sources can send built-in metadata "
+        "even when structured_metadata_fields is empty.",
     )
 
 

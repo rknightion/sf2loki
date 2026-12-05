@@ -53,9 +53,10 @@ sf2loki --check --config config.yaml
 Live end-to-end preflight: authenticates for real, checks the integration user's permissions,
 probes Pub/Sub topic reachability, reports which configured EventLogFile types the org has
 produced files for, and pushes a synthetic test line to Loki. The probe uses deployment labels
-for the selected org (omitting an unknown `sf_org_id`) and `source=sf2loki-doctor`. If global or
-per-type EventLogFile routing specifies structured metadata, or ApexLog is enabled, the probe
-carries a sample metadata field. This checks backend acceptance, not Salesforce field mapping.
+for the selected org (omitting an unknown `sf_org_id`) and `source=sf2loki-doctor`. The probe
+carries a sample metadata field when a source is enabled or the config selects metadata fields.
+Enabled sources can send built-in metadata, such as log level, even without explicit field
+routing. The probe checks backend acceptance, not Salesforce field mapping.
 If Loki returns HTTP 400 for a probe with structured metadata, `doctor` tries the same line once
 without metadata. A bare line that succeeds in this case still produces a Loki FAIL.
 

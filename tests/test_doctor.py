@@ -619,7 +619,7 @@ async def test_loki_rejected_metadata_fails_when_bare_probe_passes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["eventlogfile", "apexlog"])
+@pytest.mark.parametrize("source", ["eventlogfile", "eventlog_objects", "apexlog"])
 @respx.mock
 async def test_loki_probe_includes_metadata_when_only_a_source_supplies_it(
     base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str], source: str
@@ -638,6 +638,8 @@ async def test_loki_probe_includes_metadata_when_only_a_source_supplies_it(
             "event_types": [{"name": "Login", "structured_metadata_fields": ["USER_ID"]}],
         }
         _mock_soql_default()
+    elif source == "eventlog_objects":
+        sources[source] = {"enabled": True, "objects": [{"name": "LoginHistory"}]}
     else:
         sources[source] = {"enabled": True}
         respx.get(TOOLING_QUERY_URL).mock(
