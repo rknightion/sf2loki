@@ -276,12 +276,22 @@ async def _check_pubsub(cfg: Config, tokens: TokenProvider, metrics: Metrics) ->
     try:
         for topic in topics:
             try:
-                await client.get_topic(topic)
+                probe = await client.get_topic(topic)
             # One failed topic must not prevent diagnostics for the remaining topics.
             except Exception as exc:  # noqa: BLE001
                 results.append(CheckResult(f"pubsub:{topic}", "FAIL", _format_topic_error(exc)))
-            else:
+                continue
+            if probe.can_subscribe:
                 results.append(CheckResult(f"pubsub:{topic}", "PASS", "topic reachable"))
+            else:
+                results.append(
+                    CheckResult(
+                        f"pubsub:{topic}",
+                        "FAIL",
+                        "topic exists but can_subscribe=false; check the integration user's "
+                        "subscribe permissions, including Read access for platform events",
+                    )
+                )
     finally:
         await client.aclose()
     return results

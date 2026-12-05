@@ -885,19 +885,27 @@ class GetTopicFakeServicer(pb_grpc.PubSubServicer):
 
 
 @pytest.mark.asyncio
-async def test_get_topic_returns_none_and_sends_metadata(
-    pubsub_cfg: PubSubConfig, token_provider: FakeTokenProvider
+@pytest.mark.parametrize("can_subscribe", [False, True], ids=["denied", "allowed"])
+async def test_get_topic_returns_subscription_capability_and_sends_metadata(
+    pubsub_cfg: PubSubConfig, token_provider: FakeTokenProvider, can_subscribe: bool
 ) -> None:
-    """get_topic() succeeds (returns None) and sends the topic name + auth metadata."""
     topic = "/event/ApexCalloutEventStream"
     servicer = GetTopicFakeServicer(
-        topic_info=pb.TopicInfo(topic_name=topic, can_subscribe=True, schema_id=_SCHEMA_ID)
+        topic_info=pb.TopicInfo(
+            topic_name=topic,
+            can_subscribe=can_subscribe,
+            schema_id=_SCHEMA_ID,
+            tenant_guid="synthetic-response-tenant",
+        )
     )
     server, client = await _make_server_and_client(servicer, pubsub_cfg, token_provider)
 
     try:
         result = await client.get_topic(topic)
-        assert result is None
+        assert result.can_subscribe is can_subscribe
+        assert result.topic_name == topic
+        assert result.schema_id == _SCHEMA_ID
+        assert not hasattr(result, "tenant_guid")
         assert servicer.received_topic_name == topic
         meta = dict(servicer.received_metadata)
         assert meta.get("accesstoken") == token_provider._token.value

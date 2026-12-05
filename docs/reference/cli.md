@@ -67,7 +67,9 @@ failing confusingly.
 sf2loki doctor --config config.yaml
 ```
 
-See [Troubleshooting](../troubleshooting.md) for how to read specific WARN/FAIL rows.
+An explicit Pub/Sub topic can report `FAIL` even when Salesforce finds it. See
+[Pub/Sub subscription permissions](../troubleshooting.md#pubsub-subscription-permissions)
+for what to check, or [Troubleshooting](../troubleshooting.md) for other WARN/FAIL rows.
 
 ## `sf2loki backfill`
 
