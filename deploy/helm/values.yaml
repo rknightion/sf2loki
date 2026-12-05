@@ -82,10 +82,13 @@ env: {}
 extraEnvFrom: []
 
 # ── resources ───────────────────────────────────────────────────────────────────
-# Bounds worst-case memory like docker-compose's mem_limit: the Loki sink queue
-# (sink.loki.batch.queue_max_bytes, default 256Mi) plus the Pub/Sub bridge queue
-# (sources.pubsub.bridge_max_bytes, default 128Mi) can both fill during a sink outage,
-# plus runtime overhead. Raise limits.memory if you raise either queue's byte budget.
+# Size limits.memory for sink.loki.batch.queue_max_bytes per active lane, plus
+# sources.pubsub.bridge_max_bytes for each org with Pub/Sub. The default config
+# runs only the streaming lane: 256 MiB + 128 MiB leaves 128 MiB nominal headroom.
+# Enabling a bulk source (eventlogfile, eventlog_objects or apexlog) adds a second
+# lane and raises the default queue budget to 640 MiB. Raise limits.memory if you
+# enable bulk, add Pub/Sub orgs, or increase queue budgets. These are accounting
+# budgets, not a total memory bound: allow for overshoot, runtime and batch copies.
 resources:
   requests:
     cpu: 100m
