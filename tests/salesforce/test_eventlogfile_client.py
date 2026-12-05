@@ -43,7 +43,7 @@ class FakeTokenProvider:
     async def org_id(self) -> str:
         return "00Dxx"
 
-    def invalidate(self) -> None:
+    def invalidate(self, failed: AccessToken | None = None) -> None:
         self._invalidated = True
 
 
@@ -389,6 +389,43 @@ async def test_list_files_soql_failure_wrapped_in_eventlogfile_error() -> None:
             await elf_client.list_files(
                 event_type="Login", interval="Hourly", since="2026-06-30T00:00:00Z", page_size=10
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("id_fields", [{}, {"Id": None}, {"Id": "  "}, {"Id": 123}])
+@respx.mock
+async def test_list_files_rejects_malformed_id_without_returning_partial_listing(
+    id_fields: dict[str, object],
+) -> None:
+    respx.get(_query_url()).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "records": [
+                    {"Id": "valid-file"},
+                    {"EventType": "synthetic-row-marker", **id_fields},
+                ],
+                "done": True,
+            },
+        )
+    )
+
+    metrics = Metrics()
+    async with httpx.AsyncClient() as client:
+        elf_client = EventLogFileClient(make_sf_cfg(), FakeTokenProvider(), client, metrics=metrics)
+        with pytest.raises(EventLogFileError, match="Id") as exc_info:
+            await elf_client.list_files(
+                event_type="Login", interval="Hourly", since="2026-06-30T00:00:00Z", page_size=10
+            )
+
+    assert not isinstance(exc_info.value, EventLogFileThrottledError)
+    assert "synthetic-row-marker" not in str(exc_info.value)
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_eventlogfile_download_errors_total", {"reason": "listing"}
+        )
+        == 1.0
+    )
 
 
 @pytest.mark.asyncio

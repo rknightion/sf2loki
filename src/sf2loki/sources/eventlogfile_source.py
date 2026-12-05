@@ -57,10 +57,11 @@ logic below); only the across-type ordering becomes concurrent. Entries from
 concurrently-running types interleave into the yielded stream, which is safe
 because the pipeline commits the most recent checkpoint value *per key* — an
 interleaved Login row and API row never contend for the same key. A
-REQUEST_LIMIT_EXCEEDED throttle sets a shared ``asyncio.Event``: a type that
-hasn't started yet (still waiting on the semaphore) skips entirely; a type
-already running finishes under its own unchanged internal logic (which may
-itself detect the same throttle and stop early). See ``_process_cycle``.
+REQUEST_LIMIT_EXCEEDED throttle sets a shared ``asyncio.Event``. If EventType
+discovery was throttled, the event is set before any worker runs and the whole
+cycle is skipped. If a worker is throttled, types waiting on the semaphore
+skip entirely; types already running finish under their own unchanged logic
+(which may detect the same throttle and stop early). See ``_process_cycle``.
 """
 
 from __future__ import annotations
@@ -138,6 +139,36 @@ def _parse_created(created_date: str) -> datetime | None:
         # Do not widen parsing to accept Z as a date/time separator.
         return datetime.fromisoformat(created_date.replace("Z", "+00:00"))  # noqa: FURB162
     return None
+
+
+def _is_valid_watermark(value: str) -> bool:
+    # Match the parser used by to_soql_datetime_literal, including the UTC
+    # conversion for offset timestamps near datetime's representable bounds.
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
+        if dt.tzinfo is not None:
+            dt.astimezone(UTC)
+    except ValueError, OverflowError:
+        return False
+    return True
+
+
+def _parse_checkpoint(raw: str) -> tuple[str, dict[str, object]] | None:
+    """Validate the shared watermark; callers decode their own id window.
+
+    Keep the original timestamp spelling for CreatedDate boundary comparisons.
+    A bare timestamp (e.g. from ``state set``) carries no ids.
+    """
+    try:
+        parsed = json.loads(raw)
+    except ValueError, RecursionError:
+        return (raw, {}) if _is_valid_watermark(raw) else None
+    if not isinstance(parsed, dict):
+        return None
+    since = parsed.get("last_created")
+    if not isinstance(since, str) or not _is_valid_watermark(since):
+        return None
+    return since, parsed
 
 
 def _parse_carried_ids(raw_ids: object) -> list[_CarriedId]:
@@ -332,16 +363,19 @@ class EventLogFileSource:
         downloading its next file — propagates backpressure all the way to
         the Salesforce calls, exactly as the fully-sequential version did.
 
-        Throttle abort: when a worker's ``_process_event_type`` run finishes
-        having set ``self._cycle_throttled`` (REQUEST_LIMIT_EXCEEDED), this
-        sets ``throttle_event``. A type that hasn't started yet (still queued
-        behind the semaphore) checks the event and skips outright — mirroring
+        Throttle abort: seed ``throttle_event`` from ``self._cycle_throttled``
+        before starting workers, so throttled discovery skips the whole cycle.
+        If a worker itself hits REQUEST_LIMIT_EXCEEDED, it sets the event when
+        its ``_process_event_type`` run finishes. A type still queued behind
+        the semaphore checks the event and skips outright, mirroring
         the old "break the remaining types" abort. A type already running is
         NOT interrupted: it keeps going under its own unchanged internal
         logic (which independently detects and reacts to the same throttle).
         """
         queue: asyncio.Queue[LogEntry | _CycleDone] = asyncio.Queue(maxsize=1)
         throttle_event = asyncio.Event()
+        if self._cycle_throttled:
+            throttle_event.set()
         semaphore = asyncio.Semaphore(self._cfg.concurrency)
 
         async def worker(type_cfg: EventLogFileTypeConfig) -> None:
@@ -403,8 +437,8 @@ class EventLogFileSource:
         interval, drop any in ``exclude``, and fold in the explicit per-type
         entries (which always win, so their structured-metadata / label overrides
         apply). Re-run each cycle, so newly-enabled EventTypes are picked up
-        without a restart. A discovery failure is non-fatal: fall back to the
-        explicit types so a transient error can't stop ingestion.
+        without a restart. A discovery failure falls back to the explicit types
+        unless the API budget is exhausted, in which case no type runs this cycle.
         """
         explicit = [t for t in self._cfg.event_types if t.name != EVENT_TYPE_WILDCARD]
         if not self._cfg.discover:
@@ -413,14 +447,21 @@ class EventLogFileSource:
         try:
             discovered = await self._client.list_event_types(self._cfg.interval)
         except EventLogFileError as exc:
+            self._metrics.soql_poll_errors.labels(source="eventlogfile", object="discovery").inc()
             if isinstance(exc, EventLogFileThrottledError):
                 self._cycle_throttled = True
-            self._metrics.soql_poll_errors.labels(source="eventlogfile", object="discovery").inc()
-            _log.warning(
-                "eventlogfile: EventType discovery failed; using %d explicit type(s) only: %s",
-                len(explicit),
-                exc,
-            )
+                _log.warning(
+                    "eventlogfile: EventType discovery throttled; abandoning poll cycle "
+                    "and skipping %d explicit type(s): %s",
+                    len(explicit),
+                    exc,
+                )
+            else:
+                _log.warning(
+                    "eventlogfile: EventType discovery failed; using %d explicit type(s) only: %s",
+                    len(explicit),
+                    exc,
+                )
             return explicit
 
         exclude = set(self._cfg.exclude)
@@ -510,13 +551,19 @@ class EventLogFileSource:
         default_since = (now - self._cfg.lookback).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         raw = await state.load(key)
-        if raw is None:
-            since = default_since
-            ids: list[_CarriedId] = []
-        else:
-            parsed: dict[str, object] = json.loads(raw)
-            since = str(parsed.get("last_created") or default_since)
-            ids = _parse_carried_ids(parsed.get("ids", []))
+        checkpoint = _parse_checkpoint(raw) if raw is not None else None
+        since = default_since
+        ids: list[_CarriedId] = []
+        if checkpoint is not None:
+            since, parsed = checkpoint
+            ids = _parse_carried_ids(parsed.get("ids"))
+        elif raw is not None:
+            _log.warning(
+                "eventlogfile: invalid checkpoint %s; using the configured lookback "
+                "without carried ids. If this repeats, inspect the key with state show",
+                key,
+            )
+            self._metrics.soql_poll_errors.labels(source="eventlogfile", object=event_type).inc()
 
         # "current" is the carried checkpoint in effect BEFORE the next file is
         # processed; it starts as the pre-cycle checkpoint loaded above.

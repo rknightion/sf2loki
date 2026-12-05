@@ -40,7 +40,7 @@ class FakeTokenProvider:
     async def org_id(self) -> str:
         return "00Dxx"
 
-    def invalidate(self) -> None:
+    def invalidate(self, failed: AccessToken | None = None) -> None:
         self._invalidated = True
 
 
@@ -143,6 +143,68 @@ async def test_500_raises_soql_error() -> None:
                 pass
 
     assert "500" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "content_type", "reported_type"),
+    [
+        pytest.param(
+            b"<html>synthetic-body-marker" * 1000,
+            "text/html; detail=" + "synthetic-header-marker" * 1000,
+            "text/html",
+            id="html",
+        ),
+        pytest.param(b"", None, "missing", id="empty"),
+        pytest.param(b"\xff", "application/json", "application/json", id="invalid-encoding"),
+    ],
+)
+async def test_malformed_json_is_a_soql_error_without_payload(
+    content: bytes, content_type: str | None, reported_type: str
+) -> None:
+    headers = {} if content_type is None else {"content-type": content_type}
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers=headers, content=content)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        soql = SoqlClient(make_cfg(), FakeTokenProvider(), client)
+        with pytest.raises(SoqlError, match="not JSON") as exc_info:
+            await anext(soql.query("SELECT Id FROM Account"))
+
+    message = str(exc_info.value)
+    assert "HTTP 200" in message
+    assert f"content-type {reported_type}" in message
+    assert f"{len(content)} bytes" in message
+    assert "synthetic-body-marker" not in message
+    assert "synthetic-header-marker" not in message
+    assert len(message) <= 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "expected_error"),
+    [
+        pytest.param(b"[]", "expected an object", id="array"),
+        pytest.param(b'"synthetic-body-marker"', "expected an object", id="scalar"),
+        pytest.param(b"null", "expected an object", id="null"),
+        pytest.param(b'{"records":null}', "records must be an array", id="invalid-records"),
+        pytest.param(
+            b'{"records":[{"Id":"ok"},null]}', "record must be an object", id="invalid-row"
+        ),
+    ],
+)
+async def test_invalid_json_shape_is_a_soql_error(content: bytes, expected_error: str) -> None:
+    def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=content)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        soql = SoqlClient(make_cfg(), FakeTokenProvider(), client)
+        with pytest.raises(SoqlError, match=expected_error) as exc_info:
+            await anext(soql.query("SELECT Id FROM Account"))
+
+    assert "HTTP 200" in str(exc_info.value)
+    assert "synthetic-body-marker" not in str(exc_info.value)
 
 
 @pytest.mark.asyncio

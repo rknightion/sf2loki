@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -14,15 +15,17 @@ import grpc.aio
 import pytest
 import structlog.testing
 
+from sf2loki.app import Pipeline, _drain_with_grace
 from sf2loki.auth.jwt_auth import AccessToken
-from sf2loki.config import PubSubConfig
-from sf2loki.model import CheckpointToken, LogEntry
+from sf2loki.config import LokiBatchConfig, PubSubConfig
+from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce._generated import pubsub_api_pb2 as pb
 from sf2loki.salesforce._generated import pubsub_api_pb2_grpc as pb_grpc
 from sf2loki.salesforce.avro_codec import SchemaFetchError
 from sf2loki.salesforce.pubsub_client import DecodedEvent, KeepaliveEvent, PubSubClient, preset_for
-from sf2loki.sources.pubsub_source import PubSubSource, _jitter
+from sf2loki.sources import pubsub_source
+from sf2loki.sources.pubsub_source import PubSubSource, _Bridge, _jitter
 
 # The `wait_until` fixture (tests/conftest.py): bounded poll-for-condition,
 # used below in place of a fixed `asyncio.sleep(N)` wherever the sleep was
@@ -595,6 +598,245 @@ async def test_stop_event_causes_prompt_return() -> None:
     assert count >= 3
 
 
+@pytest.mark.asyncio
+async def test_quiet_topics_drain_and_commit_without_waiting_for_keepalive() -> None:
+    topics = [TOPIC, "/event/QuietA", "/event/QuietB", "/event/QuietC"]
+    stop = asyncio.Event()
+    receiving = {topic: asyncio.Event() for topic in topics}
+    closed: set[str] = set()
+    silent = asyncio.Event()  # Never set, including after stop.
+    state = FakeCheckpointStore()
+    key = f"pubsub:{TOPIC}"
+    pushed: list[bytes] = []
+
+    class SilentClient:
+        async def subscribe(
+            self, topic: str, **_options: object
+        ) -> AsyncIterator[DecodedEvent | KeepaliveEvent]:
+            try:
+                if topic == TOPIC:
+                    yield make_event(replay_id=REPLAY_ID_1)
+                    yield make_event(replay_id=REPLAY_ID_2)
+                    yield KeepaliveEvent(topic=topic, latest_replay_id=b"later")
+                receiving[topic].set()
+                await silent.wait()
+            finally:
+                closed.add(topic)
+
+    class RecordingSink:
+        async def push(self, batch: Batch) -> None:
+            assert stop.is_set(), "the batch should flush on shutdown"
+            assert await state.load(key) is None, "checkpoint advanced before push"
+            pushed.extend(base64.b64decode(entry.checkpoint.value) for entry in batch.entries)
+
+        async def aclose(self) -> None:
+            pass
+
+    metrics = Metrics()
+    source = PubSubSource(make_cfg(topics=topics), SilentClient(), sm_fields=[], metrics=metrics)
+    pipeline = Pipeline(
+        sources=[source],
+        sink=RecordingSink(),
+        state=state,
+        batch=LokiBatchConfig(max_entries=100, flush_interval=timedelta(hours=1)),
+        metrics=metrics,
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            run = tasks.create_task(pipeline.run(stop))
+            tasks.create_task(_drain_with_grace(run, stop, grace=1.0))
+            for ready in receiving.values():
+                await ready.wait()
+            stop.set()
+
+    assert not any("did not drain" in log["event"] for log in logs), logs
+    assert not run.cancelled(), "the pipeline must finish without force-cancellation"
+    assert closed == set(topics)
+    assert pushed == [REPLAY_ID_1, REPLAY_ID_2]
+    assert await state.load(key) == base64.b64encode(b"later").decode("ascii")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge_max_bytes", [0, 1], ids=["count-bound", "byte-bound"])
+@pytest.mark.parametrize("graceful", [True, False], ids=["stop-and-drain", "close"])
+async def test_stop_or_close_with_full_bridge(
+    bridge_max_bytes: int, graceful: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridges: list[_Bridge] = []
+
+    def track_bridge(maxsize: int, max_bytes: int) -> _Bridge:
+        bridge = _Bridge(maxsize, max_bytes)
+        bridges.append(bridge)
+        return bridge
+
+    monkeypatch.setattr(pubsub_source, "_Bridge", track_bridge)
+    stop = asyncio.Event()
+    full = asyncio.Event()
+    receive_tail = asyncio.Event()
+    tail_ready = asyncio.Event()
+    closed = asyncio.Event()
+    unexpected_read = asyncio.Event()
+
+    class BufferedClient:
+        async def subscribe(self, topic: str, **_options: object) -> AsyncIterator[DecodedEvent]:
+            try:
+                yield make_event(topic, b"first")
+                yield make_event(topic, b"second")
+                # The second entry has crossed the producer side of the bridge.
+                # The test still holds the consumer at its first yield.
+                full.set()
+                await receive_tail.wait()
+                # Make the pending receive and stop ready in the same turn.
+                stop.set()
+                tail_ready.set()
+                yield make_event(topic, b"third")
+                unexpected_read.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    src = PubSubSource(
+        make_cfg(),
+        BufferedClient(),
+        sm_fields=[],
+        queue_maxsize=1,
+        bridge_max_bytes=bridge_max_bytes,
+    )
+    other_tasks = asyncio.all_tasks()
+    async with asyncio.timeout(5):
+        entries = src.events(FakeCheckpointStore(), stop)
+        try:
+            first = await anext(entries)
+            await full.wait()
+            (bridge,) = bridges
+            assert (bridge.queued_bytes > 0) == (bridge_max_bytes > 0)
+            if graceful:
+                receive_tail.set()
+                await tail_ready.wait()
+                drained = [first, *[entry async for entry in entries]]
+                assert [base64.b64decode(e.checkpoint.value) for e in drained] == [
+                    b"first",
+                    b"second",
+                    b"third",
+                ]
+        finally:
+            # With no drain, this must cancel and join the pending receive
+            # even though the sentinel cannot fit in the bridge queue.
+            await entries.aclose()
+
+    assert closed.is_set()
+    assert not unexpected_read.is_set()
+    assert not (asyncio.all_tasks() - other_tasks), "shutdown left pending tasks"
+    assert bridge.queued_bytes == 0
+    assert bridge.queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge_max_bytes", [1, 0], ids=["bounded", "disabled"])
+async def test_pubsub_reuses_source_after_abandoning_buffered_entries(
+    bridge_max_bytes: int,
+) -> None:
+    buffered = asyncio.Event()
+    closed = asyncio.Event()
+
+    class BufferedClient:
+        async def subscribe(self, topic: str, **_options: object) -> AsyncIterator[DecodedEvent]:
+            if closed.is_set():
+                yield make_event(topic, b"next run")
+                await asyncio.Event().wait()
+            else:
+                try:
+                    yield make_event(topic, b"first")
+                    yield make_event(topic, b"unread")
+                    # The producer requests more only after enqueueing the unread entry.
+                    buffered.set()
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+    src = PubSubSource(
+        make_cfg(),
+        BufferedClient(),
+        sm_fields=[],
+        queue_maxsize=1,
+        bridge_max_bytes=bridge_max_bytes,
+    )
+    state = FakeCheckpointStore()
+    async with aclosing(src.events(state, asyncio.Event())) as entries:
+        async with asyncio.timeout(5):
+            assert base64.b64decode((await anext(entries)).checkpoint.value) == b"first"
+            await buffered.wait()
+    assert closed.is_set()
+
+    async with aclosing(src.events(state, asyncio.Event())) as entries:
+        fresh = await asyncio.wait_for(anext(entries), timeout=1)
+        assert base64.b64decode(fresh.checkpoint.value) == b"next run"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_reuses_pubsub_source_after_cancelling_mid_drain() -> None:
+    buffered = asyncio.Event()
+    closed = asyncio.Event()
+    first_push = asyncio.Event()
+    next_stop = asyncio.Event()
+    pushed: list[bytes] = []
+    state = FakeCheckpointStore()
+    key = f"pubsub:{TOPIC}"
+
+    class BufferedClient:
+        async def subscribe(self, topic: str, **_options: object) -> AsyncIterator[DecodedEvent]:
+            if closed.is_set():
+                yield make_event(topic, b"next run")
+                await asyncio.Event().wait()
+            else:
+                try:
+                    for replay_id in (b"sink", b"lane", b"producer", b"bridge"):
+                        yield make_event(topic, replay_id)
+                    # First entry is at the sink, second fills the lane's byte
+                    # budget, third is blocked entering the lane, fourth buffered.
+                    buffered.set()
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+    class BlockingSink:
+        async def push(self, batch: Batch) -> None:
+            if not closed.is_set():
+                first_push.set()
+                await asyncio.Event().wait()
+            pushed.extend(base64.b64decode(entry.checkpoint.value) for entry in batch.entries)
+            next_stop.set()
+
+        async def aclose(self) -> None:
+            pass
+
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(), BufferedClient(), sm_fields=[], bridge_max_bytes=1, metrics=metrics
+    )
+    pipeline = Pipeline(
+        sources=[src],
+        sink=BlockingSink(),
+        state=state,
+        batch=LokiBatchConfig(max_entries=1, queue_max_bytes=1),
+        metrics=metrics,
+    )
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        first_run = tasks.create_task(pipeline.run(asyncio.Event()))
+        await first_push.wait()
+        await buffered.wait()
+        first_run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_run
+        await closed.wait()
+    assert await state.load(key) is None
+
+    await asyncio.wait_for(pipeline.run(next_stop), timeout=1)
+    assert pushed == [b"next run"]
+    assert await state.load(key) == base64.b64encode(b"next run").decode("ascii")
+
+
 # ---------------------------------------------------------------------------
 # name attribute test
 # ---------------------------------------------------------------------------
@@ -1003,10 +1245,10 @@ async def test_cancelled_topic_task_with_full_queue_does_not_hang() -> None:
         reconnect_backoff=0.01,
     )
     state = FakeCheckpointStore()
-    queue: asyncio.Queue = asyncio.Queue(maxsize=1)
-    queue.put_nowait(None)  # fill the queue so a sentinel put would block
+    bridge = _Bridge(maxsize=1, max_bytes=0)
+    bridge.queue.put_nowait(None)  # fill the queue so a sentinel put would block
 
-    task = asyncio.create_task(src._run_topic(TOPIC, state, stop, queue))
+    task = asyncio.create_task(src._run_topic(TOPIC, state, stop, bridge))
     await asyncio.wait_for(subscribed.wait(), timeout=2.0)  # task reached the subscribe await
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1789,16 +2031,16 @@ def test_pubsub_source_accepts_bridge_max_bytes_kwarg() -> None:
 
 @pytest.mark.asyncio
 async def test_bridge_charge_blocks_until_release_frees_budget() -> None:
-    """_bridge_charge blocks a producer once queued bytes reach the budget,
-    until _bridge_release frees enough headroom (mirrors app.py's pipeline
-    byte-budget admission rule: admit while under budget, so one oversized
-    entry doesn't deadlock the queue)."""
-    src = PubSubSource(make_cfg(), FakePubSubClient({}), sm_fields=[], bridge_max_bytes=100)
+    """A producer blocks at budget until a release frees enough headroom.
+
+    Admit while under budget, so one oversized entry does not deadlock the queue.
+    """
+    bridge = _Bridge(maxsize=1, max_bytes=100)
     big = _make_entry("x" * 200)  # cost > budget alone — still admitted (first charge).
-    await asyncio.wait_for(src._bridge_charge(big), timeout=1.0)
+    await asyncio.wait_for(bridge.charge(big), timeout=1.0)
 
     small = _make_entry("y")
-    blocked = asyncio.create_task(src._bridge_charge(small))
+    blocked = asyncio.create_task(bridge.charge(small))
     # No external signal marks "the task reached the blocking wait_for" (it's the
     # thing under test), so give it a bounded number of scheduler turns instead of
     # a real-time sleep — deterministic regardless of CPU speed/load, since it
@@ -1809,18 +2051,18 @@ async def test_bridge_charge_blocks_until_release_frees_budget() -> None:
         await asyncio.sleep(0)
     assert not blocked.done(), "producer should block while over budget"
 
-    await src._bridge_release(big)
+    await bridge.release(big)
     await asyncio.wait_for(blocked, timeout=1.0)
 
 
 @pytest.mark.asyncio
 async def test_bridge_charge_disabled_when_budget_zero() -> None:
     """bridge_max_bytes=0 (the default) disables byte accounting entirely."""
-    src = PubSubSource(make_cfg(), FakePubSubClient({}), sm_fields=[])  # default 0
+    bridge = _Bridge(maxsize=1, max_bytes=0)
     big = _make_entry("x" * 10_000)
     # Never blocks, regardless of size, with no prior release.
-    await asyncio.wait_for(src._bridge_charge(big), timeout=0.1)
-    await asyncio.wait_for(src._bridge_charge(big), timeout=0.1)
+    await asyncio.wait_for(bridge.charge(big), timeout=0.1)
+    await asyncio.wait_for(bridge.charge(big), timeout=0.1)
 
 
 @pytest.mark.asyncio
@@ -1828,10 +2070,10 @@ async def test_checkpoint_only_and_sentinel_entries_bypass_byte_budget() -> None
     """Keepalive/dropped/sampled-out (checkpoint_only) entries and the queue
     sentinel are free — they must never block on, or count against, the
     bridge byte budget (mirrors the pipeline's own _entry_cost exemption)."""
-    src = PubSubSource(make_cfg(), FakePubSubClient({}), sm_fields=[], bridge_max_bytes=1)
-    await asyncio.wait_for(src._bridge_charge(_make_checkpoint_only_entry()), timeout=0.1)
-    await asyncio.wait_for(src._bridge_charge(None), timeout=0.1)
-    assert src._bridge_queued_bytes == 0
+    bridge = _Bridge(maxsize=1, max_bytes=1)
+    await asyncio.wait_for(bridge.charge(_make_checkpoint_only_entry()), timeout=0.1)
+    await asyncio.wait_for(bridge.charge(None), timeout=0.1)
+    assert bridge.queued_bytes == 0
 
 
 @pytest.mark.asyncio
@@ -1852,6 +2094,23 @@ async def test_bridge_max_bytes_end_to_end_does_not_lose_or_hang() -> None:
 
     entries = await collect_n(src, state, stop, n=5)
     assert len(entries) == 5
+
+
+@pytest.mark.asyncio
+async def test_cancelled_bridge_put_returns_only_the_unqueued_charge(wait_until: WaitUntil) -> None:
+    bridge = _Bridge(maxsize=1, max_bytes=1024)
+    queued = _make_entry("queued")
+    await bridge.enqueue(queued)
+    queued_bytes = bridge.queued_bytes
+    async with asyncio.TaskGroup() as tasks:
+        put = tasks.create_task(bridge.enqueue(_make_entry("never queued")))
+        await wait_until(lambda: bridge.queued_bytes > queued_bytes)
+        put.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await put
+    assert bridge.queued_bytes == queued_bytes
+    assert bridge.queue.get_nowait() is queued
+    assert bridge.queue.empty()
 
 
 # ---------------------------------------------------------------------------

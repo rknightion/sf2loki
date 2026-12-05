@@ -59,6 +59,7 @@ Gauges are queried by their bare name (no suffix) in both cases.
 | `sf2loki_decode_errors` | Counter | (none) | Total Avro/payload decode errors |
 | `sf2loki_loki_push` | Counter | (none) | Total Loki push attempts |
 | `sf2loki_loki_entries_dropped` | Counter | (none) | Loki entries dropped as undeliverable (permanent errors), per reason |
+| `sf2loki_pipeline_entries_abandoned` | Counter | (none) | Log entries left for replay when shutdown abandons a retryable push. The affected checkpoint keys do not advance until the next run. |
 | `sf2loki_loki_push_duration_seconds` | Histogram | (none) | Duration of Loki push requests in seconds |
 | `sf2loki_loki_bytes_pushed` | Counter | (none) | Total bytes pushed to Loki |
 | `sf2loki_last_push_success_timestamp_seconds` | Gauge | (none) | Unix ts of the last successful Loki push |

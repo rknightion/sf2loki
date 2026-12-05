@@ -8,6 +8,26 @@ configOverride is supplied (the operator owns correctness there).
 {{- if and (empty .Values.configOverride) (gt (int .Values.replicaCount) 1) (not .Values.ha.enabled) -}}
 {{- fail "replicaCount>1 without ha.enabled: the Pub/Sub API has no consumer groups, so every replica would double-ingest. Set ha.enabled=true (active-passive via a k8s Lease) with config.coordinate.type=k8s_lease and a shared state store, or set replicaCount=1." -}}
 {{- end -}}
+{{- /* Check explicit inversions in the chart's pod and main-container contexts. */ -}}
+{{- if not (deepEqual .Values.unsafeAllowPrivilegedSecurityContext true) -}}
+{{- with .Values.securityContext -}}
+{{- if deepEqual .privileged true -}}
+{{- fail "securityContext.privileged=true is blocked; set unsafeAllowPrivilegedSecurityContext=true only if you intend to allow it." -}}
+{{- end -}}
+{{- if deepEqual .allowPrivilegeEscalation true -}}
+{{- fail "securityContext.allowPrivilegeEscalation=true is blocked; set unsafeAllowPrivilegedSecurityContext=true only if you intend to allow it." -}}
+{{- end -}}
+{{- end -}}
+{{- with .Values.podSecurityContext -}}
+{{- if deepEqual .runAsNonRoot false -}}
+{{- fail "podSecurityContext.runAsNonRoot=false is blocked; set unsafeAllowPrivilegedSecurityContext=true only if you intend to allow it." -}}
+{{- end -}}
+{{- /* Compare the serialised number so Helm's different numeric input types are handled. */ -}}
+{{- if eq (toJson .runAsUser | trimPrefix "-") "0" -}}
+{{- fail "podSecurityContext.runAsUser=0 is blocked; set unsafeAllowPrivilegedSecurityContext=true only if you intend to allow it." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -44,7 +64,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "sf2loki.serviceAccountName" . }}
+      serviceAccountName: {{ include "sf2loki.serviceAccountName" . | quote }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

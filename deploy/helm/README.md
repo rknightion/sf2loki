@@ -115,6 +115,23 @@ The published image already carries the `sf2loki[k8s]` extra needed for `coordin
 k8s_lease`; a shared `state.store: s3` or `gcs` additionally needs the `sf2loki[s3]`/`[gcs]`
 extra (also already in the image).
 
+## ServiceAccount
+
+By default the chart creates a ServiceAccount named after the chart's fullname. To use an
+existing account, set `serviceAccount.create: false` and set `serviceAccount.name` to its
+name in the release namespace.
+
+With HA off, leaving the name empty when `create: false` still uses the namespace's `default`
+ServiceAccount, without creating lease RBAC. With HA on, the chart refuses to render if the
+resolved name is `default`, so the lease permissions never go to that shared account.
+
+Before upgrading an HA release that used the `default` account, set
+`serviceAccount.create: false` and name an existing dedicated account, or set
+`serviceAccount.create: true` and use a non-default name. If switching to a chart-owned
+account, clear any `serviceAccount.name: default` override and check that the chart fullname
+is not `default`, or set a dedicated name explicitly. Carry over any workload identity
+configuration the pods need for the shared state store.
+
 ## Secrets
 
 sf2loki reads credentials from **mounted files** at `/etc/sf2loki/secrets`, never environment
@@ -136,6 +153,26 @@ match (e.g. `server.key` -> `/etc/sf2loki/secrets/server.key`). Pick exactly one
    manages) out-of-band. This is the default assumption in the quick-install example above.
 3. **`externalSecrets.enabled: true`** — see [External Secrets](#external-secrets) below; the
    chart builds the Secret for you from a cloud secrets manager.
+
+## Security contexts
+
+Use `podSecurityContext` and `securityContext` to override the chart's hardening defaults:
+
+| Value | Shipped defaults |
+| --- | --- |
+| `podSecurityContext` | `runAsNonRoot: true`; `runAsUser`, `runAsGroup` and `fsGroup`: `10001`; `seccompProfile.type: RuntimeDefault` |
+| `securityContext` | `readOnlyRootFilesystem: true`; `allowPrivilegeEscalation: false`; `capabilities.drop: [ALL]` |
+
+The chart refuses to render if you set `securityContext.privileged` or
+`securityContext.allowPrivilegeEscalation` to `true`, `podSecurityContext.runAsNonRoot`
+to `false`, or `podSecurityContext.runAsUser` to `0`. The opt-out is
+`unsafeAllowPrivilegedSecurityContext` (default `false`). Set it to boolean `true` only if
+you deliberately need one of those settings. This render check does not replace cluster
+admission policy.
+
+Other overrides, such as a different non-zero UID or `readOnlyRootFilesystem: false`,
+do not need the opt-out. Keep the `/tmp` and state directory `emptyDir` mounts even if
+the root filesystem is writable. The file checkpoint store writes to the state directory.
 
 ## NetworkPolicy
 
