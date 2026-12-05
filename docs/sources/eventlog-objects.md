@@ -117,10 +117,12 @@ org's event-delivery allocation; see
 | Allocation cost | API calls only | Counts against event delivery |
 | Catch-up after an outage | From the watermark, any distance back | Within the Pub/Sub retention window |
 
-Choose one per object. The [overlap guard](index.md#one-category-one-source) does not catch this
-pairing: `/data/MyAudit__ChangeEvent`, `MyAudit__c` and `MyAudit__History` each normalise to a
-different category, so enabling CDC and polling for the same object starts cleanly and ships the
-same changes twice in two shapes.
+Choose one per object. The [startup overlap guard](index.md#one-category-one-source) rejects
+an explicit single-object CDC topic paired with SOQL polling of that object, such as
+`/data/MyAudit__ChangeEvent` with `MyAudit__c`. Polling `MyAudit__History` alongside CDC is
+allowed: the history rows carry old field values that CDC does not. The guard cannot check
+which objects a bundled CDC channel contains. If you deliberately want both feeds for the same
+object, `sources.allow_overlap: true` bypasses the guard for all sources in that org.
 
 See [`examples/presets/custom-object-polling.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/custom-object-polling.yaml)
 for a record object, its history object and a standard history object side by side.

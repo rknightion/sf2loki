@@ -28,8 +28,8 @@ from more than one source double-counts it in Loki.
     same login activity twice. `sf2loki` refuses to start rather than silently double-count.
 
 `sf2loki` enforces **one source per event category** with a fail-fast startup guard
-(`src/sf2loki/sources/overlap.py`). It normalizes every enabled source's identifiers — Pub/Sub
-topic basenames, stored object names, ELF `EventType`s — down to a canonical category by
+(`src/sf2loki/sources/overlap.py`). It normalises monitoring identifiers (Pub/Sub topic
+basenames, stored object names and ELF `EventType`s) to a canonical category by
 stripping the `EventStream`/`EventStore`/`Event` suffix and lowercasing (`LoginEvent` and
 `/event/LoginEventStream` both normalize to `login`). A small alias table
 (`_CATEGORY_ALIASES`) covers stems that don't already match their category, e.g. `LoginHistory`
@@ -56,8 +56,9 @@ Two gaps remain: explicit-vs-explicit collisions are caught only by the startup 
 startup or, under `allow_overlap: true`, is knowingly double-ingested.
 
 Custom platform events (`/event/*__e`) and Change Data Capture (`/data/*ChangeEvent`) are
-orthogonal to the RTEM/ELF categories and never collide with them — see
-[Pub/Sub Streaming](pubsub.md#custom-platform-events-and-change-data-capture).
+separate from RTEM and EventLogFile categories. Single-object CDC topics are checked against
+SOQL polling by object name; see
+[Polling or Change Data Capture](eventlog-objects.md#polling-or-change-data-capture).
 
 **Picking a source per category:**
 
