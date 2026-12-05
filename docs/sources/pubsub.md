@@ -27,13 +27,27 @@ sources:
   events in memory. `bridge_max_bytes` (default 128 MiB) is the byte budget for that internal
   topic→pipeline bridge queue; `0` disables byte accounting.
 
+## Wildcard discovery
+
+`topics: ["*"]` uses the org's global sObject metadata to find Real-Time Event Monitoring
+(RTEM) topics. It finds `*EventStream` channels such as `LoginEventStream`, and `*Event`
+channels that appear alongside a matching `*EventStore`. The second rule covers Threat
+Detection channels such as `ApiAnomalyEvent` and `SessionHijackingEvent`. The store itself is
+never a topic, and a store without a visible streaming twin does not add a topic.
+
+Each discovery pass logs both groups of candidates at INFO before topic filters and
+[category ownership](index.md#one-category-one-source) are applied. Being listed in metadata
+does not prove the integration user can subscribe. `sf2loki doctor` lists matched stores
+whose topics were filtered out by `include` or `exclude`. It checks reachability only for
+explicitly configured topics.
+
 ## Config keys (`PubSubConfig`)
 
 | Key | Default | Notes |
 |---|---|---|
 | `enabled` | `true` | Enable the source. |
 | `endpoint` | `api.pubsub.salesforce.com:7443` | Pub/Sub API gRPC endpoint. |
-| `topics` | `[]` | Explicit topics, or `["*"]` to discover every RTEM `*EventStream` channel the org exposes. |
+| `topics` | `[]` | Explicit topics, or `["*"]` for [wildcard discovery](#wildcard-discovery). |
 | `include` / `exclude` | `["*"]` / `[]` | Operator glob filters applied to discovered/explicit topics. |
 | `replay_preset` | `CUSTOM` | `LATEST` \| `EARLIEST` \| `CUSTOM`; falls back to `LATEST` when no stored `replay_id` exists. |
 | `rediscovery_interval` | `1h` | How often wildcard discovery re-runs while the process is up; `0` discovers only at startup. |

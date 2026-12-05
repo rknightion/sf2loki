@@ -39,8 +39,8 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
-# Topic wildcard: discover and subscribe to every RTEM streaming channel the org
-# exposes (still subject to the include/exclude globs).
+# Topic wildcard: discover RTEM candidates from org metadata, subject to
+# include/exclude globs and category ownership.
 TOPIC_WILDCARD = "*"
 
 # Attempts made to discover wildcard topics before falling back to the explicit
@@ -55,6 +55,22 @@ _DISCOVERY_ATTEMPTS = 3
 # here since the bridge queue is upstream of and separate from the pipeline's
 # own byte budget.
 _BRIDGE_ENTRY_OVERHEAD = 64
+
+
+def filter_topics(cfg: PubSubConfig, topics: Sequence[str]) -> list[str]:
+    """De-dupe topics and apply include/exclude globs in order; omit the wildcard marker."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for topic in topics:
+        if topic == TOPIC_WILDCARD or topic in seen:
+            continue
+        seen.add(topic)
+        if not any(fnmatch.fnmatchcase(topic, pat) for pat in cfg.include):
+            continue
+        if any(fnmatch.fnmatchcase(topic, pat) for pat in cfg.exclude):
+            continue
+        result.append(topic)
+    return result
 
 
 def _entry_bytes(item: LogEntry | None) -> int:
@@ -247,32 +263,13 @@ class PubSubSource:
     # Public API
     # ------------------------------------------------------------------
 
-    def _filter(self, topics: Sequence[str]) -> list[str]:
-        """De-dupe *topics* and apply include/exclude globs, preserving order.
-
-        A topic is kept only if it matches at least one include glob AND matches
-        no exclude glob. The ``"*"`` discovery marker is never a literal topic.
-        """
-        seen: set[str] = set()
-        result: list[str] = []
-        for topic in topics:
-            if topic == TOPIC_WILDCARD or topic in seen:
-                continue
-            seen.add(topic)
-            if not any(fnmatch.fnmatchcase(topic, pat) for pat in self._cfg.include):
-                continue
-            if any(fnmatch.fnmatchcase(topic, pat) for pat in self._cfg.exclude):
-                continue
-            result.append(topic)
-        return result
-
     def resolve_topics(self) -> list[str]:
         """The explicitly-configured topics (filtered). Excludes the ``"*"`` marker.
 
         Used at startup for the overlap guard; discovered topics (from ``"*"``)
         are resolved later in :meth:`events`, so they aren't reflected here.
         """
-        return self._filter(self._cfg.topics)
+        return filter_topics(self._cfg, self._cfg.topics)
 
     def _filter_owned(self, discovered: Sequence[str]) -> list[str]:
         """Drop DISCOVERED topics whose category another enabled source owns.
@@ -305,22 +302,21 @@ class PubSubSource:
         Applies include/exclude globs, drops topics already in *have* (explicit
         or already subscribed), then the owned-category filter (#15).
         """
-        new = [t for t in self._filter(discovered) if t not in have]
+        new = [t for t in filter_topics(self._cfg, discovered) if t not in have]
         return self._filter_owned(new)
 
     async def _resolve_topics(self) -> list[str]:
         """Topics to subscribe to this run, expanding the ``"*"`` wildcard.
 
-        When ``"*"`` is present and a discoverer is wired, discover every RTEM
-        stream (with retries — see :meth:`_discover_with_retry`) and merge it
-        with any explicit topics. A persistent discovery failure is non-fatal —
-        fall back to the explicit topics.
+        With ``"*"`` and a discoverer, merge discovered RTEM candidates with
+        any explicit topics. If discovery still fails after retries, keep the
+        explicit topics.
         """
         topics = list(self._cfg.topics)
         if TOPIC_WILDCARD in topics and self._topic_discoverer is not None:
             discovered = await self._discover_with_retry()
             topics += self._discovered_additions(discovered, set(topics))
-        return self._filter(topics)
+        return filter_topics(self._cfg, topics)
 
     async def _discover_with_retry(self) -> list[str]:
         """Discover RTEM stream topics, retrying transient failures with backoff.
@@ -334,7 +330,7 @@ class PubSubSource:
         delay = self._reconnect_backoff
         for attempt in range(1, _DISCOVERY_ATTEMPTS + 1):
             try:
-                return await self._topic_discoverer.list_event_stream_topics()
+                topics = await self._topic_discoverer.list_event_stream_topics()
             # A discovery failure must not prevent the explicit subscriptions from starting.
             except Exception as exc:  # noqa: BLE001
                 if attempt == _DISCOVERY_ATTEMPTS:
@@ -354,6 +350,13 @@ class PubSubSource:
                 )
                 await asyncio.sleep(delay + _jitter(delay))
                 delay = min(delay * 2, self._max_backoff)
+            else:
+                log.info(
+                    "pubsub wildcard discovery candidates before filtering",
+                    event_stream_topics=[t for t in topics if t.endswith("EventStream")],
+                    event_store_twin_topics=[t for t in topics if t.endswith("Event")],
+                )
+                return topics
         return []  # unreachable; keeps the type checker happy
 
     async def events(self, state: CheckpointStore, stop: asyncio.Event) -> AsyncIterator[LogEntry]:
@@ -441,14 +444,13 @@ class PubSubSource:
     ) -> None:
         """Periodically re-run wildcard discovery and spawn newly appeared topics (#14).
 
-        A channel enabled in the org after startup (a new ``*EventStream``
-        entity, more Event Monitoring streams turned on) would otherwise stay
+        A channel enabled in the org after startup would otherwise stay
         invisible until restart.  Additions go through the same glob and
         owned-category filters as startup discovery; removals are ignored (a
         deleted channel's stream just ends).  Stop-aware, and a discovery
         failure only logs — it must never kill the source.
         """
-        explicit = set(self._filter(self._cfg.topics))
+        explicit = set(self.resolve_topics())
         try:
             while not stop.is_set():
                 if await self._sleep_or_stop(stop, interval):
@@ -458,7 +460,7 @@ class PubSubSource:
                     if not discovered:
                         continue  # persistent failure already logged at ERROR
                     additions = self._discovered_additions(discovered, subscribed)
-                    removed = subscribed - explicit - set(self._filter(discovered))
+                    removed = subscribed - explicit - set(filter_topics(self._cfg, discovered))
                     if removed:
                         log.debug(
                             "pubsub rediscovery: previously discovered topics no longer "

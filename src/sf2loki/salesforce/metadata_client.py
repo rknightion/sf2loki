@@ -1,8 +1,8 @@
 """Salesforce metadata client: lightweight describeGlobal-based discovery.
 
-Currently used to enumerate the org's Real-Time Event Monitoring streaming
-channels (the ``*EventStream`` platform events) so the Pub/Sub source can
-subscribe to all of them via the ``"*"`` topic wildcard.
+Finds Real-Time Event Monitoring topic candidates for the Pub/Sub ``"*"``
+wildcard: ``*EventStream`` channels and ``*Event`` channels visible alongside
+their ``*EventStore`` twins, such as Threat Detection's ``ApiAnomalyEvent``.
 """
 
 from __future__ import annotations
@@ -29,9 +29,10 @@ class MetadataClient:
     async def list_event_stream_topics(self) -> list[str]:
         """Discover the org's RTEM streaming channels as Pub/Sub topic names.
 
-        Returns ``/event/<Name>`` for every sObject whose name ends in
-        ``EventStream`` (the Event Monitoring streaming convention, e.g.
-        ``LoginEventStream`` -> ``/event/LoginEventStream``), sorted.
+        Returns sorted, unique ``/event/<Name>`` candidates. In addition to
+        ``*EventStream`` names (e.g. ``LoginEventStream``), a ``*EventStore``
+        name qualifies its ``*Event`` twin only if both appear in the response.
+        Metadata visibility does not prove permission to subscribe.
         """
         tok = await self._tokens.token()
         url = f"{tok.instance_url}/services/data/v{self._cfg.api_version}/sobjects/"
@@ -42,9 +43,11 @@ class MetadataClient:
             tok = await self._tokens.token()
             response = await self._client.get(url, headers={"Authorization": f"Bearer {tok.value}"})
         response.raise_for_status()
-        names = [
-            str(s["name"])
-            for s in response.json().get("sobjects", [])
-            if str(s.get("name", "")).endswith("EventStream")
-        ]
-        return sorted(f"/event/{name}" for name in names)
+        names = {str(s.get("name", "")) for s in response.json().get("sobjects", [])}
+        streams = {name for name in names if name.endswith("EventStream")}
+        for name in names:
+            if name.endswith("EventStore"):
+                twin = name.removesuffix("Store")
+                if twin in names:
+                    streams.add(twin)
+        return sorted(f"/event/{name}" for name in streams)

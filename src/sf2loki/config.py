@@ -371,8 +371,8 @@ class PubSubConfig(StrictModel):
     topics: list[str] = Field(
         default_factory=list,
         description=(
-            'Explicit topics, or "*" to DISCOVER and subscribe to every RTEM stream the '
-            "org exposes (the *EventStream channels), re-filtered by include/exclude."
+            'Explicit topics, or "*" to discover RTEM *EventStream channels and *Event '
+            "channels with a matching *EventStore. Include/exclude filters apply."
         ),
         examples=[["/event/LoginEventStream", "/event/ApiAnomalyEvent"]],
     )
