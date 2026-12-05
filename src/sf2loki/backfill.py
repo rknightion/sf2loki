@@ -39,7 +39,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
@@ -130,9 +130,11 @@ def _parse_created(created_date: str) -> datetime | None:
             continue
     try:
         # Do not widen parsing to accept Z as a date/time separator.
-        return datetime.fromisoformat(created_date.replace("Z", "+00:00"))  # noqa: FURB162
+        parsed = datetime.fromisoformat(created_date.replace("Z", "+00:00"))  # noqa: FURB162
     except ValueError:
         return None
+    # Match SOQL literal conversion for operator-entered timestamps with no offset.
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 # Sentinel for an unparseable CreatedDate when sorting/filtering — sorts first
@@ -206,14 +208,13 @@ def _dropped_from_metrics(metrics: Metrics) -> int:
 
 
 def _warn_retention(since: datetime, ingest_timestamps: bool) -> None:
-    """Print + log WARNs when the requested window risks ELF retention or Loki OOO rejects."""
+    """Warn on stderr when the requested window risks ELF retention or Loki rejects."""
     age = datetime.now(UTC) - since
     if age > _RETENTION_WARN_AGE:
         msg = (
             f"{_LOG_PREFIX}: --since is {age.days}d in the past, beyond ELF retention "
             "with the add-on; free tier keeps 1 day"
         )
-        log.warning(msg)
         print(msg, file=sys.stderr)
     if not ingest_timestamps and age > _LOKI_OOO_WARN_AGE:
         msg = (
@@ -221,7 +222,6 @@ def _warn_retention(since: datetime, ingest_timestamps: bool) -> None:
             "reject_old_samples_max_age default is 168h (7d) — raise it or use "
             "--ingest-timestamps"
         )
-        log.warning(msg)
         print(msg, file=sys.stderr)
 
 
@@ -230,23 +230,21 @@ async def _resolve_event_types(
     client: EventLogFileClient,
     event_types: list[str] | None,
     interval: str,
-) -> list[str]:
-    """Resolve which ELF EventTypes to backfill for the selected interval."""
+) -> list[str] | None:
+    """Resolve ELF EventTypes, or return None if discovery failed."""
     if event_types != [EVENT_TYPE_WILDCARD]:
         if event_types:
-            return list(event_types)
+            return list(dict.fromkeys(event_types))
         configured = [
             t.name for t in cfg.sources.eventlogfile.event_types if t.name != EVENT_TYPE_WILDCARD
         ]
         if configured:
-            return configured
+            return list(dict.fromkeys(configured))
     try:
         return await client.list_event_types(interval)
     except EventLogFileError as exc:
-        msg = f"{_LOG_PREFIX}: EventType discovery failed: {exc}"
-        log.error(msg)
-        print(msg, file=sys.stderr)
-        return []
+        print(f"{_LOG_PREFIX}: EventType discovery failed: {exc}", file=sys.stderr)
+        return None
 
 
 def _resolve_type_overrides(cfg: Config, event_type: str) -> tuple[Sequence[str], Sequence[str]]:
@@ -552,32 +550,9 @@ async def _process_files(
             await rows.aclose()
 
 
-async def _process_event_type(
-    *,
-    event_type: str,
-    cfg: Config,
-    client: EventLogFileClient,
-    sink: LokiSink,
-    store: CheckpointStore,
-    metrics: Metrics,
-    since: datetime,
-    until: datetime | None,
-    interval: str,
-    ingest_timestamps: bool,
-    concurrency: int,
-    static_labels: Mapping[str, str],
-    ingest_clock: _IngestClock,
-    stats: _RunStats,
-    row_filter: RowFilter = _apply_row_filters,
-    org_name: str = "",
-    legacy_fallback: bool = False,
-) -> bool:
-    """Backfill one EventType end-to-end (paging through listings until exhausted).
-
-    Returns False when the run must abort entirely (push retries exhausted);
-    True otherwise, including the non-fatal "gave up on this type" path (a
-    listing or download failure just stops this type — see module docstring).
-    """
+async def _load_type_cursor(
+    store: CheckpointStore, interval: str, event_type: str, org_name: str, legacy_fallback: bool
+) -> tuple[str, _TypeCursor]:
     key = _backfill_checkpoint_key(interval, event_type, org_name)
     load_key = key
     raw = await store.load(load_key)
@@ -602,112 +577,241 @@ async def _process_event_type(
             f"{_LOG_PREFIX}: invalid checkpoint {load_key}; restarting this type from --since "
             "without completed ids. Check the backfill state file if this repeats"
         )
-        log.warning(msg)
         print(msg, file=sys.stderr)
+    return key, cursor
 
-    sm_fields, label_fields = _resolve_type_overrides(cfg, event_type)
-    page_size = cfg.sources.eventlogfile.page_size
 
-    # Decoupled from `cursor.last_created` (the PERSISTED watermark, which only
-    # advances when a file is actually pushed): this is purely the listing
-    # cursor's within-run progress, so a listing page that turns out to be
-    # entirely already-done (ids at the exact `cursor.last_created` boundary)
-    # still lets the next page move forward past it instead of re-fetching the
-    # same page forever.
-    next_since_literal = (
-        cursor.last_created if cursor.last_created is not None else _since_literal(since)
-    )
+async def _list_pages(
+    client: EventLogFileClient,
+    event_type: str,
+    interval: str,
+    page_size: int,
+    since: datetime,
+    until: datetime | None,
+    cursor: _TypeCursor,
+) -> AsyncGenerator[list[EventLogFileMeta]]:
+    # Seed listing progress from the saved checkpoint, but don't advance it.
+    # Listings include their lower bound, so remember which IDs were already
+    # seen there. An empty CSV (or a preview) never advances durable progress.
+    lower = _since_literal(since)
+    lower_date = since
+    seen: set[str] = set()
+    if cursor.last_created is not None:
+        saved = _parse_created(cursor.last_created)
+        if saved is not None and saved >= since:
+            lower = cursor.last_created
+            lower_date = saved
+            seen.update(cursor.done_ids)
 
     while True:
-        try:
-            raw_files = await client.list_files(event_type, interval, next_since_literal, page_size)
-        except EventLogFileError as exc:
-            msg = f"{_LOG_PREFIX}: listing {event_type} failed: {exc}"
-            log.error(msg)
-            print(msg, file=sys.stderr)
-            return True
-
+        raw_files = await client.list_files(event_type, interval, lower, page_size)
         if not raw_files:
-            break
+            return
 
-        raw_files.sort(
-            key=lambda f: (_parse_created(f.created_date) or _UNPARSEABLE_SENTINEL, f.id)
+        ordered = sorted(
+            ((_parse_created(f.created_date) or _UNPARSEABLE_SENTINEL, f) for f in raw_files),
+            key=lambda item: (item[0], item[1].id),
         )
-        page_count = len(raw_files)
+        if until is not None and ordered[0][0] >= until:
+            return
+        last_date, last_file = ordered[-1]
+        files = [
+            f
+            for created, f in ordered
+            if (until is None or created < until) and not (created == lower_date and f.id in seen)
+        ]
+        if files:
+            yield files
+        if len(raw_files) < page_size or (until is not None and last_date >= until):
+            return
+        if last_date <= lower_date:
+            # A full page at one CreatedDate cannot advance an inclusive query.
+            raise EventLogFileError(
+                f"a full page ({page_size} files) shares one CreatedDate boundary; "
+                "increase sources.eventlogfile.page_size to fully list this window"
+            )
+        lower = last_file.created_date
+        lower_date = last_date
+        seen = {f.id for created, f in ordered if created == last_date}
 
-        oldest_created = _parse_created(raw_files[0].created_date) or _UNPARSEABLE_SENTINEL
-        if until is not None and oldest_created >= until:
-            # Ascending order: every file from here on (this page and beyond)
-            # is at/past the cutoff too — nothing left to do for this type.
-            break
 
-        files = raw_files
-        if until is not None:
-            files = [
-                f
-                for f in files
-                if (_parse_created(f.created_date) or _UNPARSEABLE_SENTINEL) < until
-            ]
-
-        if cursor.last_created is not None:
-            done_at_boundary = set(cursor.done_ids)
-            files = [
-                f
-                for f in files
-                if not (f.created_date == cursor.last_created and f.id in done_at_boundary)
-            ]
-
-        new_since_literal = raw_files[-1].created_date
-
-        if not files:
-            if page_count < page_size:
-                break
-            if new_since_literal == next_since_literal:
-                # Pathological: more files share this exact CreatedDate boundary
-                # than fit in one page, and none of them advanced the listing
-                # cursor — paging further would just re-fetch the same page
-                # forever. Give up on this type rather than looping forever;
-                # a larger eventlogfile.page_size resolves it.
-                msg = (
-                    f"{_LOG_PREFIX}: {event_type}: more than {page_size} files share "
-                    "one CreatedDate boundary; increase eventlogfile.page_size to "
-                    "fully backfill this window"
+async def _process_event_type(
+    *,
+    event_type: str,
+    cfg: Config,
+    client: EventLogFileClient,
+    sink: LokiSink,
+    store: CheckpointStore,
+    metrics: Metrics,
+    since: datetime,
+    until: datetime | None,
+    interval: str,
+    ingest_timestamps: bool,
+    concurrency: int,
+    static_labels: Mapping[str, str],
+    ingest_clock: _IngestClock,
+    stats: _RunStats,
+    row_filter: RowFilter = _apply_row_filters,
+    org_name: str = "",
+    legacy_fallback: bool = False,
+) -> bool:
+    """Backfill one EventType; return False only if delivery must abort the run."""
+    key, cursor = await _load_type_cursor(store, interval, event_type, org_name, legacy_fallback)
+    sm_fields, label_fields = _resolve_type_overrides(cfg, event_type)
+    try:
+        async with aclosing(
+            _list_pages(
+                client,
+                event_type,
+                interval,
+                cfg.sources.eventlogfile.page_size,
+                since,
+                until,
+                cursor,
+            )
+        ) as pages:
+            async for files in pages:
+                outcome = await _process_files(
+                    files,
+                    event_type=event_type,
+                    key=key,
+                    cfg=cfg,
+                    client=client,
+                    sink=sink,
+                    store=store,
+                    metrics=metrics,
+                    sm_fields=sm_fields,
+                    label_fields=label_fields,
+                    static_labels=static_labels,
+                    ingest_timestamps=ingest_timestamps,
+                    ingest_clock=ingest_clock,
+                    concurrency=concurrency,
+                    stats=stats,
+                    cursor=cursor,
+                    row_filter=row_filter,
                 )
-                log.warning(msg)
-                print(msg, file=sys.stderr)
-                break
-            next_since_literal = new_since_literal
-            continue
-
-        outcome = await _process_files(
-            files,
-            event_type=event_type,
-            key=key,
-            cfg=cfg,
-            client=client,
-            sink=sink,
-            store=store,
-            metrics=metrics,
-            sm_fields=sm_fields,
-            label_fields=label_fields,
-            static_labels=static_labels,
-            ingest_timestamps=ingest_timestamps,
-            ingest_clock=ingest_clock,
-            concurrency=concurrency,
-            stats=stats,
-            cursor=cursor,
-            row_filter=row_filter,
-        )
-        if outcome == _ABORT_RUN:
-            return False
-        if outcome == _STOP_TYPE:
-            return True
-
-        if page_count < page_size:
-            break
-        next_since_literal = new_since_literal
-
+                if outcome != _CONTINUE:
+                    return outcome == _STOP_TYPE
+    except EventLogFileError as exc:
+        print(f"{_LOG_PREFIX}: listing {event_type} stopped: {exc}", file=sys.stderr)
     return True
+
+
+@dataclass
+class _PreviewEstimate:
+    files: int = 0
+    source_csv_bytes: int = 0
+    earliest_created: datetime | None = None
+    latest_created: datetime | None = None
+
+    def add(
+        self, files: int, source_csv_bytes: int, earliest: datetime | None, latest: datetime | None
+    ) -> None:
+        self.files += files
+        self.source_csv_bytes += source_csv_bytes
+        if earliest is not None and (
+            self.earliest_created is None or earliest < self.earliest_created
+        ):
+            self.earliest_created = earliest
+        if latest is not None and (self.latest_created is None or latest > self.latest_created):
+            self.latest_created = latest
+
+    def report(self) -> dict[str, int | str | None]:
+        return {
+            "files": self.files,
+            "source_csv_bytes": self.source_csv_bytes,
+            "api_calls_if_run": self.files,
+            "earliest_created": self.earliest_created.isoformat()
+            if self.earliest_created
+            else None,
+            "latest_created": self.latest_created.isoformat() if self.latest_created else None,
+        }
+
+
+_PREVIEW_NOTES = (
+    (
+        "Source CSV bytes (LogFileLength) are only a proxy for pushed bytes. Backfill encodes rows "
+        "as JSON with labels and structured metadata; transforms can change or remove rows."
+    ),
+    (
+        "One blob GET per file, excluding retries, authentication and listing. Preview itself "
+        "uses Salesforce listing calls but makes no blob GETs or Loki writes."
+    ),
+    "Backfill does not apply per-type sampling and is not bounded by sink.loki.egress.",
+)
+
+
+async def _preview_backfill(
+    client: EventLogFileClient,
+    store: CheckpointStore,
+    event_types: list[str] | None,
+    *,
+    interval: str,
+    since: datetime,
+    until: datetime | None,
+    page_size: int,
+    org_name: str,
+    legacy_fallback: bool,
+    json_output: bool,
+) -> int:
+    complete = event_types is not None
+    estimates = {}
+    total = _PreviewEstimate()
+    for event_type in event_types or []:
+        _, cursor = await _load_type_cursor(store, interval, event_type, org_name, legacy_fallback)
+        estimate = _PreviewEstimate()
+        try:
+            async for files in _list_pages(
+                client, event_type, interval, page_size, since, until, cursor
+            ):
+                for meta in files:
+                    created = _parse_created(meta.created_date)
+                    created_utc = created.astimezone(UTC) if created is not None else None
+                    estimate.add(1, meta.length, created_utc, created_utc)
+        except AuthError:
+            print(
+                f"{_LOG_PREFIX}: listing {event_type} stopped: Salesforce authentication failed",
+                file=sys.stderr,
+            )
+            complete = False
+        except EventLogFileError as exc:
+            print(f"{_LOG_PREFIX}: listing {event_type} stopped: {exc}", file=sys.stderr)
+            complete = False
+        estimates[event_type] = estimate.report()
+        total.add(
+            estimate.files,
+            estimate.source_csv_bytes,
+            estimate.earliest_created,
+            estimate.latest_created,
+        )
+
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "complete": complete,
+                    "event_types": estimates,
+                    "total": total.report(),
+                    "notes": _PREVIEW_NOTES,
+                }
+            )
+        )
+    else:
+        status = "remaining work" if complete else "partial estimate - listing incomplete"
+        print(f"{_LOG_PREFIX} preview: {status}")
+        print(
+            f"{'EventType':<24} {'Files':>8} {'Source CSV bytes':>16} {'Blob GETs':>10}  "
+            "Earliest CreatedDate / Latest CreatedDate (UTC)"
+        )
+        for name, row in [*estimates.items(), ("Total", total.report())]:
+            print(
+                f"{name:<24} {row['files']:>8} {row['source_csv_bytes']:>16} "
+                f"{row['api_calls_if_run']:>10}  "
+                f"{row['earliest_created'] or '-'} / {row['latest_created'] or '-'}"
+            )
+        for note in _PREVIEW_NOTES:
+            print(note)
+    return 0 if complete else 1
 
 
 def _print_summary(stats: _RunStats, metrics: Metrics, elapsed: float) -> None:
@@ -753,8 +857,13 @@ async def run_backfill(
     concurrency: int,
     org_name: str = "",
     legacy_fallback: bool = False,
+    dry_run: bool = False,
+    json_output: bool = False,
 ) -> int:
     """Backfill ELF history for [since, until) into Loki; return an exit code.
+
+    In ``dry_run`` mode, report remaining files from Salesforce metadata only.
+    ``json_output`` selects the machine-readable preview instead of a table.
 
     ``cfg`` must be a single-org view (see ``config.as_single_org_view``): the CLI
     resolves ``--org`` to one org before calling, so ``cfg.salesforce`` is set.
@@ -772,7 +881,7 @@ async def run_backfill(
     assert cfg.salesforce is not None, "run_backfill needs a single-org config view"
     state = _backfill_state_config(cfg.state)
     try:
-        store = build_store(state)
+        store = build_store(state, exclusive_lock=not dry_run)
     except ConfigError as exc:
         print(
             f"{_LOG_PREFIX}: {exc} "
@@ -784,25 +893,47 @@ async def run_backfill(
     async with AsyncExitStack() as stack:
         stack.push_async_callback(_close_store, store)
         if state.store == "file":
-            # Load the document and acquire the sidecar lock before any network I/O.
-            # This also keeps the OSError handler scoped to the file backend.
+            # Load the document before network I/O. Only a real run takes the sidecar lock.
             try:
                 await store.load("")
             except OSError as exc:
+                access = "readable" if dry_run else "readable, writable"
                 print(
                     f"{_LOG_PREFIX}: cannot use state directory {state.file.path.parent} "
                     f"as uid {os.geteuid()}: {exc.strerror or exc}. "
-                    "Set state.file.path to a readable, writable location or fix its permissions.",
+                    f"Set state.file.path to a {access} location or fix its permissions.",
                     file=sys.stderr,
                 )
                 return _CONFIG_ERROR_EXIT_CODE
 
         _warn_retention(since, ingest_timestamps)
         sf_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
-        loki_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
         metrics = Metrics()
         tokens = TokenProvider(cfg.salesforce, sf_http, metrics=metrics)
         client = EventLogFileClient(cfg.salesforce, tokens, sf_http, metrics=metrics)
+        if dry_run:
+            try:
+                resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
+            except AuthError:
+                print(
+                    f"{_LOG_PREFIX}: EventType discovery failed: Salesforce authentication failed",
+                    file=sys.stderr,
+                )
+                resolved_types = None
+            return await _preview_backfill(
+                client,
+                store,
+                resolved_types,
+                interval=interval,
+                since=since,
+                until=until,
+                page_size=cfg.sources.eventlogfile.page_size,
+                org_name=org_name,
+                legacy_fallback=legacy_fallback,
+                json_output=json_output,
+            )
+
+        loki_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
         sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics)
         stack.push_async_callback(sink.aclose)
 
@@ -850,7 +981,7 @@ async def run_backfill(
         t0 = time.monotonic()
         exit_code = 0
         resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
-        for event_type in resolved_types:
+        for event_type in resolved_types or []:
             ok = await _process_event_type(
                 event_type=event_type,
                 cfg=cfg,
