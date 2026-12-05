@@ -536,12 +536,12 @@ async def test_token_cache_refreshes_at_effective_skew(
     cfg = sf_config.model_copy(update={"token_ttl": ttl})
     minted_at = now = datetime(2026, 1, 1, tzinfo=UTC)
 
-    class FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> datetime:
+    class Clock:
+        @staticmethod
+        def now(tz: tzinfo | None = None) -> datetime:
             return now.replace(tzinfo=None) if tz is None else now.astimezone(tz)
 
-    monkeypatch.setattr(jwt_auth, "datetime", FixedDateTime)
+    monkeypatch.setattr(jwt_auth, "datetime", Clock)
     route = respx.post(TOKEN_ENDPOINT).mock(
         side_effect=[
             httpx.Response(200, json=_token_response("first")),
