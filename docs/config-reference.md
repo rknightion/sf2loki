@@ -162,7 +162,7 @@
 | `compression` | `Literal['snappy', 'gzip', 'none']` | snappy | no | Compression: snappy (protobuf) \| gzip (json) \| none. |
 | `batch` | `LokiBatchConfig` |  | no | Push batching settings. |
 | `egress` | `EgressConfig` |  | no | Egress guardrails: rate caps + daily byte budget (all off by default). |
-| `labels` | `dict[str, str]` | {environment: prod} | no | Static stream labels merged onto every push (job + sf_org_id are added automatically). |
+| `labels` | `dict[str, str]` | {service_name: salesforce} | no | Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged. |
 | `structured_metadata_fields` | `list[str]` | [replay_id, UserId, Username, SourceIp, SessionKey] | no | Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name. |
 
 ## LokiBatchConfig

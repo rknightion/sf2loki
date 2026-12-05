@@ -30,6 +30,12 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from sf2loki.sinks.loki.labels import (
+    MULTI_ORG_RESERVED_STATIC_LABELS,
+    LabelGuardError,
+    guard_static_labels,
+)
+
 
 class ConfigError(Exception):
     """Raised for any invalid or unreadable configuration."""
@@ -982,9 +988,11 @@ class LokiConfig(StrictModel):
     labels: dict[str, str] = Field(
         default_factory=dict,
         description=(
-            "Static stream labels merged onto every push (job + sf_org_id are added automatically)."
+            "Static stream labels merged onto every push. With `orgs`, only `job` and "
+            "`service_name` may be set here; `org`, `environment` and `sf_org_id` belong "
+            "to each org. Single-org overrides are unchanged."
         ),
-        examples=[{"environment": "prod"}],
+        examples=[{"service_name": "salesforce"}],
     )
     structured_metadata_fields: list[str] = Field(
         default_factory=list,
@@ -1432,6 +1440,29 @@ class Config(BaseSettings):
                     "top-level 'sources' cannot be combined with 'orgs'; move per-org "
                     "source config under each entry's 'sources' key"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_multi_org_static_labels(self) -> Config:
+        if self.orgs:
+            try:
+                guard_static_labels(
+                    self.sink.loki.labels, reserved=MULTI_ORG_RESERVED_STATIC_LABELS
+                )
+            except LabelGuardError as exc:
+                # The guard reports unknown keys first. Include any reserved keys
+                # in the remedy so users can fix both problems in one edit.
+                reserved = sorted(self.sink.loki.labels.keys() & MULTI_ORG_RESERVED_STATIC_LABELS)
+                if not reserved:
+                    raise ValueError(f"Invalid sink.loki.labels: {exc}") from exc
+                raise ValueError(
+                    f"{exc}. With 'orgs', remove these keys from sink.loki.labels: "
+                    f"{', '.join(reserved)}. "
+                    "Per-org labels: org comes from orgs[].name; environment comes from "
+                    "orgs[].salesforce.environment (production or sandbox); sf_org_id comes "
+                    "from orgs[].salesforce.org_id if set, otherwise from Salesforce userinfo "
+                    "using that org's token."
+                ) from exc
         return self
 
     def resolved_orgs(self) -> list[OrgConfig]:

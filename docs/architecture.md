@@ -256,6 +256,11 @@ for how to make fields filterable without adding streams. That discipline is wha
 Loki streams in roughly the 30–90 range for a typical deployment regardless of event volume — see
 [Metrics](observability/metrics.md) for the cardinality-relevant gauges to watch.
 
+In multi-org mode, config loading also rejects `org`, `environment` and `sf_org_id` in
+`sink.loki.labels`. `OrgSource` owns these per-entry values; static overrides would make
+entries from different orgs look as if they came from one. Shared `job` and `service_name`
+labels are still allowed.
+
 ## Checkpoint stores
 
 Three `CheckpointStore` backends, same conditional-write shape — a whole checkpoint document per

@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import yaml
 
 from sf2loki.app import App, _org_auth_degraded_check, _OrgAuth
 from sf2loki.auth.jwt_auth import AuthError
-from sf2loki.config import Config
+from sf2loki.config import Config, load
+from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.sources.org_adapter import OrgSource
 from sf2loki.sources.pubsub_source import PubSubSource
@@ -115,6 +123,123 @@ def test_single_org_eventlog_objects_raw() -> None:
         }
     )
     assert _source_types(App.build(cfg)) == [EventLogObjectsSource]
+
+
+# --- observable stream labels through the running app -----------------------
+
+
+@pytest.mark.parametrize("multi_org", [False, True], ids=["single-org", "multi-org"])
+async def test_app_pushes_labels_for_configured_topology(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, multi_org: bool
+) -> None:
+    def salesforce(environment: str, org_id: str | None) -> dict[str, Any]:
+        return {
+            "auth_mode": "client_credentials",
+            "client_id": "test-client",
+            "client_secret": "test-secret",
+            "login_url": f"https://{environment}.example.invalid",
+            "environment": environment,
+            "org_id": org_id,
+        }
+
+    sources = {"pubsub": {"enabled": True, "topics": ["/event/Test__e"]}}
+    operator_labels = {"service_name": "test-service"}
+    production = {"salesforce": salesforce("production", "test-prod-id"), "sources": sources}
+    if multi_org:
+        topology = {
+            "orgs": [
+                {"name": "test-prod", **production},
+                {
+                    "name": "test-sandbox",
+                    "salesforce": salesforce("sandbox", None),
+                    "sources": sources,
+                },
+            ]
+        }
+    else:
+        topology = production
+        operator_labels.update(environment="test-override", sf_org_id="test-override-id")
+
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                **topology,
+                "sink": {
+                    "loki": {
+                        "url": "http://loki.example.invalid/loki/api/v1/push",
+                        "labels": operator_labels,
+                        "encoding": "json",
+                        "compression": "none",
+                    }
+                },
+                "state": {"file": {"path": str(tmp_path / "state.json")}},
+                "service": {"health_addr": "127.0.0.1:0"},
+            }
+        )
+    )
+    streams: list[dict[str, str]] = []
+
+    async def send(
+        _client: httpx.AsyncClient, request: httpx.Request, **_kwargs: object
+    ) -> httpx.Response:
+        if request.url.path == "/services/oauth2/token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "test-token",
+                    "instance_url": f"https://{request.url.host}",
+                },
+            )
+        if request.url.path == "/services/oauth2/userinfo":
+            assert request.url.host == "sandbox.example.invalid"
+            return httpx.Response(200, json={"organization_id": "test-sandbox-id"})
+        assert request.url.host == "loki.example.invalid"
+        assert request.url.path == "/loki/api/v1/push"
+        streams.extend(stream["stream"] for stream in json.loads(request.content)["streams"])
+        return httpx.Response(204)
+
+    async def pubsub_events(
+        _source: PubSubSource, _state: object, _stop: asyncio.Event
+    ) -> AsyncIterator[LogEntry]:
+        yield LogEntry(
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+            labels={"source": "pubsub", "event_type": "Test__e"},
+            line="{}",
+            structured_metadata={},
+            checkpoint=CheckpointToken(key="sample-topic", value="sample-cursor"),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    monkeypatch.setattr(PubSubSource, "events", pubsub_events)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None)
+    await asyncio.wait_for(App.build(load(path)).run(), timeout=5)
+
+    common = {
+        "job": "sf2loki",
+        "service_name": "test-service",
+        "source": "pubsub",
+        "event_type": "Test__e",
+    }
+    if multi_org:
+        assert sorted(streams, key=lambda labels: labels["org"]) == [
+            {
+                **common,
+                "org": "test-prod",
+                "environment": "production",
+                "sf_org_id": "test-prod-id",
+            },
+            {
+                **common,
+                "org": "test-sandbox",
+                "environment": "sandbox",
+                "sf_org_id": "test-sandbox-id",
+            },
+        ]
+    else:
+        assert streams == [
+            {**common, "environment": "test-override", "sf_org_id": "test-override-id"}
+        ]
 
 
 # --- startup auth semantics -------------------------------------------------
