@@ -40,6 +40,16 @@ sink:
     return p
 
 
+def test_doctor_all_orgs_and_org_are_mutually_exclusive(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["doctor", "--org", "example", "--all-orgs"])
+
+    assert exc.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "usage:" in stderr
+    assert "--all-orgs: not allowed with argument --org" in stderr
+
+
 @pytest.mark.parametrize(
     ("org_args", "org_name", "legacy_fallback", "configured_type"),
     [
