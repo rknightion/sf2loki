@@ -88,7 +88,7 @@ for what to check, or [Troubleshooting](../troubleshooting.md) for other WARN/FA
 
 One-shot, resumable historical EventLogFile backfill into Loki. Uses the configured checkpoint
 backend, but writes to a separate target: a `-backfill` sibling file (before the extension),
-an S3 key ending in `-backfill`, or a GCS object name ending in `-backfill`. See the
+or an S3 key, GCS object name or Azure blob name ending in `-backfill`. See the
 [backfill checkpoint runbook](../deployment/state.md#backfill-checkpoints) for upgrade guidance.
 
 | Flag | Default | Description |

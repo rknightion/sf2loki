@@ -88,7 +88,7 @@ shared** so the standby resumes exactly where the leader left off:
 
 - `file_lease` — mount the same NFS/EFS export (or shared volume) on both hosts and use
   `state.store: file` pointed at it.
-- `k8s_lease` - prefer `state.store: s3` or `gcs`, which need no shared volume. With
+- `k8s_lease` - prefer `state.store: s3`, `gcs` or `azure`, which need no shared volume. With
   `state.store: file`, all replicas must mount the same writable checkpoint file. A
   pod-local volume such as `emptyDir` does not work for failover. `sf2loki doctor`
   names this pairing but cannot verify that replicas share the mount.
@@ -114,7 +114,7 @@ Both lease coordinators advance an epoch on each successful election. For
 At commit time, the file checkpoint store reads the checkpoint document from disk
 and rejects a writer whose epoch is older than the one already committed. This
 catches a stale leader before its next lease check. This check is not a distributed
-compare-and-swap; the S3/GCS stores use ETag or generation preconditions instead.
+compare-and-swap; object stores use ETag or generation preconditions instead.
 
 A fenced commit moves the replica to standby without exiting. The leader gauge drops
 to `0` and `/readyz` reports `503 standby`, even if the coordinator has not yet seen

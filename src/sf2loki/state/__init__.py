@@ -44,4 +44,23 @@ def build_store(cfg: StateConfig, *, exclusive_lock: bool = True) -> CheckpointS
         from sf2loki.state.gcs_store import GcsCheckpointStore
 
         return GcsCheckpointStore(cfg.gcs)
+    if cfg.store == "azure":
+        # The top-level Azure namespace may be present without either SDK. A
+        # dotted lookup can raise when a parent namespace is missing.
+        try:
+            available = all(
+                importlib.util.find_spec(name) is not None
+                for name in ("azure.storage.blob.aio", "azure.identity.aio", "aiohttp")
+            )
+        except ImportError:
+            available = False
+        if not available:
+            raise ConfigError(
+                "state.store is 'azure' but the Azure dependencies are not installed; "
+                "install the sf2loki[azure] extra from a source checkout: "
+                "uv sync --extra azure or pip install '.[azure]'"
+            )
+        from sf2loki.state.azure_store import AzureCheckpointStore
+
+        return AzureCheckpointStore(cfg.azure)
     return FileCheckpointStore(cfg.file.path, exclusive_lock=exclusive_lock)

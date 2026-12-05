@@ -264,7 +264,7 @@ labels are still allowed.
 
 ## Checkpoint stores
 
-Three `CheckpointStore` backends, same conditional-write shape — a whole checkpoint document per
+All `CheckpointStore` backends share one conditional-write shape: a whole checkpoint document per
 instance, written with a compare-and-swap so a second writer fails fast instead of silently
 clobbering:
 
@@ -274,9 +274,11 @@ clobbering:
   first write); a losing writer gets `StateStoreConflictError` instead of clobbering.
 - **GCS** (`sf2loki[gcs]` extra) — the same shape using GCS **generation preconditions**
   (`ifGenerationMatch`) instead of an ETag, raising the same `StateStoreConflictError`.
+- **Azure Blob** (`sf2loki[azure]` extra) uses the same ETag conditions as S3. After a lost
+  acknowledgement, it accepts the write only if a fresh read proves the exact operation landed.
 
-S3 and GCS need no mounted volume, so they're the fit for stateless compute (Fargate, Cloud Run,
-ECS with ephemeral storage). See [State & Checkpoints](deployment/state.md) for setup, and
+Remote stores need no mounted volume, so they suit stateless compute. See
+[State & Checkpoints](deployment/state.md) for setup, and
 [High Availability](deployment/high-availability.md) for how the file store's exclusive lock
 interacts with a real `Coordinator` (it must **not** also hold its own flock under a coordinated
 HA pair — the coordinator is the exclusivity mechanism there instead).

@@ -196,7 +196,7 @@ spec:
           secret:
             secretName: {{ include "sf2loki.secretName" . }}
         # emptyDir: per-pod, lost on restart. Fine for a single instance (a restart just
-        # re-reads the durable watermark); HA MUST use a shared store (state.store: s3|gcs).
+        # re-reads the durable watermark); HA MUST use a shared store (state.store: s3|gcs|azure).
         - name: state
           emptyDir: {}
         - name: tmp

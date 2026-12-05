@@ -728,6 +728,9 @@ def _backfill_state_config(state: StateConfig) -> StateConfig:
     if state.store == "gcs":
         gcs = state.gcs.model_copy(update={"object_name": f"{state.gcs.object_name}-backfill"})
         return state.model_copy(update={"gcs": gcs})
+    if state.store == "azure":
+        azure = state.azure.model_copy(update={"blob_name": f"{state.azure.blob_name}-backfill"})
+        return state.model_copy(update={"azure": azure})
     path = state.file.path
     target = path.with_name(f"{path.stem}-backfill{path.suffix}")
     return state.model_copy(update={"file": state.file.model_copy(update={"path": target})})

@@ -70,7 +70,7 @@ from sf2loki.transforms import unsalted_hash_warnings
 # coupling to App's internals beyond the App.build() call itself.
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
 
-# Probe object suffix for the "state" check (s3/gcs backends) — appended to
+# Probe object suffix for the "state" check (remote backends) — appended to
 # the real key/object name so the probe lives at a doctor-namespaced
 # location in the SAME bucket, never the real checkpoint object.
 _STATE_OBJECT_PROBE_SUFFIX = ".sf2loki-doctor-probe"
@@ -637,9 +637,8 @@ def _check_state_file(file_cfg: FileStateConfig, *, exclusive_lock: bool = True)
 def _probe_state_config(state: StateConfig) -> StateConfig:
     """A copy of *state* pointed at a doctor-namespaced probe key/object.
 
-    Same bucket/credentials as *state*, but a different key (s3) / object
-    name (gcs) — so probing an s3/gcs backend never reads or writes the real
-    checkpoint document (mirrors the file backend's separate probe filename).
+    Same storage and credentials as *state*, but a different object name,
+    so the probe never reads or writes the real checkpoint document.
     """
     if state.store == "s3":
         probe_key = f"{state.s3.key}{_STATE_OBJECT_PROBE_SUFFIX}"
@@ -650,17 +649,24 @@ def _probe_state_config(state: StateConfig) -> StateConfig:
             update={"object_name": f"{state.gcs.object_name}{_STATE_OBJECT_PROBE_SUFFIX}"}
         )
         return state.model_copy(update={"gcs": probe_gcs})
+    if state.store == "azure":
+        probe_azure = state.azure.model_copy(
+            update={"blob_name": f"{state.azure.blob_name}{_STATE_OBJECT_PROBE_SUFFIX}"}
+        )
+        return state.model_copy(update={"azure": probe_azure})
     return state
 
 
 def _state_object_target(probe: StateConfig) -> str:
     if probe.store == "s3":
         return f"s3://{probe.s3.bucket}/{probe.s3.key}"
+    if probe.store == "azure":
+        return f"azure://{probe.azure.container}/{probe.azure.blob_name}"
     return f"gs://{probe.gcs.bucket}/{probe.gcs.object_name}"
 
 
 async def _check_state_object(state: StateConfig) -> CheckResult:
-    """s3/gcs: round-trip load+commit through a doctor-namespaced probe object.
+    """Round-trip load+commit through a doctor-namespaced probe object.
 
     Proves auth, bucket/object reachability, and write permission against the
     ACTUAL configured backend — never the real checkpoint key. Reuses
