@@ -28,7 +28,7 @@ The coordinator only ever reads/writes ONE named Lease object (ha.leaseName, whi
 config.coordinate.k8s_lease.name), so the Role is scoped to this namespace, not cluster-wide —
 a compromised sf2loki pod can't touch Leases (or anything else) outside it.
 
-sf2loki's checkpoint/watermark state lives in an external S3/GCS store (config.state.store),
+sf2loki's checkpoint/watermark state lives in an external object store (config.state.store),
 NEVER a ConfigMap or any other in-cluster object, so there are deliberately NO configmap (or
 any other resource) rules here — leases are the only thing this Role ever grants.
 */ -}}

@@ -153,8 +153,8 @@ spec:
           port: {{ $.Values.networkPolicy.otlpPort }}
     {{- end }}
 
-    # Shared state store egress (S3/GCS, https). Only relevant with config.state.store:
-    # s3 | gcs — harmless but unused when state.store is the local `file` backend.
+    # HTTPS egress for a remote state store (S3, GCS or Azure Blob).
+    # Unused when state.store is the local file backend.
     - to:
         - ipBlock:
             cidr: {{ .Values.networkPolicy.stateCIDR }}

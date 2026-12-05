@@ -16,6 +16,7 @@ import json
 import re
 import weakref
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -31,8 +32,9 @@ from pydantic import SecretStr
 from sf2loki import backfill as backfill_module
 from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.cli import main
-from sf2loki.config import Config
+from sf2loki.config import AzureStateConfig, Config, StateConfig
 from sf2loki.model import Batch
+from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileClient,
     EventLogFileError,
@@ -143,13 +145,14 @@ def _parse_created_for_test(value: str) -> datetime:
 
 
 def _mock_list_files(
-    files_by_type: dict[str, list[EventLogFileMeta]],
+    files_by_type: dict[str, list[EventLogFileMeta]], *, max_calls: int | None = None
 ) -> list[httpx.Request]:
     """Register the SOQL listing responder; returns the list of captured requests."""
     captured: list[httpx.Request] = []
 
     def responder(request: httpx.Request) -> httpx.Response:
         captured.append(request)
+        assert max_calls is None or len(captured) <= max_calls, "listing failed to make progress"
         q = parse_qs(urlparse(str(request.url)).query)["q"][0]
         if "GROUP BY EventType" in q:
             types = sorted(files_by_type.keys())
@@ -1175,6 +1178,77 @@ async def test_permanent_sink_error_counts_rows_dropped_and_continues(
     assert "rows_pushed=0" in out
 
 
+@respx.mock
+async def test_backfill_sums_drops_across_event_types_after_split_retry(
+    tmp_path,
+    private_key_pem: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(backfill_module, "_RETRY_BACKOFF_BASE", 0.0)
+    metrics = Metrics()
+    monkeypatch.setattr(backfill_module, "Metrics", lambda: metrics)
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    _mock_token()
+    _mock_list_files(
+        {"Login": [_file("f1", "Login", _created(1))], "API": [_file("f2", "API", _created(1))]}
+    )
+    _mock_downloads(
+        {
+            "f1": _csv([(_ts(1), "reject-login"), (_ts(0.9), "accept-login")]),
+            "f2": _csv([(_ts(1), "reject-api")]),
+        }
+    )
+    retried = False
+    delivered: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal retried
+        rows = [json.loads(value[1])["ROW"] for value in _all_values([json.loads(request.content)])]
+        if "reject-login" in rows:
+            return httpx.Response(400)
+        if "reject-api" in rows:
+            return httpx.Response(413)
+        # Retryable at the caller: the already-isolated Login row will replay too.
+        if not retried:
+            retried = True
+            return httpx.Response(401)
+        delivered.extend(rows)
+        return httpx.Response(204)
+
+    respx.post(LOKI_URL).mock(side_effect=respond)
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=["Login", "API"],
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+        org_name="example-org",
+    )
+
+    assert code == 0
+    assert delivered == ["accept-login"]
+    summary = re.search(r"\brows_pushed=(\d+) rows_dropped=(\d+)\b", capsys.readouterr().out)
+    assert summary is not None
+    assert summary.groups() == ("1", "2")
+    name = "sf2loki_loki_entries_dropped_total"
+    for event_type, reason in (("Login", "bad_request"), ("API", "oversized_413")):
+        assert (
+            metrics.registry.get_sample_value(
+                name,
+                {
+                    "source": "eventlogfile",
+                    "event_type": event_type,
+                    "reason": reason,
+                    "org": "example-org",
+                },
+            )
+            == 1.0
+        )
+
+
 # ---------------------------------------------------------------------------
 # Retryable Loki errors: our own backoff loop, then success or abort
 # ---------------------------------------------------------------------------
@@ -1548,12 +1622,240 @@ async def test_first_org_resumes_from_legacy_unprefixed_key(
     assert migrated["done_ids"] == ["newer"]
 
 
+def test_azure_backfill_checkpoint_target_is_separate() -> None:
+    forward = StateConfig(
+        store="azure",
+        azure=AzureStateConfig(
+            account_url="https://storage.example",
+            container="checkpoints",
+            blob_name="prefix/state.json",
+        ),
+    )
+
+    backfill = backfill_module._backfill_state_config(forward)
+
+    assert backfill.azure.blob_name == "prefix/state.json-backfill"
+    assert backfill.azure.container == forward.azure.container
+    assert forward.azure.blob_name == "prefix/state.json"
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["table", "json"])
+@respx.mock
+async def test_backfill_preview_reports_remaining_source_bytes_without_writes(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    json_output: bool,
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem, sources={"eventlogfile": {"page_size": 3}})
+    userinfo = _mock_token()
+    login = [
+        replace(_file(f"f{i}", "Login", _created(age)), length=size)
+        for i, (age, size) in enumerate([(4, 1000), (4, 11), (3, 22), (2, 33), (1, 1000)])
+    ]
+    exports = [replace(_file("export", "ReportExport", _created(5)), length=17)]
+    queries = _mock_list_files({"Login": login, "ReportExport": exports})
+    downloads = _mock_downloads(dict.fromkeys([f.id for f in login + exports], ""))
+    push = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+    sink = AsyncMock(side_effect=AssertionError("preview constructed a sink"))
+    monkeypatch.setattr(backfill_module, "LokiSink", sink)
+    state = tmp_path / "state-backfill.json"
+    saved = json.dumps(
+        {
+            "backfill:Daily:Login": json.dumps(
+                {"last_created": login[0].created_date, "done_ids": ["f0"]}
+            )
+        }
+    ).encode()
+    state.write_bytes(saved)
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2000, 1, 1, tzinfo=UTC),
+        until=_parse_created_for_test(login[-1].created_date),
+        event_types=["Login", "ReportExport"],
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=2,
+        org_name="org-a",
+        legacy_fallback=True,
+        dry_run=True,
+        json_output=json_output,
+    )
+
+    out, err = capsys.readouterr()
+    assert code == 0
+    assert len(queries) == 3
+    assert not any(downloads.values())
+    assert not push.called
+    assert not userinfo.called
+    sink.assert_not_called()
+    assert state.read_bytes() == saved
+    assert not (tmp_path / "state-backfill.json.lock").exists()
+    assert "beyond ELF retention" in err
+    assert "reject_old_samples_max_age" in err
+    if json_output:
+        report = json.loads(out)
+        assert report["complete"] is True
+        assert report["event_types"]["Login"] == {
+            "files": 3,
+            "source_csv_bytes": 66,
+            "api_calls_if_run": 3,
+            "earliest_created": "2026-06-11T00:00:00+00:00",
+            "latest_created": "2026-06-13T00:00:00+00:00",
+        }
+        assert report["event_types"]["ReportExport"]["source_csv_bytes"] == 17
+        assert report["total"] == {
+            "files": 4,
+            "source_csv_bytes": 83,
+            "api_calls_if_run": 4,
+            "earliest_created": "2026-06-10T00:00:00+00:00",
+            "latest_created": "2026-06-13T00:00:00+00:00",
+        }
+        assert "sink.loki.egress" in " ".join(report["notes"])
+    else:
+        assert re.search(r"^Login\s+3\s+66\s+3\s", out, re.MULTILINE)
+        assert re.search(r"^ReportExport\s+1\s+17\s+1\s", out, re.MULTILINE)
+        assert re.search(r"^Total\s+4\s+83\s+4\s", out, re.MULTILINE)
+        assert "source csv bytes" in out.lower()
+        assert "sink.loki.egress" in out
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["empty-csv", "preview"])
+@respx.mock
+async def test_backfill_stops_at_a_full_created_date_boundary_without_a_commit(
+    tmp_path: Path, private_key_pem: str, capsys: pytest.CaptureFixture[str], dry_run: bool
+) -> None:
+    state_dir = tmp_path / "state"
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        sources={"eventlogfile": {"page_size": 2}},
+        state={"file": {"path": state_dir / "state.json"}},
+    )
+    _mock_token()
+    files = [_file(f"f{i}", "Login", _created(1)) for i in range(3)]
+    queries = _mock_list_files({"Login": files}, max_calls=2)
+    downloads = _mock_downloads(dict.fromkeys([f.id for f in files], "TIMESTAMP,USER_ID\n"))
+    kwargs = {"dry_run": True, "json_output": True} if dry_run else {}
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=True,
+        concurrency=1,
+        **kwargs,
+    )
+
+    out, err = capsys.readouterr()
+    assert len(queries) == 2
+    assert "CreatedDate boundary" in err
+    assert "page_size" in err
+    assert not (state_dir / "state-backfill.json").exists()
+    if dry_run:
+        assert code == 1
+        report = json.loads(out)
+        assert report["complete"] is False
+        assert report["total"]["files"] == 2
+        assert report["total"]["source_csv_bytes"] == 200
+        assert downloads == {"f0": 0, "f1": 0, "f2": 0}
+        assert not state_dir.exists()
+    else:
+        assert code == 0
+        assert downloads == {"f0": 1, "f1": 1, "f2": 0}
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "preview"])
+@respx.mock
+async def test_backfill_honours_since_newer_than_checkpoint(
+    tmp_path: Path, private_key_pem: str, capsys: pytest.CaptureFixture[str], dry_run: bool
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    _mock_token()
+    done = _file("done", "Login", _created(4))
+    before = _file("before", "Login", _created(3))
+    at_since = _file("at-since", "Login", _created(2))
+    _mock_list_files({"Login": [done, before, at_since]})
+    csv = _csv([(_ts(2), "row")])
+    downloads = _mock_downloads({before.id: csv, at_since.id: csv})
+    push = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+    (tmp_path / "state-backfill.json").write_text(
+        json.dumps(
+            {
+                "backfill:Daily:Login": json.dumps(
+                    {"last_created": done.created_date, "done_ids": [done.id]}
+                )
+            }
+        )
+    )
+    kwargs = {"dry_run": True, "json_output": True} if dry_run else {}
+
+    assert (
+        await run_backfill(
+            cfg,
+            since=_parse_created_for_test(at_since.created_date),
+            until=None,
+            event_types=None,
+            interval="Daily",
+            ingest_timestamps=False,
+            concurrency=1,
+            **kwargs,
+        )
+        == 0
+    )
+
+    assert downloads == {"before": 0, "at-since": 0 if dry_run else 1}
+    assert push.call_count == (0 if dry_run else 1)
+    if dry_run:
+        assert json.loads(capsys.readouterr().out)["total"]["files"] == 1
+
+
+@pytest.mark.parametrize("event_types", [["Login"], ["*"]], ids=["listing", "discovery"])
+@respx.mock
+async def test_backfill_preview_marks_a_salesforce_query_failure_incomplete(
+    tmp_path: Path, private_key_pem: str, capsys: pytest.CaptureFixture[str], event_types: list[str]
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    _mock_token()
+    respx.get(QUERY_URL).mock(return_value=httpx.Response(400, json=[]))
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=event_types,
+        interval="Daily",
+        ingest_timestamps=True,
+        concurrency=1,
+        dry_run=True,
+        json_output=True,
+    )
+
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert json.loads(out)["complete"] is False
+    assert "HTTP 400" in err
+    assert not (tmp_path / "state-backfill.json").exists()
+    assert not (tmp_path / "state-backfill.json.lock").exists()
+
+
 @pytest.mark.parametrize("backend", ["s3", "gcs"])
-@pytest.mark.parametrize("abort", [False, True], ids=["success", "abort"])
+@pytest.mark.parametrize("mode", ["success", "abort", "preview"])
 @respx.mock
 async def test_backfill_uses_remote_checkpoint_and_closes_client(
-    tmp_path: Path, private_key_pem: str, monkeypatch: pytest.MonkeyPatch, backend: str, abort: bool
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    backend: str,
+    mode: str,
 ) -> None:
+    abort = mode == "abort"
+    preview = mode == "preview"
     local_dir = tmp_path / "unused-local-state"
     bucket = "test-bucket"
     forward_key = "prefix/state.json"
@@ -1608,6 +1910,7 @@ async def test_backfill_uses_remote_checkpoint_and_closes_client(
         sdk.download.return_value = saved.encode()
         sdk.upload.return_value = {"generation": 2}
 
+    kwargs = {"dry_run": True, "json_output": True} if preview else {}
     code = await run_backfill(
         cfg,
         since=datetime(2026, 6, 1, tzinfo=UTC),
@@ -1616,16 +1919,21 @@ async def test_backfill_uses_remote_checkpoint_and_closes_client(
         interval="Daily",
         ingest_timestamps=False,
         concurrency=1,
+        **kwargs,
     )
 
     assert not local_dir.exists()
     assert code == (1 if abort else 0)
-    assert downloads == {"older": 0, "newer": 1}
-    assert push.call_count == 1
+    assert downloads == {"older": 0, "newer": 0 if preview else 1}
+    assert push.call_count == (0 if preview else 1)
+    if preview:
+        report = json.loads(capsys.readouterr().out)
+        assert report["total"]["files"] == 1
+        assert report["total"]["source_csv_bytes"] == newer.length
     session.__aexit__.assert_awaited_once()
     if backend == "s3":
         sdk.get_object.assert_awaited_once_with(Bucket=bucket, Key=backfill_key)
-        if abort:
+        if abort or preview:
             sdk.put_object.assert_not_awaited()
             return
         sdk.put_object.assert_awaited_once()
@@ -1639,7 +1947,7 @@ async def test_backfill_uses_remote_checkpoint_and_closes_client(
     else:
         sdk.download_metadata.assert_awaited_once_with(bucket, backfill_key)
         sdk.download.assert_awaited_once_with(bucket, backfill_key)
-        if abort:
+        if abort or preview:
             sdk.upload.assert_not_awaited()
             return
         sdk.upload.assert_awaited_once()

@@ -50,6 +50,26 @@ reference.
 
 Gauges are queried by their bare name (no suffix) in both cases.
 
+## Querying the build version
+
+The connector keeps `service.version` on the OTLP resource. In Prometheus
+translation, `service.name` and `service.instance.id` identify the `job` and
+`instance`; other resource attributes can be carried on `target_info`. A receiver
+that promotes `service.version` as `service_version` on ordinary series creates
+a new series on upgrade. Configure that promotion at the receiver rather than
+removing the OTLP resource attribute.
+
+Use `sf2loki_build_info` for a panel that needs the version. If each `(job, instance)`
+has one active build-info series, join it without changing the rate:
+
+```promql
+rate(sf2loki_loki_push_total[5m])
+  * on (job, instance) group_left (version) sf2loki_build_info
+```
+
+Scope the join to one active build per instance if old and new versions overlap.
+See the [OpenTelemetry Prometheus conventions](https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/).
+
 ## Instruments
 
 The connector's gauges keep exporting the last written value at each collection.
@@ -63,7 +83,7 @@ for how the health rules handle missing telemetry.
 | `sf2loki_events_ingested` | Counter | (none) | Total events ingested from Salesforce sources |
 | `sf2loki_decode_errors` | Counter | (none) | Total Avro/payload decode errors |
 | `sf2loki_loki_push` | Counter | (none) | Total Loki push attempts |
-| `sf2loki_loki_entries_dropped` | Counter | (none) | Loki entries dropped as undeliverable (permanent errors), per reason |
+| `sf2loki_loki_entries_dropped` | Counter | `reason`, `source`, `event_type`, `org` (when configured) | Entries discarded after permanent Loki rejection (`bad_request` or `oversized_413`) or when the egress budget is exhausted in drop mode (`budget`). The `org` label is the configured name, not the Salesforce org ID. |
 | `sf2loki_pipeline_entries_abandoned` | Counter | (none) | Log entries left for replay when shutdown abandons a retryable push. The affected checkpoint keys do not advance until the next run. |
 | `sf2loki_loki_push_duration_seconds` | Histogram | (none) | Duration of Loki push requests in seconds |
 | `sf2loki_loki_bytes_pushed` | Counter | (none) | Total bytes pushed to Loki |

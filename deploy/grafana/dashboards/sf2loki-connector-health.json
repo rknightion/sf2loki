@@ -754,6 +754,87 @@
           }
         }
       },
+      "hlth-drops": {
+        "kind": "Panel",
+        "spec": {
+          "id": 515,
+          "title": "Loki entry drops",
+          "description": "Rows dropped per second, by source, event type, reason and configured org. No series is not proof of zero loss.",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "refId": "A",
+                    "query": {
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "version": "v0",
+                      "spec": {
+                        "expr": "sum by (source, event_type, reason, org) (rate(sf2loki_loki_entries_dropped_total{job=\"$job\"}[$__rate_interval]))",
+                        "legendFormat": "{{source}} {{event_type}} {{reason}} {{org}}",
+                        "range": true,
+                        "instant": false,
+                        "datasource": {
+                          "type": "prometheus",
+                          "uid": "${ds_prom}"
+                        }
+                      }
+                    }
+                  }
+                }
+              ],
+              "queryOptions": {},
+              "transformations": []
+            }
+          },
+          "vizConfig": {
+            "group": "timeseries",
+            "kind": "VizConfig",
+            "version": "",
+            "spec": {
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "suffix: rows/s",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "smooth",
+                    "lineWidth": 1,
+                    "fillOpacity": 15,
+                    "gradientMode": "opacity",
+                    "showPoints": "never",
+                    "spanNulls": false,
+                    "axisPlacement": "auto",
+                    "scaleDistribution": {
+                      "type": "linear"
+                    }
+                  }
+                },
+                "overrides": []
+              },
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              }
+            }
+          }
+        }
+      },
       "hlth-push-dur": {
         "kind": "Panel",
         "spec": {
@@ -1508,6 +1589,19 @@
               "x": 16,
               "y": 33,
               "width": 8,
+              "height": 8
+            }
+          },
+          {
+            "kind": "GridLayoutItem",
+            "spec": {
+              "element": {
+                "kind": "ElementReference",
+                "name": "hlth-drops"
+              },
+              "x": 0,
+              "y": 41,
+              "width": 24,
               "height": 8
             }
           }

@@ -23,7 +23,7 @@ report 503 on /readyz and are excluded from the Service. Confirm the leader:
   kubectl -n {{ .Release.Namespace }} get lease {{ .Values.ha.leaseName }} -o jsonpath='{.spec.holderIdentity}'
 
 Remember config.coordinate.type must be k8s_lease and config.state.store must be a SHARED
-backend (s3 | gcs) — the local `file` store is per-pod and breaks failover.
+backend (s3 | gcs | azure); the local file store is per-pod and breaks failover.
 {{- else if gt (int .Values.replicaCount) 1 }}
 
 WARNING: replicaCount is {{ .Values.replicaCount }} with ha.enabled=false. This combination

@@ -190,10 +190,11 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `store` | `Literal['file', 's3', 'gcs']` | file | no | State backend: file (local JSON, needs a persistent volume) \| s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) \| gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra). |
+| `store` | `Literal['file', 's3', 'gcs', 'azure']` | file | no | State backend: file (local JSON, needs a persistent volume) \| s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) \| gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra) \| azure (Azure Blob Storage, for stateless deployments; needs the sf2loki[azure] extra). |
 | `file` | `FileStateConfig` |  | no | File-backed state store settings. |
 | `s3` | `S3StateConfig` |  | no | S3-backed state store settings. |
 | `gcs` | `GcsStateConfig` |  | no | GCS-backed state store settings. |
+| `azure` | `AzureStateConfig` |  | no | Azure Blob state store settings. |
 
 ## FileStateConfig
 
@@ -217,6 +218,15 @@
 | `bucket` | `str` | "" | no | Bucket name (required when state.store is gcs). |
 | `object_name` | `str` | sf2loki/state.json | no | Object name holding the checkpoint document. |
 | `service_file` | `Path` | null | no | Path to a service-account JSON key; omit to use Application Default Credentials. |
+
+## AzureStateConfig
+
+| Field | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `account_url` | `str` | "" | no | HTTPS storage account URL without credentials or a SAS query; required unless connection_string_file is set. |
+| `container` | `str` | "" | no | Existing container name (required when state.store is azure). |
+| `blob_name` | `str` | sf2loki/state.json | no | Blob name holding the checkpoint document. |
+| `connection_string_file` | `Path` | null | no | Path to a mounted connection string; omit to use DefaultAzureCredential. |
 
 ## CoordinateConfig
 

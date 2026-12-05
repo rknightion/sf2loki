@@ -362,7 +362,7 @@ sink:  # Log sink settings.
     labels: {service_name: salesforce}  # Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged.
     structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey]  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
 state:  # Checkpoint/state store settings.
-  store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra).
+  store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra) | azure (Azure Blob Storage, for stateless deployments; needs the sf2loki[azure] extra).
   file:  # File-backed state store settings.
     path: /var/lib/sf2loki/state.json  # Checkpoint file path; persist on a mounted volume for durable resume.
   # The whole checkpoint document lives at one key; commits use conditional
@@ -384,6 +384,11 @@ state:  # Checkpoint/state store settings.
     bucket: ""  # Bucket name (required when state.store is gcs).
     object_name: sf2loki/state.json  # Object name holding the checkpoint document.
     service_file: null  # Path to a service-account JSON key; omit to use Application Default Credentials.
+  azure:  # Azure Blob state store settings.
+    account_url: ""  # HTTPS storage account URL without credentials or a SAS query; required unless connection_string_file is set.
+    container: ""  # Existing container name (required when state.store is azure).
+    blob_name: sf2loki/state.json  # Blob name holding the checkpoint document.
+    connection_string_file: null  # Path to a mounted connection string; omit to use DefaultAzureCredential.
 # ``noop`` (default) = single instance, always leader. ``file_lease`` lets two
 # replicas share a lease file on common storage; ``k8s_lease`` uses a
 # Kubernetes Lease object instead. Either way the standby takes over within one
