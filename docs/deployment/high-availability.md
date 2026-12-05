@@ -109,6 +109,11 @@ file** at commit time, bypassing its cache. It rejects a leader whose lease epoc
 older than the epoch last committed to the file, even if that leader has not yet
 noticed it lost the lease. S3 and GCS use their own conditional writes instead.
 
+A fenced commit moves the replica to standby without exiting. The leader gauge drops
+to `0` and `/readyz` reports `503 standby`, even if the coordinator has not yet seen
+the loss. `/healthz` stays live. Work resumes from fresh checkpoints only when the
+coordinator confirms a new acquisition.
+
 ### Recovering a file lease or fence epoch
 
 A `stale leader (epoch N) rejected` error on the only running replica can mean the

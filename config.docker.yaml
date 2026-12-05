@@ -69,7 +69,12 @@ sink:
     auth_token_file: /etc/sf2loki/secrets/loki-token
     encoding: protobuf
     compression: snappy
-    batch: {max_entries: 1000, max_bytes: 1048576, flush_interval: 1s, max_line_bytes: 262144}
+    batch:
+      max_entries: 1000
+      max_bytes: 1048576
+      flush_interval: 1s
+      max_line_bytes: 262144
+      queue_max_bytes: 134217728                    # 128 MiB per lane; see docker-compose.yml
     labels: {environment: dev}                      # job + sf_org_id added automatically
     # Exact names: RTEM payload fields first, then EventLogFile CSV columns.
     # replay_id opts into the Pub/Sub replay cursor, not a stream label.

@@ -577,3 +577,186 @@ async def test_org_id_userinfo_403_fails_fast_as_auth_error(
             await provider.org_id()
 
     assert userinfo_route.call_count == 1  # 4xx: no retry
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        pytest.param(httpx.Response(401), id="unauthorised"),
+        pytest.param(httpx.Response(403, json={"error": "Bad_OAuth_Token"}), id="oauth-code"),
+        pytest.param(
+            httpx.Response(403, json=[{"errorCode": "INVALID_SESSION_ID"}]), id="rest-code"
+        ),
+        pytest.param(httpx.Response(403, text="Bad_OAuth_Token"), id="plain-code"),
+    ],
+)
+async def test_org_id_refreshes_a_rejected_session(
+    cc_config: SalesforceConfig, rejection: httpx.Response
+) -> None:
+    token_route = respx.post(CC_TOKEN_ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(200, json=_token_response("first")),
+            httpx.Response(200, json=_token_response("second")),
+        ]
+    )
+    userinfo_route = respx.get(f"{INSTANCE_URL}/services/oauth2/userinfo").mock(
+        side_effect=[
+            rejection,
+            httpx.Response(200, json={"organization_id": "00Dabc000000def"}),
+        ]
+    )
+
+    async with httpx.AsyncClient() as client:
+        provider = TokenProvider(cc_config, client)
+        await provider.token()  # A startup probe minted a token that is still locally valid.
+        assert provider.has_token()
+        assert await provider.org_id() == "00Dabc000000def"
+        assert provider.has_token()
+
+    assert token_route.call_count == 2
+    assert [call.request.headers["Authorization"] for call in userinfo_route.calls] == [
+        "Bearer first",
+        "Bearer second",
+    ]
+
+
+@respx.mock
+async def test_org_id_rejects_both_sessions_without_reusing_either(
+    cc_config: SalesforceConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(tz: object = None) -> datetime:
+            return now
+
+    monkeypatch.setattr(jwt_auth, "datetime", Clock)
+    token_route = respx.post(CC_TOKEN_ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(200, json=_token_response(value))
+            for value in ("first", "second", "third", "fourth")
+        ]
+    )
+    userinfo_route = respx.get(f"{INSTANCE_URL}/services/oauth2/userinfo").mock(
+        return_value=httpx.Response(401, json={"error": "synthetic private response text"})
+    )
+
+    async with httpx.AsyncClient() as client:
+        provider = TokenProvider(cc_config, client)
+        for expected_mints in (2, 4):
+            with pytest.raises(AuthError) as error:
+                await provider.org_id()
+            assert token_route.call_count == userinfo_route.call_count == expected_mints
+            assert not provider.has_token()
+            assert str(error.value) == "userinfo endpoint HTTP 401"
+            now += timedelta(seconds=1)  # Far short of local token expiry.
+
+    assert [call.request.headers["Authorization"] for call in userinfo_route.calls] == [
+        "Bearer first",
+        "Bearer second",
+        "Bearer third",
+        "Bearer fourth",
+    ]
+
+
+@respx.mock
+async def test_concurrent_first_org_id_calls_share_one_userinfo_request(
+    cc_config: SalesforceConfig,
+) -> None:
+    token_route = respx.post(CC_TOKEN_ENDPOINT).mock(
+        return_value=httpx.Response(200, json=_token_response())
+    )
+    first_request_started = asyncio.Event()
+    callers_entered = asyncio.Event()
+
+    async def userinfo(request: httpx.Request) -> httpx.Response:
+        first_request_started.set()
+        await callers_entered.wait()
+        return httpx.Response(200, json={"organization_id": "00Dabc000000def"})
+
+    userinfo_route = respx.get(f"{INSTANCE_URL}/services/oauth2/userinfo").mock(
+        side_effect=userinfo
+    )
+    async with httpx.AsyncClient() as client, asyncio.timeout(5):
+        provider = TokenProvider(cc_config, client)
+        entered = 0
+
+        async def concurrent_caller() -> str:
+            nonlocal entered
+            await first_request_started.wait()
+            entered += 1
+            if entered == 3:
+                callers_entered.set()
+            return await provider.org_id()
+
+        results = await asyncio.gather(
+            provider.org_id(), concurrent_caller(), concurrent_caller(), concurrent_caller()
+        )
+
+    assert results == ["00Dabc000000def"] * 4
+    assert token_route.call_count == userinfo_route.call_count == 1
+
+
+@respx.mock
+async def test_org_id_late_rejection_reuses_the_concurrent_replacement(
+    cc_config: SalesforceConfig,
+) -> None:
+    new_instance = "https://replacement.example.invalid"
+    token_route = respx.post(CC_TOKEN_ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(200, json=_token_response("first")),
+            httpx.Response(200, json=_token_response("second", new_instance)),
+        ]
+    )
+    first_request_started = asyncio.Event()
+    reject_first = asyncio.Event()
+
+    async def stale_response(request: httpx.Request) -> httpx.Response:
+        first_request_started.set()
+        await reject_first.wait()
+        return httpx.Response(401)
+
+    respx.get(f"{INSTANCE_URL}/services/oauth2/userinfo").mock(side_effect=stale_response)
+    replacement_route = respx.get(f"{new_instance}/services/oauth2/userinfo").mock(
+        return_value=httpx.Response(200, json={"organization_id": "00Dabc000000def"})
+    )
+
+    async with httpx.AsyncClient() as client, asyncio.timeout(5):
+        provider = TokenProvider(cc_config, client)
+        original = await provider.token()
+        async with asyncio.TaskGroup() as group:
+            resolution = group.create_task(provider.org_id())
+            await first_request_started.wait()
+            provider.invalidate(original)  # Another client already rejected that bearer.
+            replacement = await provider.token()
+            reject_first.set()
+        assert resolution.result() == "00Dabc000000def"
+        assert await provider.token() == replacement
+
+    assert token_route.call_count == 2
+    assert replacement_route.call_count == 1
+    assert replacement_route.calls.last.request.headers["Authorization"] == "Bearer second"
+
+
+@respx.mock
+async def test_org_id_does_not_refresh_for_a_permission_error_mentioning_a_marker(
+    cc_config: SalesforceConfig,
+) -> None:
+    token_route = respx.post(CC_TOKEN_ENDPOINT).mock(
+        return_value=httpx.Response(200, json=_token_response())
+    )
+    userinfo_route = respx.get(f"{INSTANCE_URL}/services/oauth2/userinfo").mock(
+        return_value=httpx.Response(
+            403, json={"error": "forbidden", "error_description": "Not an INVALID_SESSION_ID"}
+        )
+    )
+
+    async with httpx.AsyncClient() as client:
+        provider = TokenProvider(cc_config, client)
+        with pytest.raises(AuthError, match=r"^userinfo endpoint HTTP 403$"):
+            await provider.org_id()
+        assert provider.has_token()
+
+    assert token_route.call_count == userinfo_route.call_count == 1

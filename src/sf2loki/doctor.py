@@ -1,6 +1,6 @@
 """`sf2loki doctor`: live end-to-end preflight diagnostics.
 
-Runs a sequenced, read-only-except-one-test-write check of the whole path —
+Runs a sequenced preflight with a Loki test write and a conditional bare probe:
 config, auth, Salesforce permissions/entitlements, Pub/Sub reachability, the
 Loki write path, and the state directory — and prints a PASS/WARN/FAIL table
 so first-run problems surface in one command instead of one at a time at
@@ -24,14 +24,14 @@ import tempfile
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 
-from sf2loki.app import App
+from sf2loki.app import App, build_static_labels
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
@@ -50,6 +50,7 @@ from sf2loki.config import (
     telemetry_headers,
 )
 from sf2loki.model import Batch, CheckpointToken, LogEntry
+from sf2loki.obs.logging import redact_url_userinfo, url_userinfo_warnings
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.apexlog_client import ApexLogClient, ApexLogError
 from sf2loki.salesforce.eventlogfile_client import EventLogFileClient, EventLogFileError
@@ -270,12 +271,22 @@ async def _check_pubsub(cfg: Config, tokens: TokenProvider, metrics: Metrics) ->
     try:
         for topic in topics:
             try:
-                await client.get_topic(topic)
+                probe = await client.get_topic(topic)
             # One failed topic must not prevent diagnostics for the remaining topics.
             except Exception as exc:  # noqa: BLE001
                 results.append(CheckResult(f"pubsub:{topic}", "FAIL", _format_topic_error(exc)))
-            else:
+                continue
+            if probe.can_subscribe:
                 results.append(CheckResult(f"pubsub:{topic}", "PASS", "topic reachable"))
+            else:
+                results.append(
+                    CheckResult(
+                        f"pubsub:{topic}",
+                        "FAIL",
+                        "topic exists but can_subscribe=false; check the integration user's "
+                        "subscribe permissions, including Read access for platform events",
+                    )
+                )
     finally:
         await client.aclose()
     return results
@@ -358,17 +369,59 @@ async def _check_traceflags(
 # ---------------------------------------------------------------------------
 
 
-async def _check_loki(cfg: Config) -> CheckResult:
-    """Push exactly one test line to the sink — the only write this command performs."""
+def _emits_structured_metadata(cfg: Config) -> bool:
+    """Whether the selected config can send entries with structured metadata."""
+    sources = cfg.sources
+    return (
+        bool(cfg.sink.loki.structured_metadata_fields)
+        or any(t.structured_metadata_fields for t in sources.eventlogfile.event_types)
+        # The shared shaper always adds level. ApexLog adds its own metadata too.
+        or sources.pubsub.enabled
+        or sources.eventlog_objects.enabled
+        or sources.eventlogfile.enabled
+        or sources.apexlog.enabled
+    )
+
+
+async def _loki_rejection(sink: LokiSink, entry: LogEntry, exc: PermanentSinkError) -> CheckResult:
+    if exc.reason != "bad_request" or not entry.structured_metadata:
+        return CheckResult("loki", "FAIL", str(exc))
+
+    try:
+        await sink.push(Batch(entries=[replace(entry, structured_metadata={})]))
+    except PermanentSinkError, RetryableSinkError:
+        # The bare probe failed too, so we cannot isolate structured metadata.
+        return CheckResult("loki", "FAIL", str(exc))
+
+    return CheckResult(
+        "loki",
+        "FAIL",
+        "Loki accepted a bare line but rejected structured metadata (HTTP 400). "
+        "Check that the backend uses schema v13 with TSDB and allows structured metadata "
+        "(allow_structured_metadata: true). Enabled sources can send built-in metadata "
+        "even when structured_metadata_fields is empty.",
+    )
+
+
+async def _check_loki(cfg: Config, sf: SalesforceConfig, org_id: str | None) -> CheckResult:
+    """Push a synthetic line using deployment labels and, if needed, sample metadata."""
     loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
     try:
         sink = LokiSink(cfg.sink.loki, loki_http, metrics=Metrics())
+        labels = build_static_labels(
+            environment=sf.environment,
+            org_id=org_id or sf.org_id or "",
+            operator_labels=cfg.sink.loki.labels,
+        )
+        if not labels.get("sf_org_id"):
+            labels.pop("sf_org_id", None)
+        labels["source"] = "sf2loki-doctor"
         now = datetime.now(UTC)
         entry = LogEntry(
             timestamp=now,
-            labels={"source": "sf2loki-doctor"},
+            labels=labels,
             line=json.dumps({"msg": "sf2loki doctor test write", "ts": now.isoformat()}),
-            structured_metadata={},
+            structured_metadata={"sf2loki_doctor": "1"} if _emits_structured_metadata(cfg) else {},
             checkpoint=CheckpointToken(key="doctor", value="doctor"),
         )
         batch = Batch(entries=[entry])
@@ -385,13 +438,9 @@ async def _check_loki(cfg: Config) -> CheckResult:
                 )
             return CheckResult("loki", "FAIL", f"{exc}{hint}")
         except PermanentSinkError as exc:
-            return CheckResult("loki", "FAIL", str(exc))
+            return await _loki_rejection(sink, entry, exc)
         latency_ms = (time.monotonic() - t0) * 1000
-        return CheckResult(
-            "loki",
-            "PASS",
-            f"pushed 1 test line in {latency_ms:.0f}ms (the only write this command performs)",
-        )
+        return CheckResult("loki", "PASS", f"pushed 1 test line in {latency_ms:.0f}ms")
     finally:
         await loki_http.aclose()
 
@@ -447,6 +496,10 @@ async def _check_telemetry(cfg: Config) -> CheckResult:
             "telemetry", "FAIL", "service.telemetry.enabled is true but endpoint is empty"
         )
 
+    endpoint = redact_url_userinfo(telemetry.endpoint)
+    # Transport errors and response bodies can echo credentials. Only include
+    # their raw text when the configured endpoint did not need redacting.
+    show_raw_detail = endpoint == telemetry.endpoint
     headers = telemetry_headers(telemetry, cfg.sink.loki)
     headers.setdefault("Content-Type", "application/x-protobuf")
     otlp_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
@@ -454,31 +507,32 @@ async def _check_telemetry(cfg: Config) -> CheckResult:
         try:
             resp = await otlp_http.post(telemetry.endpoint, content=b"", headers=headers)
         except httpx.HTTPError as exc:
+            detail = str(exc) if show_raw_detail else type(exc).__name__
             return CheckResult(
-                "telemetry", "FAIL", f"OTLP endpoint {telemetry.endpoint} unreachable: {exc}"
+                "telemetry", "FAIL", f"OTLP endpoint {endpoint} unreachable: {detail}"
             )
     finally:
         await otlp_http.aclose()
 
     if resp.status_code in (401, 403):
+        response_detail = f": {resp.text}" if show_raw_detail else ""
         return CheckResult(
             "telemetry",
             "FAIL",
-            f"OTLP endpoint {telemetry.endpoint} returned HTTP {resp.status_code} — check "
+            f"OTLP endpoint {endpoint} returned HTTP {resp.status_code} — check "
             "service.telemetry.basic_auth_user/basic_auth_token (defaults to the Loki "
             "sink's tenant_id/auth_token — a common mistake is the OTLP instance id vs "
-            f"the Loki tenant id): {resp.text}",
+            f"the Loki tenant id){response_detail}",
         )
     if not resp.is_success:
+        response_detail = f" — {resp.text}" if show_raw_detail else ""
         return CheckResult(
             "telemetry",
             "FAIL",
-            f"OTLP endpoint {telemetry.endpoint} rejected an empty test export: "
-            f"HTTP {resp.status_code} — {resp.text}",
+            f"OTLP endpoint {endpoint} rejected an empty test export: "
+            f"HTTP {resp.status_code}{response_detail}",
         )
-    return CheckResult(
-        "telemetry", "PASS", f"OTLP endpoint {telemetry.endpoint} reachable and authorized"
-    )
+    return CheckResult("telemetry", "PASS", f"OTLP endpoint {endpoint} reachable and authorized")
 
 
 # ---------------------------------------------------------------------------
@@ -931,6 +985,10 @@ async def run_doctor(
         _skip_remaining(results, _CHECKS_AFTER_CONFIG, "config failed")
         return _finish(results, json_output, exit_code=_CONFIG_ERROR_EXIT_CODE)
 
+    for warning in url_userinfo_warnings(cfg):
+        field, _, _ = warning.partition(" ")
+        results.append(CheckResult(f"url-userinfo:{field}", "WARN", warning))
+
     try:
         org, note = select_org(cfg, org_name)
     except ConfigError as exc:
@@ -947,7 +1005,7 @@ async def run_doctor(
     sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
     try:
         tokens = TokenProvider(sf, sf_http, metrics=metrics)
-        tok, _, auth_result = await _check_auth(sf, tokens)
+        tok, org_id, auth_result = await _check_auth(sf, tokens)
         results.append(auth_result)
 
         if tok is None:
@@ -960,7 +1018,7 @@ async def run_doctor(
             results.append(await _check_entitlement(cfg, sf, tokens, sf_http, metrics))
             results.append(await _check_traceflags(cfg, sf, tokens, sf_http, metrics))
 
-        results.append(await _check_loki(cfg))
+        results.append(await _check_loki(cfg, sf, org_id))
         results.append(_check_transforms(cfg))
         results.append(await _check_telemetry(cfg))
         results.append(await _check_state(cfg))

@@ -4,6 +4,13 @@ Common operational issues and their fixes. Start with [`sf2loki doctor`](referen
 for anything that smells like an auth, permissions, or connectivity problem — it isolates which
 layer is failing before you go digging.
 
+## Pub/Sub subscription permissions
+
+If `doctor` reports `FAIL` for a `pubsub:<topic>` row with `can_subscribe=false`, Salesforce
+found the topic but the integration user cannot subscribe. Check that user's subscribe
+permissions for the channel. For platform events, check Read access to the event. Rerun
+`doctor` to verify that the row reports `PASS`.
+
 ## Why do I see periodic Pub/Sub reconnects every N minutes?
 
 A sawtooth on `sf2loki_pubsub_reconnects` / `sf2loki_auth_refreshes` at a regular interval is
@@ -67,6 +74,18 @@ This is almost always the OpenTelemetry→Prometheus metric-name suffix, not a b
     exporter — with it off, every panel and alert rule that queries the suffixed name goes
     silently blank. See [Metrics Reference](observability/metrics.md) for the full instrument
     list and which name each expects.
+
+## `sf2loki doctor` says Loki rejected structured metadata
+
+The probe uses the deployment's labels and a sample metadata field, not real event fields. If
+Loki rejects it with HTTP 400, `doctor` tries once more without the metadata. A successful bare
+probe means Loki accepted the line without metadata, but `doctor` still reports FAIL because the
+configured sources may send it. If both probes fail, `doctor` reports the first rejection instead
+of guessing which part of the payload Loki rejected.
+
+Check for Loki schema v13 with TSDB and `allow_structured_metadata: true`. Removing configured
+field routing does not remove built-in metadata such as log level. Use a backend that accepts
+structured metadata. See the [probe limits](reference/cli.md#sf2loki-doctor).
 
 ## `sf2loki doctor` reports a short EventLogFile menu / no Hourly files
 

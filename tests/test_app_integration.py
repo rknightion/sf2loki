@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import signal
 import time
-from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -19,7 +21,8 @@ from structlog.testing import capture_logs
 from sf2loki import app as app_module
 from sf2loki.app import App, _drain_with_grace
 from sf2loki.config import Config
-from sf2loki.model import CheckpointToken, LogEntry
+from sf2loki.model import Batch, CheckpointToken, LogEntry
+from sf2loki.obs.limits_poller import LimitsPoller
 from sf2loki.sinks.loki.labels import LabelGuardError
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.sources.eventlogfile_source import EventLogFileSource
@@ -698,3 +701,234 @@ async def test_pipeline_crash_propagates_and_exits_nonzero() -> None:
 
     with pytest.raises(RuntimeError, match="checkpoint write failed"):
         await asyncio.wait_for(appn.run(), timeout=5)
+
+
+class _LeaseRenewals:
+    def __init__(self, renew_interval: timedelta) -> None:
+        self.ticks: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+        self._renew = renew_interval.total_seconds()
+
+    async def sleep(self, delay: float) -> None:
+        if delay == self._renew:
+            tick = asyncio.Event()
+            self.ticks.put_nowait(tick)
+            await tick.wait()
+        # Acquisition's verification delay passes without advancing the clock.
+
+
+class _FencedSource:
+    def __init__(self, name: str, *, entries: int = 1) -> None:
+        self.name = name
+        self._entries = entries
+
+    async def events(self, state: CheckpointStore, stop: asyncio.Event) -> AsyncIterator[LogEntry]:
+        saved = await state.load("test-cursor")
+        if self.name == "pubsub" and saved is not None:
+            return
+        value = saved or self.name
+        for _ in range(self._entries):
+            yield LogEntry(
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                labels={},
+                line=value,
+                structured_metadata={},
+                checkpoint=CheckpointToken(
+                    key="test-cursor" if self.name == "apexlog" else "sibling-cursor",
+                    value="resumed" if saved is not None else value,
+                ),
+            )
+        if saved is None:
+            await stop.wait()
+
+
+class _GatedLoki:
+    def __init__(self) -> None:
+        self.pending: asyncio.Queue[str] = asyncio.Queue()
+        self.deliver = {value: asyncio.Event() for value in ("apexlog", "pubsub", "foreign")}
+        self.sibling_cancelled = asyncio.Event()
+
+    async def push(self, batch: Batch) -> None:
+        value = batch.entries[0].line
+        self.pending.put_nowait(value)
+        try:
+            await self.deliver[value].wait()
+        except asyncio.CancelledError:
+            if value == "pubsub":
+                self.sibling_cancelled.set()
+            raise
+
+    async def aclose(self) -> None:
+        pass
+
+
+class _BlockedLimitsFetcher:
+    def __init__(self) -> None:
+        self.polls: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+
+    async def fetch(self) -> dict[str, dict[str, int]]:
+        stopped = asyncio.Event()
+        self.polls.put_nowait(stopped)
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+        raise AssertionError("blocked limits request unexpectedly completed")
+
+
+@pytest.mark.parametrize("renew_before_commit", [False, True], ids=["epoch", "boolean"])
+async def test_file_lease_fence_demotes_in_place_and_reacquires(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wait_until: Callable[..., Awaitable[None]],
+    renew_before_commit: bool,
+) -> None:
+    """Exercise an epoch fence before on_lose and a boolean fence during on_lose."""
+    state_path = tmp_path / "checkpoints.json"
+    queue_size = 100
+    cfg = _cfg(
+        coordinate={
+            "type": "file_lease",
+            "file_lease": {"path": tmp_path / "lease.json", "holder_id": "primary"},
+        },
+        state={"store": "file", "file": {"path": state_path}},
+        service={"health_addr": "127.0.0.1:0"},
+        sink={
+            "loki": {
+                "url": "http://loki.invalid/loki/api/v1/push",
+                "batch": {"max_entries": 1, "queue_maxsize": queue_size},
+            }
+        },
+    )
+    clock = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def utcnow() -> datetime:
+        return clock
+
+    lease_cfg = cfg.coordinate.file_lease
+    primary = _LeaseRenewals(lease_cfg.renew_interval)
+    monkeypatch.setattr(
+        app_module,
+        "FileLeaseCoordinator",
+        partial(FileLeaseCoordinator, utcnow=utcnow, sleep=primary.sleep),
+    )
+    appn = App.build(cfg)
+    coordinator = appn._coordinator
+    assert isinstance(coordinator, FileLeaseCoordinator)
+    appn._tokens = _FakeTokens()  # type: ignore[assignment]
+    # Fill the sibling lane behind a blocked push. Aborting must not wait for
+    # a cancelled producer to enqueue a sentinel in that full queue.
+    appn._pipeline._sources = [
+        _FencedSource("apexlog"),
+        _FencedSource("pubsub", entries=queue_size + 1),
+    ]
+    loki = _GatedLoki()
+    appn._pipeline._sink = loki
+    limits = _BlockedLimitsFetcher()
+    appn._limits_pollers = [LimitsPoller(limits, appn._metrics, timedelta(minutes=1))]
+    signal_handlers: dict[signal.Signals, Callable[[], None]] = {}
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "add_signal_handler", signal_handlers.__setitem__
+    )
+
+    foreign_renewals = _LeaseRenewals(lease_cfg.renew_interval)
+    foreign = FileLeaseCoordinator(
+        lease_cfg, holder="foreign", utcnow=utcnow, sleep=foreign_renewals.sleep
+    )
+    foreign_store = FileCheckpointStore(state_path, exclusive_lock=False)
+    foreign_store.set_fence(foreign.check_fence)
+    foreign_store.set_epoch(lambda: foreign.epoch)
+    foreign_stop = asyncio.Event()
+    foreign_committed = asyncio.Event()
+
+    async def foreign_acquired() -> None:
+        await foreign_store.commit("test-cursor", "foreign")
+        foreign_committed.set()
+
+    async def foreign_lost() -> None:
+        pass
+
+    async def check_health(ready: tuple[int, str], leader: float) -> None:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{appn._health.port}", trust_env=False
+        ) as http:
+            live = await http.get("/healthz")
+            response = await http.get("/readyz")
+        assert live.status_code == 200
+        assert (response.status_code, response.text) == ready
+        assert appn._metrics.registry.get_sample_value("sf2loki_leader") == leader
+
+    app_task = asyncio.create_task(appn.run())
+    foreign_task: asyncio.Task[None] | None = None
+    try:
+        async with asyncio.timeout(5):
+            renew = await primary.ticks.get()
+            first_poll_stopped = await limits.polls.get()
+            assert {await loki.pending.get(), await loki.pending.get()} == {"apexlog", "pubsub"}
+            await check_health((200, "ready"), 1.0)
+            await wait_until(
+                lambda: appn._metrics.registry.get_sample_value("sf2loki_queue_depth") == queue_size
+            )
+            first_epoch = coordinator.epoch
+
+            # The old leader is paused before renewing, so a real contender can
+            # take over on expiry and persist its newer epoch in the checkpoint file.
+            clock += lease_cfg.ttl
+            foreign_task = asyncio.create_task(
+                foreign.run(on_acquire=foreign_acquired, on_lose=foreign_lost, stop=foreign_stop)
+            )
+            await foreign_committed.wait()
+            assert foreign.epoch == first_epoch + 1
+            assert coordinator.is_leader
+            if renew_before_commit:
+                renew.set()
+                # Seeing the foreign holder makes the coordinator enter on_lose,
+                # which drops the gauge and requests a pipeline drain in the same turn.
+                await wait_until(lambda: not coordinator.is_leader)
+            loki.deliver["apexlog"].set()
+            await first_poll_stopped.wait()
+
+            assert not app_task.done(), "checkpoint fencing must not shut down App.run()"
+            assert coordinator.is_leader is (not renew_before_commit), (
+                "the epoch fence must demote App without triggering coordinator loss"
+            )
+            await check_health((503, "standby"), 0.0)
+            assert await appn._pipeline._state.load("test-cursor") == "foreign"
+            assert loki.sibling_cancelled.is_set(), (
+                "no push from the fenced acquisition may survive"
+            )
+
+            # The standby must wait for the foreign lease to expire, then take a
+            # new lease before starting either ingestion or limits polling again.
+            renew.set()
+            standby_tick = await primary.ticks.get()
+            assert not coordinator.is_leader
+            assert loki.pending.empty() and limits.polls.empty()
+            foreign_stop.set()
+            await foreign_task
+            clock += lease_cfg.ttl
+            standby_tick.set()
+            assert await loki.pending.get() == "foreign"  # resumed from the newer checkpoint
+            last_poll_stopped = await limits.polls.get()
+            assert coordinator.epoch == first_epoch + 2
+            await check_health((200, "ready"), 1.0)
+
+            # This time both sources exhaust naturally. A fence from an earlier
+            # acquisition must not stop this clean completion from exiting.
+            loki.deliver["foreign"].set()
+            await asyncio.shield(app_task)
+            assert last_poll_stopped.is_set()
+            assert await appn._pipeline._state.load("test-cursor") == "resumed"
+    finally:
+        # Release stalled network calls even when testing the unfixed tree.
+        for delivery in loki.deliver.values():
+            delivery.set()
+        foreign_stop.set()
+        if signal.SIGTERM in signal_handlers:
+            signal_handlers[signal.SIGTERM]()
+        else:
+            app_task.cancel()
+        async with asyncio.timeout(5):
+            await asyncio.gather(app_task, return_exceptions=True)
+            if foreign_task is not None:
+                await asyncio.gather(foreign_task, return_exceptions=True)
+        foreign_store.close()

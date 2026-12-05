@@ -56,15 +56,10 @@ def test_loki_bytes_pushed_counter() -> None:
 
 def test_ingest_lag_histogram() -> None:
     m = make_metrics()
-    m.ingest_lag.labels(event_type="LoginEventStream").observe(42.0)
-    count = m.registry.get_sample_value(
-        "sf2loki_ingest_lag_seconds_count",
-        {"event_type": "LoginEventStream"},
-    )
-    total = m.registry.get_sample_value(
-        "sf2loki_ingest_lag_seconds_sum",
-        {"event_type": "LoginEventStream"},
-    )
+    labels = {"source": "pubsub", "event_type": "LoginEventStream"}
+    m.ingest_lag.labels(**labels).observe(42.0)
+    count = m.registry.get_sample_value("sf2loki_ingest_lag_seconds_count", labels)
+    total = m.registry.get_sample_value("sf2loki_ingest_lag_seconds_sum", labels)
     assert count == 1.0
     assert total == 42.0
 

@@ -9,6 +9,7 @@ against a real in-process gRPC servicer.
 
 from __future__ import annotations
 
+import base64
 import errno
 import fcntl
 import io
@@ -18,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import cramjam
 import httpx
 import pytest
 import respx
@@ -25,6 +27,8 @@ import respx
 from sf2loki import doctor as doctor_module
 from sf2loki.config import Config, FileLeaseConfig, FileStateConfig
 from sf2loki.doctor import _auth_failure_hint, run_doctor
+from sf2loki.salesforce._generated import pubsub_api_pb2 as pb
+from sf2loki.sinks.loki._generated import loki_push_pb2
 from sf2loki.state.file_store import FileCheckpointStore
 
 INSTANCE_URL = "https://inst.my.salesforce.com"
@@ -34,6 +38,7 @@ API_VERSION = "60.0"
 DESCRIBE_URL = f"{INSTANCE_URL}/services/data/v{API_VERSION}/sobjects/EventLogFile/describe"
 QUERY_URL = f"{INSTANCE_URL}/services/data/v{API_VERSION}/query"
 LIMITS_URL = f"{INSTANCE_URL}/services/data/v{API_VERSION}/limits"
+LOKI_PUSH_URL = "http://loki.example/loki/api/v1/push"
 
 _SAMPLE_LIMITS = {
     "DailyApiRequests": {"Max": 15000, "Remaining": 14000},
@@ -89,8 +94,18 @@ def _mock_limits_ok() -> None:
     respx.get(LIMITS_URL).mock(return_value=httpx.Response(200, json=_SAMPLE_LIMITS))
 
 
-def _mock_loki_ok() -> None:
-    respx.post("http://loki.example/loki/api/v1/push").mock(return_value=httpx.Response(204))
+def _mock_loki_ok() -> respx.Route:
+    return respx.post(LOKI_PUSH_URL).mock(return_value=httpx.Response(204))
+
+
+def _decode_loki_probe(request: httpx.Request) -> tuple[str, dict[str, str]]:
+    assert request.headers["Content-Type"] == "application/x-protobuf"
+    body = bytes(cramjam.snappy.decompress_raw(request.content))
+    push = loki_push_pb2.PushRequest()
+    push.ParseFromString(body)
+    (stream,) = push.streams
+    (entry,) = stream.entries
+    return stream.labels, {pair.name: pair.value for pair in entry.structuredMetadata}
 
 
 def _soql_responder(request: httpx.Request) -> httpx.Response:
@@ -110,16 +125,21 @@ def _mock_soql_default() -> None:
 
 
 class _FakePubSubClient:
-    """Drop-in for PubSubClient.get_topic(): PASS unless the topic is "bad"."""
+    """Drop-in for PubSubClient.get_topic() with missing and non-subscribable topics."""
 
     def __init__(self, cfg: Any, tokens: Any, *, metrics: Any = None) -> None:
         self.closed = False
         self.requested_topics: list[str] = []
 
-    async def get_topic(self, topic: str) -> None:
+    async def get_topic(self, topic: str) -> pb.TopicInfo:
         self.requested_topics.append(topic)
         if "bad" in topic.lower():
             raise RuntimeError("NOT_FOUND: no RTEM entitlement for this channel")
+        return pb.TopicInfo(
+            topic_name=topic,
+            can_subscribe=topic != "/event/NoSubscribeEvent",
+            tenant_guid="synthetic-response-tenant",
+        )
 
     async def aclose(self) -> None:
         self.closed = True
@@ -258,13 +278,15 @@ async def test_config_wiring_error_fails_config_check(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("org_id", [None, "example-org"])
 @respx.mock
 async def test_auth_failure_skips_sf_dependents_but_runs_loki_and_state(
-    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str], org_id: str | None
 ) -> None:
     respx.post(TOKEN_URL).mock(return_value=httpx.Response(400, json={"error": "invalid_client"}))
-    _mock_loki_ok()
+    loki = _mock_loki_ok()
     cfg = base_config()
+    cfg.salesforce.org_id = org_id
 
     rc = await run_doctor(_write_yaml(cfg))
     out = capsys.readouterr().out
@@ -276,6 +298,13 @@ async def test_auth_failure_skips_sf_dependents_but_runs_loki_and_state(
         assert "SKIP" in lines[name], f"{name} should be skipped: {lines[name]}"
     # Independent of Salesforce auth — still run.
     assert "PASS" in lines["loki"]
+    (call,) = loki.calls
+    labels, _ = _decode_loki_probe(call.request)
+    assert 'source="sf2loki-doctor"' in labels
+    if org_id is None:
+        assert "sf_org_id=" not in labels
+    else:
+        assert f'sf_org_id="{org_id}"' in labels
     assert "PASS" in lines["state"]
     assert "SKIP" in lines["transforms"]  # no hash rules configured
     assert "SKIP" in lines["telemetry"]  # telemetry disabled by default
@@ -431,6 +460,43 @@ async def test_pubsub_per_topic_grpc_error_fails_only_that_topic(
     assert "NOT_FOUND" in bad_line
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_pubsub_subscription_denied_in_successful_response_fails_doctor_json(
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    denied = "/event/NoSubscribeEvent"
+    allowed = "/event/GoodEventStream"
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": True, "topics": [denied, allowed]},
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg), json_output=True)
+    output = capsys.readouterr().out
+    payload = json.loads(output)
+    rows = {row["name"]: row for row in payload["checks"]}
+
+    denied_row = rows[f"pubsub:{denied}"]
+    assert denied_row["status"] == "FAIL"
+    assert "subscribe permissions" in denied_row["detail"]
+    assert "integration user" in denied_row["detail"]
+    assert rows[f"pubsub:{allowed}"] == {
+        "name": f"pubsub:{allowed}",
+        "status": "PASS",
+        "detail": "topic reachable",
+    }
+    assert payload["exit_code"] == rc == 1
+    assert "synthetic-response-tenant" not in output
+
+
 # ---------------------------------------------------------------------------
 # Entitlement check
 # ---------------------------------------------------------------------------
@@ -535,23 +601,134 @@ async def test_entitlement_wildcard_reports_discovery(
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_loki_push_pass_reports_latency(
+async def test_loki_push_pass_reports_latency_and_sends_deployment_labels_without_metadata(
     base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
 ) -> None:
     _mock_token_ok()
     _mock_describe_ok()
     _mock_limits_ok()
-    _mock_loki_ok()
-    cfg = base_config()
+    respx.get(f"{INSTANCE_URL}/services/oauth2/userinfo").mock(
+        return_value=httpx.Response(200, json={"organization_id": "example-org"})
+    )
+    loki = _mock_loki_ok()
+    cfg = base_config(
+        sink={
+            "loki": {"url": LOKI_PUSH_URL, "labels": {"environment": "staging", "org": "example"}}
+        }
+    )
+    cfg.salesforce.org_id = None
 
     rc = await run_doctor(_write_yaml(cfg))
-    out = capsys.readouterr().out
-    line = next(ln for ln in out.splitlines() if ln.startswith("loki"))
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("loki"))
 
     assert rc == 0
     assert "PASS" in line
     assert "ms" in line
-    assert "only write" in line
+    (call,) = loki.calls
+    labels, metadata = _decode_loki_probe(call.request)
+    assert labels == (
+        '{environment="staging",job="sf2loki",org="example",service_name="sf2loki",'
+        'sf_org_id="example-org",source="sf2loki-doctor"}'
+    )
+    assert metadata == {}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_loki_rejected_metadata_fails_when_bare_probe_passes(
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        _, metadata = _decode_loki_probe(request)
+        return httpx.Response(400 if metadata else 204)
+
+    route = respx.post(LOKI_PUSH_URL).mock(side_effect=respond)
+    cfg = base_config(
+        sink={"loki": {"url": LOKI_PUSH_URL, "structured_metadata_fields": ["user_id"]}}
+    )
+
+    rc = await run_doctor(_write_yaml(cfg))
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("loki"))
+
+    assert rc == 1
+    assert "FAIL" in line
+    assert "allow_structured_metadata" in line and "schema v13" in line and "TSDB" in line
+    probes = [_decode_loki_probe(call.request) for call in route.calls]
+    assert [metadata for _, metadata in probes] == [{"sf2loki_doctor": "1"}, {}]
+    assert probes[0][0] == probes[1][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["eventlogfile", "eventlog_objects", "apexlog"])
+@respx.mock
+async def test_loki_probe_includes_metadata_when_only_a_source_supplies_it(
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str], source: str
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    sources: dict[str, Any] = {
+        "pubsub": {"enabled": False},
+        "eventlog_objects": {"enabled": False},
+        "eventlogfile": {"enabled": False},
+    }
+    if source == "eventlogfile":
+        sources[source] = {
+            "enabled": True,
+            "event_types": [{"name": "Login", "structured_metadata_fields": ["USER_ID"]}],
+        }
+        _mock_soql_default()
+    elif source == "eventlog_objects":
+        sources[source] = {"enabled": True, "objects": [{"name": "LoginHistory"}]}
+        _mock_soql_default()
+    else:
+        sources[source] = {"enabled": True}
+        respx.get(TOOLING_QUERY_URL).mock(
+            return_value=httpx.Response(200, json={"totalSize": 1, "records": []})
+        )
+    loki = _mock_loki_ok()
+
+    rc = await run_doctor(_write_yaml(base_config(sources=sources)))
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("loki"))
+
+    assert rc == 0
+    assert "PASS" in line
+    (call,) = loki.calls
+    _, metadata = _decode_loki_probe(call.request)
+    assert metadata == {"sf2loki_doctor": "1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statuses", [(400, 400), (400, 403), (413,)])
+@respx.mock
+async def test_loki_keeps_original_rejection_if_metadata_is_not_isolated(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    statuses: tuple[int, ...],
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    route = respx.post(LOKI_PUSH_URL).mock(side_effect=[httpx.Response(s) for s in statuses])
+    cfg = base_config(
+        sink={"loki": {"url": LOKI_PUSH_URL, "structured_metadata_fields": ["user_id"]}}
+    )
+
+    rc = await run_doctor(_write_yaml(cfg))
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("loki"))
+
+    assert rc == 1
+    assert "FAIL" in line
+    assert line.endswith(f"unsplittable {statuses[0]}: single-entry batch rejected")
+    probes = [_decode_loki_probe(call.request) for call in route.calls]
+    expected_metadata = [{"sf2loki_doctor": "1"}]
+    if len(statuses) == 2:
+        expected_metadata.append({})
+    assert [metadata for _, metadata in probes] == expected_metadata
 
 
 @pytest.mark.asyncio
@@ -562,10 +739,10 @@ async def test_loki_401_fails_with_tenant_hint(
     _mock_token_ok()
     _mock_describe_ok()
     _mock_limits_ok()
-    respx.post("http://loki.example/loki/api/v1/push").mock(
-        return_value=httpx.Response(401, text="unauthorized")
+    loki = respx.post(LOKI_PUSH_URL).mock(return_value=httpx.Response(401, text="unauthorized"))
+    cfg = base_config(
+        sink={"loki": {"url": LOKI_PUSH_URL, "structured_metadata_fields": ["user_id"]}}
     )
-    cfg = base_config()
 
     rc = await run_doctor(_write_yaml(cfg))
     out = capsys.readouterr().out
@@ -574,6 +751,9 @@ async def test_loki_401_fails_with_tenant_hint(
     assert rc == 1
     assert "FAIL" in line
     assert "tenant_id" in line
+    (call,) = loki.calls
+    _, metadata = _decode_loki_probe(call.request)
+    assert metadata == {"sf2loki_doctor": "1"}
 
 
 # ---------------------------------------------------------------------------
@@ -1093,6 +1273,113 @@ async def test_telemetry_unreachable_fails(base_config: Callable[..., Config]) -
     result = await doctor_module._check_telemetry(cfg)
     assert result.status == "FAIL"
     assert "unreachable" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("http_status", "expected_detail"),
+    [
+        (None, "unreachable"),
+        (401, "HTTP 401"),
+        (500, "HTTP 500"),
+        (200, "reachable and authorized"),
+    ],
+)
+@respx.mock
+async def test_doctor_redacts_telemetry_url_userinfo(
+    base_config: Callable[..., Config],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    http_status: int | None,
+    expected_detail: str,
+) -> None:
+    from sf2loki.obs import metrics as metrics_module
+
+    # The doctor config check constructs an App. Keep its background OTel reader offline;
+    # the HTTPX requests made by the actual doctor checks are all handled by respx.
+    monkeypatch.setattr(
+        metrics_module,
+        "PeriodicExportingMetricReader",
+        lambda *_args, **_kwargs: metrics_module.InMemoryMetricReader(),
+    )
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    endpoint = str(
+        httpx.URL(OTLP_URL).copy_with(username="sample-otlp-user", password="sample-otlp-pass")
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == OTLP_URL
+        auth = base64.b64encode(b"sample-otlp-user:sample-otlp-pass").decode("ascii")
+        assert request.headers["Authorization"] == f"Basic {auth}"
+        message = f"diagnostic at {endpoint}"
+        if http_status is None:
+            raise httpx.ConnectError(message, request=request)
+        return httpx.Response(http_status, text=message)
+
+    respx.post(endpoint).mock(side_effect=respond)
+    cfg = base_config(
+        service={"telemetry": {"enabled": True, "endpoint": endpoint, "auth": "none"}}
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text(cfg.model_dump_json())
+
+    rc = await run_doctor(path)
+    captured = capsys.readouterr()
+
+    assert rc == (0 if http_status == 200 else 1)
+    row = next(line for line in captured.out.splitlines() if line.startswith("telemetry "))
+    assert row.split()[1] == ("PASS" if http_status == 200 else "FAIL")
+    assert OTLP_URL in row and expected_detail in row
+    assert "sample-otlp-user" not in captured.out + captured.err
+    assert "sample-otlp-pass" not in captured.out + captured.err
+
+
+# ---------------------------------------------------------------------------
+# Inline URL credential warnings
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("inline", [True, False], ids=["inline", "split"])
+@respx.mock
+async def test_doctor_url_userinfo_warnings(
+    base_config: Callable[..., Config],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    inline: bool,
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    userinfo = "sample-url-user:sample-url-pass@" if inline else ""
+    loki_url = f"http://{userinfo}loki.example/loki/api/v1/push"
+    respx.post(loki_url).mock(return_value=httpx.Response(204))
+    cfg = base_config(
+        sink={"loki": {"url": loki_url, "tenant_id": "sample-tenant", "auth_token": "stub"}},
+        service={
+            "telemetry": {
+                "enabled": False,
+                "endpoint": f"https://{userinfo}otlp.example/v1/metrics",
+                "basic_auth_user": "sample-otlp-account",
+                "basic_auth_token": "stub",
+            }
+        },
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text(cfg.model_dump_json())
+
+    rc = await run_doctor(path, json_output=True)
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == payload["exit_code"] == 0
+    warnings = [row for row in payload["checks"] if row["status"] == "WARN"]
+    fields = [row["detail"].split()[0] for row in warnings]
+    assert fields == (["sink.loki.url", "service.telemetry.endpoint"] if inline else [])
+    for value in ("loki.example", "otlp.example", "sample-url-user", "sample-url-pass"):
+        assert value not in repr(warnings)
+    assert all("auth_token(_file)" in row["detail"] for row in warnings)
 
 
 # ---------------------------------------------------------------------------

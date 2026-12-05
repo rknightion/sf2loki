@@ -72,7 +72,7 @@ import json
 import logging
 import random
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
@@ -115,14 +115,6 @@ _SKEW_WARN_THRESHOLD = timedelta(seconds=60)
 _CarriedId = tuple[str, str | None]
 
 _log = logging.getLogger(__name__)
-
-
-class _CycleDone:
-    """Sentinel enqueued on the bridge queue once every per-type worker for a
-    cycle has finished (successfully, via early return, or via exception)."""
-
-
-_CYCLE_DONE = _CycleDone()
 
 
 def _parse_created(created_date: str) -> datetime | None:
@@ -329,8 +321,9 @@ class EventLogFileSource:
             self._cycle_skew = self._compute_cycle_skew()
 
             cycle_start = time.monotonic()
-            async for entry in self._process_cycle(type_cfgs, state, stop):
-                yield entry
+            async with contextlib.aclosing(self._process_cycle(type_cfgs, state, stop)) as cycle:
+                async for entry in cycle:
+                    yield entry
             self._metrics.eventlogfile_cycle_seconds.set(time.monotonic() - cycle_start)
 
             if self._poll_once:
@@ -348,7 +341,7 @@ class EventLogFileSource:
         type_cfgs: list[EventLogFileTypeConfig],
         state: CheckpointStore,
         stop: asyncio.Event,
-    ) -> AsyncIterator[LogEntry]:
+    ) -> AsyncGenerator[LogEntry]:
         """Process every configured type this cycle, up to ``cfg.concurrency`` at once.
 
         Each type gets its own task, gated by ``semaphore`` so at most
@@ -372,7 +365,7 @@ class EventLogFileSource:
         NOT interrupted: it keeps going under its own unchanged internal
         logic (which independently detects and reacts to the same throttle).
         """
-        queue: asyncio.Queue[LogEntry | _CycleDone] = asyncio.Queue(maxsize=1)
+        queue: asyncio.Queue[LogEntry] = asyncio.Queue(maxsize=1)
         throttle_event = asyncio.Event()
         if self._cycle_throttled:
             throttle_event.set()
@@ -386,8 +379,10 @@ class EventLogFileSource:
                 # this type was queued behind the semaphore.
                 if throttle_event.is_set() or stop.is_set():
                     return
-                async for entry in self._process_event_type(type_cfg, state, stop):
-                    await queue.put(entry)
+                entries = self._process_event_type(type_cfg, state, stop)
+                async with contextlib.aclosing(entries):
+                    async for entry in entries:
+                        await queue.put(entry)
                 if self._cycle_throttled:
                     throttle_event.set()
 
@@ -398,15 +393,16 @@ class EventLogFileSource:
                     return_exceptions=True,
                 )
             finally:
-                # Always signal completion, even if gather() itself blew up,
-                # so the consumer loop below never hangs waiting on the queue.
-                await queue.put(_CYCLE_DONE)
+                # Wake the consumer without needing space in the queue. On
+                # normal completion, buffered entries still drain in order.
+                queue.shutdown()
 
         runner = asyncio.ensure_future(run_workers())
         try:
             while True:
-                item = await queue.get()
-                if isinstance(item, _CycleDone):
+                try:
+                    item = await queue.get()
+                except asyncio.QueueShutDown:
                     break
                 yield item
             results = await runner
@@ -534,7 +530,7 @@ class EventLogFileSource:
         type_cfg: EventLogFileTypeConfig,
         state: CheckpointStore,
         stop: asyncio.Event,
-    ) -> AsyncIterator[LogEntry]:
+    ) -> AsyncGenerator[LogEntry]:
         event_type = type_cfg.name
         # Per-type structured-metadata override; None means "use the global set".
         sm_fields = (
