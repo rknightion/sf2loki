@@ -25,7 +25,7 @@ _REFRESH_SKEW: timedelta = timedelta(seconds=60)
 
 
 class AuthError(Exception):
-    """Raised when the Salesforce token endpoint returns a non-retryable error."""
+    """Raised when Salesforce authentication or userinfo resolution fails."""
 
 
 def _should_retry(exc: BaseException) -> bool:
@@ -43,6 +43,26 @@ class _TokenEndpointError(Exception):
     def __init__(self, status_code: int, body: str, what: str = "token endpoint") -> None:
         super().__init__(f"{what} HTTP {status_code}: {body}")
         self.status_code = status_code
+
+
+def _userinfo_rejects_token(response: httpx.Response) -> bool:
+    if response.status_code == 401:
+        return True
+    if response.status_code != 403:
+        return False
+
+    # A missing openid scope can also give 403. Match codes, not descriptions.
+    markers = ("Bad_OAuth_Token", "INVALID_SESSION_ID")
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text.strip() in markers
+    entries = body if isinstance(body, list) else [body]
+    return any(
+        isinstance(entry, dict)
+        and (entry.get("error") in markers or entry.get("errorCode") in markers)
+        for entry in entries
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +96,7 @@ class TokenProvider:
         self._client = client
         self._cached: AccessToken | None = None
         self._org_id_cached: str | None = None
+        self._org_id_lock = asyncio.Lock()
         self._lock: asyncio.Lock = asyncio.Lock()
         self._rejected_during_mint: str | None = None
         self._metrics = metrics if metrics is not None else Metrics()
@@ -125,35 +146,44 @@ class TokenProvider:
         if self._org_id_cached is not None:
             return self._org_id_cached
 
+        # Separate from the mint lock: this resolution may itself mint a token.
+        async with self._org_id_lock:
+            if self._org_id_cached is None:
+                self._org_id_cached = await self._resolve_org_id()
+            return self._org_id_cached
+
+    async def _resolve_org_id(self) -> str:
         tok = await self.token()
-        userinfo_url = f"{tok.instance_url}/services/oauth2/userinfo"
+        response = await self._fetch_userinfo(tok)
+        if _userinfo_rejects_token(response):
+            self.invalidate(tok)
+            tok = await self.token()
+            response = await self._fetch_userinfo(tok)
+            if _userinfo_rejects_token(response):
+                # Do not report the rejected replacement as ready or reuse it later.
+                self.invalidate(tok)
 
-        async def _fetch() -> str:
-            response = await self._client.get(
-                userinfo_url,
-                headers={"Authorization": f"Bearer {tok.value}"},
-            )
-            if not response.is_success:
-                raise _TokenEndpointError(response.status_code, response.text, "userinfo endpoint")
-            organization_id: str = response.json()["organization_id"]
-            return organization_id
+        if not response.is_success:
+            # This error is logged by callers. Omit the raw response and URL.
+            raise AuthError(f"userinfo endpoint HTTP {response.status_code}")
+        organization_id: str = response.json()["organization_id"]
+        return organization_id
 
-        # Same policy as token minting: transient 5xx/transport blips at
-        # startup are retried; 4xx fails fast (a network hiccup here used to
-        # crash the whole process).
+    async def _fetch_userinfo(self, tok: AccessToken) -> httpx.Response:
+        # Keep transient retries separate from the single session recovery attempt.
         try:
             async for attempt in self._retry_policy():
                 with attempt:
-                    self._org_id_cached = await _fetch()
-                    return self._org_id_cached
-        except tenacity.RetryError as exc:
-            cause = exc.last_attempt.exception()
-            raise AuthError(f"userinfo endpoint unreachable after retries: {cause}") from cause
-        except _TokenEndpointError as exc:
-            # 4xx: not retried; surface immediately.
-            raise AuthError(str(exc)) from exc
+                    response = await self._client.get(
+                        f"{tok.instance_url}/services/oauth2/userinfo",
+                        headers={"Authorization": f"Bearer {tok.value}"},
+                    )
+                    if response.status_code >= 500:
+                        raise _TokenEndpointError(response.status_code, "server error", "userinfo")
+                    return response
+        except tenacity.RetryError:
+            raise AuthError("userinfo endpoint unreachable after retries") from None
 
-        # Defensive fallback if the retry iterator ends without a result.
         raise AuthError("userinfo fetch failed unexpectedly")  # pragma: no cover
 
     def invalidate(self, failed: AccessToken | None = None) -> None:
