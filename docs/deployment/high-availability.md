@@ -46,8 +46,8 @@ coordinate:
   without releasing). Takeover uses an atomic tmp-then-rename write plus a brief
   pause-and-re-read after a contested rename, so two standbys racing an expired lease
   never both win.
-- The shared checkpoint store checks the last committed lease epoch before writing.
-  See [Fencing](#fencing) below.
+- With `state.store: file`, the lease and the shared checkpoint file both carry the
+  fence epoch. See [Fencing](#fencing) below.
 
 ### `k8s_lease` — Kubernetes `coordination.k8s.io/v1` Lease
 
@@ -107,16 +107,38 @@ a bounded re-ingest after the new leader resumes. Semantics throughout are
 **at-least-once**: expect duplicate log lines around a takeover (Loki's per-stream
 reject window dedupes exact duplicates), never gaps.
 
-For the `file_lease` coordinator, the lease's `epoch` increases on each successful
-acquisition. At commit time, the file checkpoint store reads the checkpoint document
-from disk and rejects a writer whose epoch is older than the one already committed.
-This catches a stale leader before its next lease check. The S3/GCS state stores
-instead use their own ETag or generation preconditions to reject a losing writer.
+With `file_lease` and `state.store: file`, the store re-reads the **checkpoint
+file** at commit time, bypassing its cache. It rejects a leader whose lease epoch is
+older than the epoch last committed to the file, even if that leader has not yet
+noticed it lost the lease. S3 and GCS use their own conditional writes instead.
 
 A fenced commit moves the replica to standby without exiting. The leader gauge drops
 to `0` and `/readyz` reports `503 standby`, even if the coordinator has not yet seen
 the loss. `/healthz` stays live. Work resumes from fresh checkpoints only when the
 coordinator confirms a new acquisition.
+
+### Recovering a file lease or fence epoch
+
+A `stale leader (epoch N) rejected` error on the only running replica can mean the
+lease file was lost or corrupted while the checkpoint file kept a higher epoch.
+On acquisition, the coordinator reads the persisted checkpoint epoch and takes one
+more than the larger of that epoch and the lease's epoch. It logs a warning when
+the checkpoint epoch is ahead. A missing or corrupt lease alone does not require
+editing checkpoint state. Do not remove or replace a lease while replicas are running.
+
+If the checkpoint epoch cannot be read, the replica fails before claiming the lease
+or sending logs. Check the state file path and permissions first. If the file is
+valid JSON and only its epoch is damaged, stop **all** replicas using that state file
+and back it up. Replace `N` with a verified non-negative integer from a trusted
+record of the last committed epoch:
+
+```bash
+sf2loki --config config.yaml state set __fence_epoch__ N --force
+```
+
+`--force` does not check that the replicas are stopped. Do not guess a value or reset
+the epoch to zero. If the full checkpoint document is corrupt, restore it from a
+known-good backup instead; this command cannot repair invalid JSON.
 
 ## Observability
 

@@ -16,7 +16,9 @@ from typing import Any, ClassVar
 
 import httpx
 import pytest
+import respx
 import yaml
+from structlog.testing import capture_logs
 
 from sf2loki import app as app_module
 from sf2loki.app import App, _drain_with_grace
@@ -34,7 +36,7 @@ from sf2loki.sources.eventlogfile_source import EventLogFileSource
 from sf2loki.sources.overlap import OverlapError
 from sf2loki.sources.pubsub_source import PubSubSource
 from sf2loki.state.base import CheckpointStore
-from sf2loki.state.file_store import FileCheckpointStore
+from sf2loki.state.file_store import FileCheckpointStore, StateFileCorruptError
 
 
 def _cfg(**over: Any) -> Config:
@@ -676,6 +678,136 @@ class _FakeTokens:
 
     async def org_id(self) -> str:
         return "00Dxxx"
+
+
+class _OneEventSource:
+    name = "test"
+
+    async def events(self, state: CheckpointStore, stop: asyncio.Event) -> AsyncIterator[LogEntry]:
+        await state.load("cursor")
+        yield LogEntry(
+            timestamp=datetime.now(UTC),
+            labels={"source": "test", "event_type": "test"},
+            line="{}",
+            structured_metadata={},
+            checkpoint=CheckpointToken(key="cursor", value="next"),
+        )
+
+
+def _build_file_lease_app(tmp_path: Path) -> App:
+    cfg = _cfg(
+        service={"health_addr": "127.0.0.1:0"},
+        state={"store": "file", "file": {"path": tmp_path / "state.json"}},
+        coordinate={
+            "type": "file_lease",
+            "file_lease": {"path": tmp_path / "leader.lease", "holder_id": "standby"},
+        },
+    )
+    appn = App.build(cfg)
+    appn._tokens = _FakeTokens()  # type: ignore[assignment]
+    appn._pipeline._sources = [_OneEventSource()]
+    assert isinstance(appn._coordinator, FileLeaseCoordinator)
+
+    # Skip the verify delay but park subsequent waits until the finite run stops.
+    first_wait = True
+
+    async def sleep(_seconds: float) -> None:
+        nonlocal first_wait
+        if first_wait:
+            first_wait = False
+        else:
+            await asyncio.Event().wait()
+
+    appn._coordinator._sleep = sleep
+    appn._coordinator._utcnow = lambda: datetime(2026, 1, 1, tzinfo=UTC)
+    return appn
+
+
+@pytest.mark.parametrize(
+    ("prior_lease", "checkpoint_epoch", "expected_epoch"),
+    [(None, 7, 8), (b"not JSON", 7, 8), (b"\xff", 7, 8), (9, 3, 10)],
+    ids=["missing-lease", "corrupt-json", "bad-encoding", "lease-ahead"],
+)
+async def test_file_lease_promotion_commits_past_both_epochs(
+    tmp_path: Path, prior_lease: int | bytes | None, checkpoint_epoch: int, expected_epoch: int
+) -> None:
+    appn = _build_file_lease_app(tmp_path)
+    path = tmp_path / "state.json"
+    lease_path = tmp_path / "leader.lease"
+    if isinstance(prior_lease, int):
+        lease_path.write_text(
+            json.dumps(
+                {"holder": "old", "expires_at": "2025-12-31T00:00:00Z", "epoch": prior_lease}
+            )
+        )
+    elif prior_lease is not None:
+        lease_path.write_bytes(prior_lease)
+
+    # The standby has an older cached document. A different process advances
+    # the epoch on disk after the standby has already built and read state.
+    writer = FileCheckpointStore(path, exclusive_lock=False)
+    writer.set_epoch(lambda: 1)
+    await writer.commit("cursor", "old cached cursor")
+    assert await appn._pipeline._state.load("cursor") == "old cached cursor"
+    writer.set_epoch(lambda: checkpoint_epoch)
+    await writer.commit("cursor", "previous")
+
+    def push_batch(_request: httpx.Request) -> httpx.Response:
+        # No checkpoint or durable epoch advances until Loki accepts this batch.
+        assert json.loads(path.read_text()) == {
+            "cursor": "previous",
+            "__fence_epoch__": str(checkpoint_epoch),
+        }
+        return httpx.Response(204)
+
+    with respx.mock() as router, capture_logs() as logs:
+        push = router.post("http://loki:3100/loki/api/v1/push").mock(side_effect=push_batch)
+        await asyncio.wait_for(appn.run(), timeout=5)
+        assert push.called
+
+    assert json.loads(path.read_text()) == {
+        "cursor": "next",
+        "__fence_epoch__": str(expected_epoch),
+    }
+    assert json.loads(lease_path.read_text())["epoch"] == expected_epoch
+    if not isinstance(prior_lease, int):
+        assert any(
+            event["log_level"] == "warning"
+            and event.get("checkpoint_epoch") == checkpoint_epoch
+            and event.get("lease_epoch") == 0
+            for event in logs
+        )
+
+
+@pytest.mark.parametrize(
+    ("state_contents", "error"),
+    [
+        (None, IsADirectoryError),
+        ('{"cursor":"previous","__fence_epoch__":"bad"}', StateFileCorruptError),
+    ],
+    ids=["state-read-error", "invalid-epoch"],
+)
+async def test_file_lease_bad_floor_fails_before_claim_or_push(
+    tmp_path: Path, state_contents: str | None, error: type[Exception]
+) -> None:
+    path = tmp_path / "state.json"
+    if state_contents is None:
+        path.mkdir()
+    else:
+        path.write_text(state_contents)
+    appn = _build_file_lease_app(tmp_path)
+
+    with respx.mock(assert_all_called=False) as router, capture_logs() as logs:
+        push = router.post("http://loki:3100/loki/api/v1/push").respond(204)
+        with pytest.raises(error):
+            await asyncio.wait_for(appn.run(), timeout=5)
+        assert not push.called
+
+    assert not (tmp_path / "leader.lease").exists()
+    assert any(
+        event["log_level"] == "error" and event.get("error_type") == error.__name__
+        for event in logs
+    )
 
 
 class _CountingPipeline:

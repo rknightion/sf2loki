@@ -95,6 +95,27 @@ class FileCheckpointStore:
         """
         self._epoch_fn = epoch_fn
 
+    def persisted_epoch(self) -> int | None:
+        """Read the current fence epoch from disk, bypassing the checkpoint cache.
+
+        Only a missing file or key means there is no floor. A failed read or
+        invalid epoch must not be mistaken for an empty checkpoint store.
+        """
+        doc = self._read_file_fresh()
+        if _EPOCH_KEY not in doc:
+            return None
+        raw: object = doc[_EPOCH_KEY]
+        epoch = -1
+        if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+            with contextlib.suppress(ValueError):
+                epoch = int(raw)
+        if epoch < 0:
+            raise StateFileCorruptError(
+                f"state file {self._path} has an invalid fence epoch; expected a non-negative "
+                "integer. Stop all replicas and restore a known-good epoch before restarting."
+            )
+        return epoch
+
     def close(self) -> None:
         """Release the exclusive instance lock (idempotent).
 
@@ -137,10 +158,10 @@ class FileCheckpointStore:
 
     def _read_file_fresh(self) -> dict[str, str]:
         """Read the state file from disk unconditionally, bypassing the cache."""
-        if not self._path.exists():
-            return {}
         try:
             data = json.loads(self._path.read_text())
+        except FileNotFoundError:
+            return {}
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise StateFileCorruptError(
                 f"state file {self._path} is corrupt ({exc}); refusing to "

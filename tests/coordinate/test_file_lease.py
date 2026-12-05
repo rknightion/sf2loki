@@ -143,6 +143,32 @@ async def test_acquire_absent_lease(tmp_path: Path) -> None:
     assert _read_holder(path) == "B"
 
 
+async def test_reacquisition_rechecks_the_durable_epoch(tmp_path: Path) -> None:
+    path = tmp_path / "l.lease"
+    clock = FakeClock()
+    store = FileCheckpointStore(tmp_path / "state.json", exclusive_lock=False)
+    coord = FileLeaseCoordinator(
+        _cfg(path),
+        holder="B",
+        utcnow=clock.utcnow,
+        sleep=ScriptedSleep(),
+        epoch_floor=store.persisted_epoch,
+    )
+    stop = asyncio.Event()
+    assert await coord._acquire(stop) is True
+    assert coord.epoch == 1
+
+    # Another leader advanced the state, but its lease file is lost.
+    clock.advance(40)
+    writer = FileCheckpointStore(tmp_path / "state.json", exclusive_lock=False)
+    writer.set_epoch(lambda: 12)
+    await writer.commit("k", "from-newer-leader")
+    path.unlink()
+
+    assert await coord._acquire(stop) is True
+    assert coord.epoch == 13
+
+
 async def test_acquire_returns_false_when_stop_fires_during_standby(tmp_path: Path) -> None:
     """A live foreign holder keeps us standing by; stop ends the wait, no takeover."""
     path = tmp_path / "l.lease"

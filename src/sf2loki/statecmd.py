@@ -56,8 +56,8 @@ _CONFIG_ERROR_EXIT_CODE = 2
 # An operational failure after loading a valid config.
 _OPERATION_ERROR_EXIT_CODE = 1
 
-# Reserved keys no operator should ever show/set/delete directly — they are
-# internal bookkeeping, not a source's checkpoint.
+# Internal bookkeeping, not a source checkpoint. Only forced repair of a
+# file store can set the epoch; list and delete never expose it.
 _RESERVED_KEYS = frozenset({_FILE_STORE_EPOCH_KEY})
 
 
@@ -120,6 +120,7 @@ async def _run(
     *,
     force: bool,
     op: Callable[[Any], Awaitable[None]],
+    file_only: bool = False,
 ) -> int:
     """Load config, build the configured store, run *op*, and map failures to
     exit codes + operator-facing messages. Shared by show/set/delete."""
@@ -128,6 +129,12 @@ async def _run(
     except ConfigError as exc:
         print(f"sf2loki: {exc}", file=sys.stderr)
         return _CONFIG_ERROR_EXIT_CODE
+
+    if file_only and cfg.state.store != "file":
+        print(
+            "sf2loki: repairing the reserved fence epoch requires the file store", file=sys.stderr
+        )
+        return _OPERATION_ERROR_EXIT_CODE
 
     coordinator = cfg.coordinate.type
     if coordinator != "noop" and not force:
@@ -216,16 +223,26 @@ async def run_state_set(
     *,
     force: bool = False,
 ) -> int:
-    """``sf2loki state set KEY VALUE``: CAS-safe write of a single checkpoint."""
-    if key in _RESERVED_KEYS:
+    """Write one checkpoint, or repair the file fence epoch offline with ``--force``."""
+    repair_epoch = key == _FILE_STORE_EPOCH_KEY and force
+    if key in _RESERVED_KEYS and not repair_epoch:
         print(f"sf2loki: {key!r} is a reserved internal key; refusing to set it", file=sys.stderr)
         return _OPERATION_ERROR_EXIT_CODE
+    if repair_epoch:
+        try:
+            epoch = int(value)
+        except ValueError:
+            epoch = -1
+        if epoch < 0:
+            print("sf2loki: the fence epoch must be a non-negative integer", file=sys.stderr)
+            return _OPERATION_ERROR_EXIT_CODE
+        value = str(epoch)
 
     async def _op(store: Any) -> None:
         await store.commit(key, value)
         print(f"sf2loki: set {key} = {value}")
 
-    return await _run(config_path, force=force, op=_op)
+    return await _run(config_path, force=force, op=_op, file_only=repair_epoch)
 
 
 async def run_state_delete(
