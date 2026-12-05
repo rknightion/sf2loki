@@ -11,6 +11,7 @@ that is the point of the lazy-import design under test.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, Self
@@ -67,7 +68,6 @@ class FakeS3Backend:
 
     def __init__(self) -> None:
         self._objects: dict[tuple[str, str], tuple[bytes, str]] = {}
-        self._etag_counter = 0
         self.get_object_calls = 0
         self.bodies: list[FakeStreamingBody] = []
         self.before_read: Callable[[], None] = lambda: None
@@ -113,8 +113,8 @@ class FakeS3Backend:
                     raise FakeClientError("PreconditionFailed", 412, "PutObject")
             else:  # pragma: no cover - defensive; store always sends one or the other
                 raise AssertionError("put_object called without a precondition header")
-            self._etag_counter += 1
-            etag = f"etag-{self._etag_counter}"
+            # Like an S3 content-derived ETag, identical PUT bytes reuse the token.
+            etag = hashlib.sha256(Body).hexdigest()
             self._objects[(Bucket, Key)] = (Body, etag)
             return {"ETag": etag}
         finally:
@@ -468,6 +468,103 @@ async def test_commit_survives_two_transient_errors_then_succeeds(
     await store.commit("k1", "v1")
     assert await store.load("k1") == "v1"
     assert calls["n"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["create", "delete", "sdk-retry"])
+async def test_lost_write_acknowledgement_refreshes_etag(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mutation: str
+) -> None:
+    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    store, backend, _ = make_store()
+    if mutation == "delete":
+        await store.commit("k1", "v1")
+    put = backend.put_object
+    lose_ack = True
+
+    async def drop_first_response(**kwargs: Any) -> dict[str, Any]:
+        nonlocal lose_ack
+        result = await put(**kwargs)
+        if lose_ack:
+            lose_ack = False
+            if mutation == "sdk-retry":
+                try:
+                    return await put(**kwargs)
+                except FakeClientError as exc:
+                    exc.response["ResponseMetadata"]["RetryAttempts"] = 1
+                    raise
+            raise FakeClientError("InternalError", 500, "PutObject")
+        return result
+
+    monkeypatch.setattr(backend, "put_object", drop_first_response)
+    if mutation == "delete":
+        await store.delete("k1")
+    else:
+        await store.commit("k1", "v1")
+    await store.commit("k2", "v2")
+    fresh, _, _ = make_store(backend)
+    assert await fresh.load("k1") == (None if mutation == "delete" else "v1")
+    assert await fresh.load("k2") == "v2"
+    assert any(r.levelname == "WARNING" and "acknowledgement" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner_value", ["same", "different"])
+@pytest.mark.parametrize("retried", [False, True], ids=["first-attempt", "retry"])
+async def test_write_conflict_cannot_adopt_another_writers_etag(
+    monkeypatch: pytest.MonkeyPatch, winner_value: str, *, retried: bool
+) -> None:
+    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    loser, backend, _ = make_store()
+    winner, _, _ = make_store(backend)
+    await loser.load("k1")
+    await winner.commit("k1", winner_value)
+    gets_before_write = backend.get_object_calls
+    put = backend.put_object
+    lose_ack = retried
+
+    async def put_after_failure(**kwargs: Any) -> dict[str, Any]:
+        nonlocal lose_ack
+        if lose_ack:
+            lose_ack = False
+            raise FakeClientError("InternalError", 500, "PutObject")
+        return await put(**kwargs)
+
+    monkeypatch.setattr(backend, "put_object", put_after_failure)
+    with pytest.raises(StateStoreConflictError):
+        await loser.commit("k1", "same")
+    assert backend.get_object_calls == gets_before_write + int(retried)
+
+
+@pytest.mark.asyncio
+async def test_retry_checks_fence_before_sending_another_put(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    store, backend, _ = make_store()
+    put = backend.put_object
+    stale = False
+
+    def fence() -> None:
+        if stale:
+            raise RuntimeError("lease expired")
+
+    async def lose_lease_and_response(**kwargs: Any) -> dict[str, Any]:
+        nonlocal stale
+        result = await put(**kwargs)
+        if not stale:
+            stale = True
+            raise FakeClientError("InternalError", 500, "PutObject")
+        return result
+
+    store.set_fence(fence)
+    monkeypatch.setattr(backend, "put_object", lose_lease_and_response)
+    with pytest.raises(RuntimeError, match="lease expired"):
+        await store.commit("k1", "v1")
+    assert backend.put_object_calls == 1
 
 
 @pytest.mark.asyncio
