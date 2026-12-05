@@ -86,7 +86,7 @@ for how the health rules handle missing telemetry.
 | `sf2loki_queue_depth` | Gauge | (none) | Depth of the internal event queue |
 | `sf2loki_eventlogfile_files_processed` | Counter | per event type | EventLogFile records downloaded and parsed |
 | `sf2loki_eventlogfile_rows_ingested` | Counter | per event type | CSV rows ingested from EventLogFiles |
-| `sf2loki_label_cardinality_exceeded` | Counter | `event_type`, `label` | Promoted EventLogFile columns demoted to structured metadata after exceeding the distinct-value budget; increments once per pair per source instance |
+| `sf2loki_label_cardinality_exceeded` | Counter | `event_type`, `label` | First overflow of a promoted EventLogFile column; new values route to metadata. Increments once per type and column per source instance. |
 | `sf2loki_eventlogfile_download_bytes` | Counter | (none) | Bytes downloaded from EventLogFile LogFile endpoints |
 | `sf2loki_eventlogfile_download_errors` | Counter | per reason | EventLogFile listing/download errors |
 | `sf2loki_soql_poll_errors` | Counter | per source and object/event type | Failed SOQL poll cycles |

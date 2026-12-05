@@ -152,14 +152,15 @@ class LabelCardinalityGuard:
     """Bound promotion per event type and configured column for one source or run.
 
     Pass only configured event type/label pairs so the number of tracked pairs
-    is bounded by config, not by incoming payloads. A tripped pair stays
-    demoted until the guard is recreated.
+    is bounded by config, not by incoming payloads. Retain the first values
+    so an in-process replay cannot move an already emitted row to a new stream.
     """
 
     def __init__(self, limit: int, *, metrics: Metrics | None = None) -> None:
         self._limit = limit
         self._metrics = metrics
-        self._values: dict[tuple[str, str], set[str] | None] = {}
+        self._values: dict[tuple[str, str], set[str]] = {}
+        self._reported: set[tuple[str, str]] = set()
 
     def filter(
         self, event_type: str, labels: dict[str, str]
@@ -171,26 +172,22 @@ class LabelCardinalityGuard:
         demoted: dict[str, str] = {}
         for label, value in labels.items():
             key = (event_type, label)
-            if key not in self._values:
-                self._values[key] = {value}
+            seen = self._values.get(key)
+            if seen is None:
+                seen = self._values[key] = set()
+            if value in seen or len(seen) < self._limit:
+                seen.add(value)
                 kept[label] = value
                 continue
-            seen = self._values[key]
-            if seen is not None:
-                if value in seen or len(seen) < self._limit:
-                    seen.add(value)
-                    kept[label] = value
-                    continue
-                # Replace the set, releasing all retained values. The sentinel
-                # keeps even previously seen values demoted on later rows.
-                self._values[key] = None
+            if key not in self._reported:
+                self._reported.add(key)
                 if self._metrics is not None:
                     self._metrics.label_cardinality_exceeded.labels(
                         event_type=event_type, label=label
                     ).inc()
                 _log.error(
                     "EventLogFile type %s column %s exceeded the promoted label limit "
-                    "(%d distinct values, limit %d); demoting to structured metadata. "
+                    "(%d distinct values, limit %d); routing new values to structured metadata. "
                     "Remove it from labels and use structured_metadata_fields instead.",
                     event_type,
                     label,

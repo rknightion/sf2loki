@@ -104,6 +104,7 @@ added automatically.
 
 [EventLogFile per-type routing](eventlogfile.md#per-type-routing) can override the global
 metadata list. It also lets you opt into a stream label for a genuinely low-cardinality
-column. A runtime guard demotes that column to structured metadata when its distinct-value
-budget is exceeded. This does not remove existing streams or bound all combinations of
-promoted values. Keep per-user, per-IP and per-session fields in metadata from the start.
+column. A runtime guard routes new values to structured metadata once the column's
+budget is full. It keeps earlier values labelled within the process to preserve stream
+identity on retries. This does not remove existing streams or bound all combinations
+of promoted values. Keep per-user, per-IP and per-session fields in metadata from the start.

@@ -646,7 +646,7 @@ async def test_ingest_timestamps_mode_preserves_event_time_no_backfill_label_mon
 @respx.mock
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [100, 0], ids=["bounded", "disabled"])
-async def test_promoted_column_overflow_stays_demoted_in_later_backfill_files(
+async def test_promoted_column_overflow_keeps_first_values_across_backfill_files(
     tmp_path: Path, private_key_pem: str, limit: int
 ) -> None:
     cfg = _make_cfg(
@@ -702,8 +702,8 @@ async def test_promoted_column_overflow_stays_demoted_in_later_backfill_files(
                     assert metadata["ROW"] == value
                     demoted.append(value)
     if limit:
-        assert sorted(promoted) == sorted(first_values[:-1])
-        assert demoted == [first_values[-1], first_values[0]]
+        assert sorted(promoted) == sorted([*first_values[:-1], first_values[0]])
+        assert demoted == [first_values[-1]]
     else:
         assert sorted(promoted) == sorted([*first_values, first_values[0]])
         assert demoted == []

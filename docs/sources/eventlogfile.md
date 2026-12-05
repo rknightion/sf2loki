@@ -87,10 +87,11 @@ sources:
 replace the global list for that type only. `labels` is the narrow escape hatch to promote a
 genuinely low-cardinality ELF column to a real Loki stream label — config validation rejects
 reserved label names and non-identifier names. The daemon and backfill each allow up to
-100 distinct values per event type and promoted column. The first value over the limit
-moves that column to structured metadata instead of dropping it, and the value stays in
-the JSON line. All later rows use metadata for that column, even if they repeat a value
-previously used as a label. This resets on daemon restart or a new backfill invocation.
+100 distinct values per event type and promoted column by default. New values beyond
+`sources.label_value_limit` go to structured metadata and remain in the JSON line.
+Previously admitted values stay labelled so a retry uses the same Loki stream within
+the same process. The guard resets on daemon restart or a new backfill invocation.
+Set the limit to zero only if you deliberately want unbounded promotion.
 See [the label-cardinality discipline](index.md#label-cardinality-discipline) before opting in.
 
 !!! warning "Label safety"

@@ -229,7 +229,7 @@ def make_elf_cfg(
 
 
 @pytest.mark.asyncio
-async def test_promoted_column_overflow_is_sticky_across_files_and_polls(
+async def test_promoted_column_overflow_preserves_first_values_on_replay(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     store = FileCheckpointStore(tmp_path / "state.json")
@@ -247,7 +247,10 @@ async def test_promoted_column_overflow_is_sticky_across_files_and_polls(
         rows_by_id={
             "api": [{"COLUMN": value, "MODE": "fixed"} for value in api_values],
             "report": [{"COLUMN": "independent"}],
-            "next-api": [{"COLUMN": api_values[0], "MODE": "fixed"}],
+            "next-api": [
+                {"COLUMN": api_values[0], "MODE": "fixed"},
+                {"COLUMN": "another-new-value", "MODE": "fixed"},
+            ],
         },
     )
     cfg = EventLogFileConfig(
@@ -270,12 +273,19 @@ async def test_promoted_column_overflow_is_sticky_across_files_and_polls(
     report_entry = next(entry for entry in entries if entry.labels["event_type"] == "Report")
     assert report_entry.labels["COLUMN"] == "independent"
 
-    for entry in (overflow, report_entry):
-        await store.commit(entry.checkpoint.key, entry.checkpoint.value)
+    # Leave the API file unacknowledged, as after a partial-file retry.
+    await store.commit(report_entry.checkpoint.key, report_entry.checkpoint.value)
+    replay = await _run_cycle(source, store)
+    assert [entry.labels for entry in replay] == [entry.labels for entry in api_entries]
+    assert replay[-1].structured_metadata["COLUMN"] == api_values[-1]
+
+    await store.commit(overflow.checkpoint.key, overflow.checkpoint.value)
     client.files_by_type = {"API": [next_api]}
-    [sticky] = await _run_cycle(source, store)
-    assert sticky.labels == overflow.labels
-    assert sticky.structured_metadata["COLUMN"] == api_values[0]
+    retained, demoted = await _run_cycle(source, store)
+    assert retained.labels == api_entries[0].labels
+    assert "COLUMN" not in retained.structured_metadata
+    assert demoted.labels == overflow.labels
+    assert demoted.structured_metadata["COLUMN"] == "another-new-value"
     assert (
         metrics.registry.get_sample_value(
             "sf2loki_label_cardinality_exceeded_total", {"event_type": "API", "label": "COLUMN"}
