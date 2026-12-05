@@ -274,7 +274,7 @@ async def run_state_import(
     if_empty: bool = False,
     force: bool = False,
 ) -> int:
-    """Validate stdin in full, then merge checkpoints in one atomic batch."""
+    """Validate stdin in full, then merge checkpoints offline."""
     try:
         doc = json.load(
             sys.stdin if stream is None else stream, object_pairs_hook=_unique_import_members
@@ -298,16 +298,26 @@ async def run_state_import(
         return _CONFIG_ERROR_EXIT_CODE
 
     async def _op(store: Any) -> None:
-        commit_many = getattr(store, "commit_many", None)
-        if not callable(commit_many):
-            raise _StateOperationError("checkpoint store does not support atomic import")
         if if_empty and (existing := await _whole_document(store)):
             raise _StateOperationError(
                 f"target already contains {len(existing)} checkpoint(s); refusing --if-empty import"
             )
-        # A file lock (unless forced) or the cached object version protects the
-        # same snapshot on which the emptiness check was made.
-        await commit_many(doc)
+        commit_many = getattr(store, "commit_many", None)
+        if callable(commit_many):
+            # A file lock (unless forced) or the cached object version protects
+            # the same snapshot on which the emptiness check was made.
+            await commit_many(doc)
+        else:
+            acknowledged = 0
+            try:
+                for key, value in doc.items():
+                    await store.commit(key, value)
+                    acknowledged += 1
+            except Exception as exc:  # Report progress without leaking key or backend detail.
+                raise _StateOperationError(
+                    f"checkpoint import stopped after {acknowledged} of {len(doc)} writes were "
+                    "acknowledged; the target may be partially imported. Keep all writers stopped."
+                ) from exc
         print(f"sf2loki: imported {len(doc)} checkpoint(s)")
 
     return await _run(config_path, force=force, op=_op, hide_details=True)

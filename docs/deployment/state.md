@@ -57,7 +57,11 @@ new store empty can replay a lookback window or leave a Pub/Sub ingestion gap.
 
    `--if-empty` refuses a target that already contains checkpoints. Omit it only
    for an intentional merge: imported keys replace matching keys, and other keys
-   stay in place. If a command fails, stop and resolve the error before restarting.
+   stay in place. Built-in backends write the entire import in one batch.
+   A store without batch writes falls back to one write per key. If that fails,
+   the command reports how many writes were acknowledged; the target may be
+   partially imported. Keep all writers stopped until you verify the target and
+   complete the import.
 
 An in-progress [backfill](#backfill-checkpoints) has its own document. Migrate it
 separately with configs that point directly to the old and new backfill targets.

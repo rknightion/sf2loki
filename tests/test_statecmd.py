@@ -1037,18 +1037,34 @@ async def test_state_migration_refuses_locked_file(
 
 
 @pytest.mark.asyncio
-async def test_state_migration_refuses_store_without_atomic_batch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("fail", [False, True], ids=["complete", "partial"])
+async def test_state_migration_falls_back_to_per_key_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fail: bool
 ) -> None:
     from sf2loki import statecmd
 
+    accepted: dict[str, str] = {}
+
     class SingleKeyStore:
         async def commit(self, key: str, value: str) -> None:
-            pytest.fail("Atomic import must not write individual keys")
+            if fail and key == "second":
+                raise OSError("synthetic private store diagnostic")
+            accepted[key] = value
 
     monkeypatch.setattr(statecmd, "build_store", lambda *_args, **_kwargs: SingleKeyStore())
     config = _file_config(tmp_path)
-    assert await statecmd.run_state_import(config, stream=StringIO('{"key":"cursor"}')) == 1
+    doc = {"first": "cursor-one", "second": "cursor-two"}
+    result = await statecmd.run_state_import(config, stream=StringIO(json.dumps(doc)))
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "does not support atomic import" in captured.err
+
+    if fail:
+        assert result == 1
+        assert accepted == {"first": "cursor-one"}
+        assert captured.out == ""
+        assert "1 of 2" in captured.err
+        assert "synthetic private" not in captured.err
+    else:
+        assert result == 0
+        assert accepted == doc
+        assert "imported 2" in captured.out
+        assert captured.err == ""
