@@ -7,9 +7,11 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
 import pytest
+from structlog.testing import capture_logs
 
 from sf2loki.auth.jwt_auth import AuthError
 from sf2loki.model import CheckpointToken, LogEntry
+from sf2loki.sources import org_adapter
 from sf2loki.sources.org_adapter import OrgSource
 from sf2loki.state.org_view import OrgCheckpointView, org_prefix
 
@@ -94,18 +96,69 @@ async def test_checkpoint_only_entries_get_no_labels() -> None:
 
 
 async def test_sf_org_id_omitted_when_resolution_fails() -> None:
-    async def _boom() -> str:
-        raise RuntimeError("auth down")
+    calls = 0
 
+    async def _boom() -> str:
+        nonlocal calls
+        calls += 1
+        raise AuthError("userinfo endpoint HTTP 403: synthetic response detail")
+
+    keys = [f"pubsub:{i}" for i in range(50)]
     src = OrgSource(
-        _RecordingSource([_entry("pubsub:x")]),
+        _RecordingSource([_entry(key) for key in keys]),
         org="prod",
         environment="production",
         org_id_provider=_boom,
     )
-    entries = await _drain(src, _FakeStore())
-    assert "sf_org_id" not in entries[0].labels  # never crashes; label simply absent
-    assert entries[0].labels["org"] == "prod"
+    with capture_logs() as logs:
+        entries = await _drain(src, _FakeStore())
+
+    assert [entry.checkpoint for entry in entries] == [
+        CheckpointToken(key=f"org=prod:{key}", value="v1") for key in keys
+    ]
+    assert all(
+        entry.labels
+        == {"org": "prod", "environment": "production", "source": "pubsub", "event_type": "Login"}
+        for entry in entries
+    )
+    assert calls == 1
+    warnings = [event for event in logs if event["log_level"] == "warning"]
+    assert len(warnings) == 1
+    assert warnings[0]["org"] == "prod"
+    assert warnings[0]["source"] == "pubsub"
+    assert warnings[0]["error"] == "userinfo endpoint HTTP 403"
+
+
+async def test_org_id_recovers_after_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(org_adapter, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(org_adapter, "_ORG_ID_RETRY_INTERVAL", 10.0, raising=False)
+    attempts_at: list[float] = []
+
+    async def lookup() -> str:
+        attempts_at.append(now)
+        if len(attempts_at) == 1:
+            raise AuthError("userinfo endpoint HTTP 403")
+        return "00D-recovered"
+
+    src = OrgSource(
+        _RecordingSource([_entry(f"pubsub:{i}") for i in range(4)]),
+        org="prod",
+        environment="sandbox",
+        org_id_provider=lookup,
+    )
+    labels = []
+    with capture_logs() as logs:
+        async for entry in src.events(_FakeStore(), asyncio.Event()):
+            labels.append(entry.labels.get("sf_org_id"))
+            now += 5.0
+
+    assert labels == [None, None, "00D-recovered", "00D-recovered"]
+    assert attempts_at == [100.0, 110.0]
+    recoveries = [item for item in logs if item["log_level"] == "info"]
+    assert len(recoveries) == 1
+    assert recoveries[0]["org"] == "prod"
+    assert "recovered" in recoveries[0]["event"]
 
 
 async def test_name_is_inner_name_not_prefixed() -> None:
