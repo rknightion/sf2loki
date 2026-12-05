@@ -40,6 +40,42 @@ sink:
     return p
 
 
+@pytest.mark.parametrize(("provider", "key_field"), [("s3", "key"), ("gcs", "object_name")])
+def test_check_object_lease_reports_missing_extra_before_creating_clients(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    key_field: str,
+) -> None:
+    path = _valid_config(tmp_path)
+    with path.open("a") as stream:
+        stream.write(f"""
+state:
+  store: {provider}
+  {provider}:
+    bucket: state-fixture
+coordinate:
+  type: {provider}_lease
+  {provider}_lease:
+    bucket: lease-fixture
+    {key_field}: ha/leader.lease
+""")
+
+    def missing_spec(name: str) -> None:
+        if name == "gcloud.aio.storage":
+            msg = "No module named 'gcloud'"
+            raise ModuleNotFoundError(msg, name="gcloud")
+
+    monkeypatch.setattr(importlib.util, "find_spec", missing_spec)
+    client = Mock(side_effect=AssertionError("configuration check must not construct a client"))
+    monkeypatch.setattr("sf2loki.app.httpx.AsyncClient", client)
+
+    assert main(["--config", str(path), "--check"]) == 2
+    assert f"pip install 'sf2loki[{provider}]'" in capsys.readouterr().err
+    client.assert_not_called()
+
+
 def test_doctor_all_orgs_and_org_are_mutually_exclusive(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         main(["doctor", "--org", "example", "--all-orgs"])
