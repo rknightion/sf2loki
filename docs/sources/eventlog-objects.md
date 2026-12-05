@@ -147,6 +147,14 @@ The source sweeps the window before shipping, then buffers at most `max_catchup_
 of the oldest uncommitted rows to ship oldest-first. A later cycle refetches newer overflow.
 The cap does not limit the number of committed keys kept at the current watermark.
 
+Rows sharing a timestamp reuse checkpoint snapshots between advances. This keeps the total
+snapshot size in a poll proportional to the size of its timestamp groups, including any
+previously committed keys in the starting group. The first shipped row at a timestamp can
+advance the checkpoint, and a completed retained slice records its final boundary even when the
+last rows were filtered or sampled out. A snapshot covers no real rows later in the queue.
+A restart can replay rows shipped after the last committed snapshot. If a poll resumes a large
+boundary with few new rows, most of that poll's slice can be replayed before the final commit.
+
 On upgrade, an old Big Object checkpoint keeps its timestamp but cannot identify previously
 shipped rows from placeholder IDs. Rows still at the boundary can ship once again. The upgrade
 cannot recover missed rows older than the stored watermark. If needed, plan a separate backfill

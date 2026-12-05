@@ -1378,26 +1378,10 @@ async def test_asc_more_than_page_limit_ties_drains_completely(
     assert "r249" in final["ids"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("tie_count", "cap"), [(250, 0), (425, 75)])
-@respx.mock
-async def test_big_object_more_than_page_limit_ties_drains_completely(
-    tmp_path: Path, tie_count: int, cap: int
-) -> None:
-    """Fetch a crowded boundary before advancing, even when the buffer cuts through it."""
-    from sf2loki.salesforce.soql_client import SoqlClient
-
-    store = FileCheckpointStore(tmp_path / "state.json")
-    key = "eventlog_objects:LoginEvent"
-    await store.commit(key, "2026-06-30T08:00:00Z")
-    tie_ts = "2026-06-30T10:00:00.000+0000"
-    ids = [f"000-boundary-{i:04d}" for i in range(tie_count - 1)] + ["zzz-boundary"]
-    records = [
-        _big_object_row("newer", "2026-06-30T11:00:00.000+0000"),
-        *(_big_object_row(identifier, tie_ts) for identifier in reversed(ids)),
-        _big_object_row("older", "2026-06-30T09:00:00.000+0000"),
-    ]
+def _mock_big_object_query(records: list[dict[str, str]]) -> list[str]:
+    """Serve timestamp-sorted rows under the actual SOQL window and key bounds."""
     range_queries: list[str] = []
+    rows = [(to_soql_datetime_literal(row["EventDate"]), row) for row in records]
 
     def side_effect(request: httpx.Request) -> httpx.Response:
         query = request.url.params["q"]
@@ -1417,8 +1401,8 @@ async def test_big_object_more_than_page_limit_ties_drains_completely(
             ts, lo, hi = partition.groups()
             selected = [
                 r
-                for r in records
-                if to_soql_datetime_literal(r["EventDate"]) == ts
+                for row_ts, r in rows
+                if row_ts == ts
                 and (lo is None or lo <= r["EventIdentifier"])
                 and (hi is None or r["EventIdentifier"] <= hi)
             ]
@@ -1427,13 +1411,35 @@ async def test_big_object_more_than_page_limit_ties_drains_completely(
             assert window is not None
             since, op, upper = window.groups()
             selected = []
-            for row in records:
-                ts = to_soql_datetime_literal(row["EventDate"])
+            for ts, row in rows:
                 if ts >= since and (upper is None or ts < upper or (op == "<=" and ts == upper)):
                     selected.append(row)
         return httpx.Response(200, json={"records": selected[:200], "done": True})
 
     respx.get(_query_url()).mock(side_effect=side_effect)
+    return range_queries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tie_count", "cap"), [(250, 0), (425, 75)])
+@respx.mock
+async def test_big_object_more_than_page_limit_ties_drains_completely(
+    tmp_path: Path, tie_count: int, cap: int
+) -> None:
+    """Fetch a crowded boundary before advancing, even when the buffer cuts through it."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    await store.commit(key, "2026-06-30T08:00:00Z")
+    tie_ts = "2026-06-30T10:00:00.000+0000"
+    ids = [f"000-boundary-{i:04d}" for i in range(tie_count - 1)] + ["zzz-boundary"]
+    records = [
+        _big_object_row("newer", "2026-06-30T11:00:00.000+0000"),
+        *(_big_object_row(identifier, tie_ts) for identifier in reversed(ids)),
+        _big_object_row("older", "2026-06-30T09:00:00.000+0000"),
+    ]
+    range_queries = _mock_big_object_query(records)
     cfg = make_big_object_cfg()
     cfg.objects[0].max_catchup_records = cap
     emitted = []
@@ -1455,6 +1461,91 @@ async def test_big_object_more_than_page_limit_ties_drains_completely(
     assert emitted[0] == "older"
     assert emitted[-1] == "newer"
     assert sorted(emitted[1:-1]) == ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed_count", [0, 2048], ids=["fresh", "resumed"])
+@respx.mock
+async def test_big_object_large_tie_snapshot_bytes_are_linear(
+    tmp_path: Path, committed_count: int
+) -> None:
+    """Even with a large committed prefix, a cycle retains only linear snapshot bytes."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    key = "eventlog_objects:LoginEvent"
+    tie_ts = "2026-06-30T10:00:00.000+0000"
+    ids = [f"long-opaque-event-key-without-uuid-{i:04d}" for i in range(2301)]
+    committed = ids[:committed_count]
+    path = tmp_path / "state.json"
+    store = FileCheckpointStore(path)
+    await store.commit(key, json.dumps({"last_ts": tie_ts, "event_identifiers": committed}))
+    _mock_big_object_query([_big_object_row(identifier, tie_ts) for identifier in reversed(ids)])
+
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(make_big_object_cfg(), soql, sm_fields=[], poll_once=True)
+        entries = [e async for e in source.events(store, asyncio.Event())]
+        emitted = [json.loads(e.line)["EventIdentifier"] for e in entries]
+        assert sorted(emitted) == ids[committed_count:]
+
+        # Model a consumer holding the batch: repeated references cost only once,
+        # but rebuilding equal strings would still allocate a snapshot per entry.
+        snapshots = {id(e.checkpoint.value): e.checkpoint.value for e in entries}
+        final = entries[-1].checkpoint.value
+        assert sum(len(value.encode()) for value in snapshots.values()) <= 4 * len(final.encode())
+
+        # At each possible FIFO commit point, only the emitted prefix may be
+        # recorded. Previously committed keys may not be lost on a resumed tie.
+        seen = set(committed)
+        previous = None
+        recorded = set(committed)
+        for identifier, entry in zip(emitted, entries, strict=True):
+            seen.add(identifier)
+            value = entry.checkpoint.value
+            if value is not previous:
+                checkpoint = json.loads(value)
+                assert checkpoint["last_ts"] == tie_ts
+                advanced = set(checkpoint["event_identifiers"])
+                assert recorded <= advanced <= seen
+                recorded, previous = advanced, value
+        assert recorded == set(ids)
+
+        await store.commit(key, final)
+        store.close()
+        reopened = FileCheckpointStore(path)
+        assert [e async for e in source.events(reopened, asyncio.Event())] == []
+        reopened.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_big_object_filtered_tail_is_checkpointed(tmp_path: Path) -> None:
+    """A retained tie cut off by the cap can progress even when its tail is filtered."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    tie_ts = "2026-06-30T10:00:00.000+0000"
+    await store.commit(key, tie_ts)
+    _mock_big_object_query([_big_object_row(i, tie_ts) for i in ("next-cycle", "kept", "filtered")])
+    cfg = make_big_object_cfg()
+    cfg.objects[0].max_catchup_records = 2
+    cfg.transforms.append(TransformRule(action="drop_row", match={"EventIdentifier": "filtered"}))
+
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        entries = [e async for e in source.events(store, asyncio.Event())]
+        assert [
+            json.loads(e.line)["EventIdentifier"] for e in entries if not e.checkpoint_only
+        ] == ["kept"]
+        # The final FIFO token may cover the filtered row, but never overflow.
+        final = json.loads(entries[-1].checkpoint.value)
+        assert final["last_ts"] == tie_ts
+        assert set(final["event_identifiers"]) == {"kept", "filtered"}
+        await store.commit(key, entries[-1].checkpoint.value)
+        resumed = [e async for e in source.events(store, asyncio.Event())]
+        assert [json.loads(e.line)["EventIdentifier"] for e in resumed] == ["next-cycle"]
 
 
 @pytest.mark.asyncio

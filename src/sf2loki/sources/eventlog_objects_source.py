@@ -22,6 +22,8 @@ that instant before moving below it. If the sweep fails, no partial window is
 emitted. Otherwise the oldest uncommitted slice (at most ``max_catchup_records``,
 0 = unbounded) ships oldest-first. Newer overflow is picked up on a later poll;
 the cap is not a limit on the number of committed keys at one timestamp.
+Big Object entries share immutable cursor snapshots within a timestamp to
+bound serialization work; a crash between snapshots can replay a suffix.
 
 checkpoint_only advance (issue #64): when a cycle's cursor advances (rows were
 fetched and their ids entered the dedup window) but every row was dropped by a
@@ -41,7 +43,7 @@ import json
 import logging
 import random
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -292,12 +294,6 @@ class EventLogObjectsSource:
             if obj.big_object:
                 window = []  # Those keys were scoped to a watermark we no longer know.
 
-        # issue #64: track whether the cursor moves without anything actually
-        # being emitted (every row dropped/sampled out), so a checkpoint_only
-        # token can still durably commit the advance at cycle end.
-        initial_watermark, initial_window = watermark, list(window)
-        emitted_any = False
-
         if obj.big_object:
             try:
                 records = await self._drain_big_object(obj, watermark, set(window), stop)
@@ -330,17 +326,14 @@ class EventLogObjectsSource:
                 )
                 return
 
-            for record in records:
-                if stop.is_set():
-                    return
-                entry, watermark, window = self._emit_record(obj, key, record, watermark, window)
-                if entry is not None:
-                    emitted_any = True
-                    yield entry
+            for entry in self._big_object_entries(obj, key, records, watermark, window, stop):
+                yield entry
             self._consecutive_failures.pop(obj.name, None)
-            if not emitted_any and (watermark, window) != (initial_watermark, initial_window):
-                yield self._checkpoint_only_entry(key, watermark, window, big_object=True)
             return
+
+        # issue #64: a fully filtered/sampled ASC cycle needs a checkpoint-only token.
+        initial_watermark, initial_window = watermark, window
+        emitted_any = False
 
         # --- 2/3. Drain pages until a short page (or no progress) ---
         while True:
@@ -439,6 +432,51 @@ class EventLogObjectsSource:
         if not emitted_any and (watermark, window) != (initial_watermark, initial_window):
             yield self._checkpoint_only_entry(key, watermark, window)
 
+    def _big_object_entries(
+        self,
+        obj: EventLogObjectConfig,
+        key: str,
+        records: list[_BigObjectRow],
+        watermark: str,
+        window: list[str],
+        stop: asyncio.Event,
+    ) -> Iterator[LogEntry]:
+        """Emit forward-only snapshots of the processed prefix of each timestamp."""
+        timestamp = _watermark_datetime(watermark)
+        snapshot: CheckpointToken | None = None
+        # JSON key bytes are within a constant factor of this weight, even
+        # with escaping. Include the durable prefix: doubling just the new
+        # key count would copy a large resumed boundary at every checkpoint.
+        weight = sum(len(identifier) + 1 for identifier in window)
+        next_snapshot_at = 0
+        dirty = False
+        for index, row in enumerate(records):
+            if stop.is_set():
+                return
+            if row.timestamp != timestamp:
+                timestamp = row.timestamp
+                snapshot, window, weight = None, [], 0
+            watermark = _ts_of(row.record, obj.timestamp_field)
+            window.append(row.identifier)
+            weight += len(row.identifier) + 1
+            dirty = True
+            if not self._keep_record(obj, row.record, row.identifier):
+                continue
+            group_end = index + 1 == len(records) or records[index + 1].timestamp != timestamp
+            if snapshot is None or weight >= next_snapshot_at or group_end:
+                value = self._checkpoint_value(key, window, watermark, big_object=True)
+                snapshot = CheckpointToken(key=key, value=value)
+                next_snapshot_at = 2 * weight
+                dirty = False
+            # Only this entry and entries yielded earlier (or intentionally
+            # filtered/sampled) can be covered by the token.
+            yield self._build_entry(obj, row.record, timestamp, snapshot)
+
+        if dirty and not stop.is_set():
+            # The retained slice ended with filtered/sampled rows. Queue their
+            # advance behind the real entries, never ahead of them.
+            yield self._checkpoint_only_entry(key, watermark, window, big_object=True)
+
     def _emit_record(
         self,
         obj: EventLogObjectConfig,
@@ -447,57 +485,61 @@ class EventLogObjectsSource:
         watermark: str,
         window: list[str],
     ) -> tuple[LogEntry | None, str, list[str]]:
-        """Advance the cursor from *record* and build its LogEntry (or None if dropped).
-
-        Advance from the original record before transforms or sampling. The ASC
-        path keeps the Id tail. The Big Object path needs every EventIdentifier
-        at the current watermark, since its next query includes the whole boundary.
-        """
+        """Advance the ASC cursor from the original record before shaping."""
         ts_field_val = _ts_of(record, obj.timestamp_field)
         timestamp = _watermark_datetime(ts_field_val)
-        if obj.big_object:
-            record_id = _event_identifier_of(record)  # Already validated during the drain.
-            if timestamp != _watermark_datetime(watermark):
-                window = []
-            window.append(record_id)
-        else:
-            record_id = _id_of(record)
-            if record_id:
-                window = [*window, record_id][-_MAX_CARRIED_IDS:]
+        record_id = _id_of(record)
+        if record_id:
+            window = [*window, record_id][-_MAX_CARRIED_IDS:]
         if timestamp is not None:
             watermark = ts_field_val
 
-        if self._transforms.apply(record) is None:
+        if not self._keep_record(obj, record, record_id):
             return None, watermark, window
+        checkpoint = CheckpointToken(key=key, value=self._checkpoint_value(key, window, watermark))
+        entry = self._build_entry(
+            obj, record, timestamp or _watermark_datetime(watermark), checkpoint
+        )
+        return entry, watermark, window
+
+    def _keep_record(
+        self, obj: EventLogObjectConfig, record: dict[str, object], record_id: str
+    ) -> bool:
+        """Apply transforms in place, then decide whether to sample out the row."""
+        if self._transforms.apply(record) is None:
+            return False
         if obj.sample < 1.0 and not should_keep(
             record_id or json.dumps(record, sort_keys=True, default=str), obj.sample
         ):
             self._metrics.entries_sampled_out.labels(
                 source="eventlog_objects", event_type=obj.name
             ).inc()
-            return None, watermark, window
+            return False
+        return True
 
+    def _build_entry(
+        self,
+        obj: EventLogObjectConfig,
+        record: dict[str, object],
+        fallback: datetime | None,
+        checkpoint: CheckpointToken,
+    ) -> LogEntry:
         ts, used_fallback = extract_timestamp_checked(
             record,
             field_names=(obj.timestamp_field, "EventDate", "CreatedDate"),
-            fallback=_watermark_datetime(watermark),
+            fallback=fallback,
         )
         if used_fallback:
             self._metrics.timestamp_fallbacks.labels(source="eventlog_objects").inc()
         line, sm = route_fields(record, self._sm_fields)
 
-        labels: dict[str, str] = {"source": "eventlog_objects", "event_type": obj.name}
-        checkpoint = CheckpointToken(
-            key=key, value=self._checkpoint_value(key, window, watermark, big_object=obj.big_object)
-        )
-        entry = LogEntry(
+        return LogEntry(
             timestamp=ts,
-            labels=labels,
+            labels={"source": "eventlog_objects", "event_type": obj.name},
             line=line,
             structured_metadata=sm,
             checkpoint=checkpoint,
         )
-        return entry, watermark, window
 
     def _checkpoint_value(
         self, key: str, window: list[str], watermark: str, *, big_object: bool = False
@@ -522,13 +564,7 @@ class EventLogObjectsSource:
     def _checkpoint_only_entry(
         self, key: str, watermark: str, window: list[str], *, big_object: bool = False
     ) -> LogEntry:
-        """A checkpoint_only LogEntry so a fully-filtered/sampled cycle still
-        durably advances the stored watermark (issue #64; mirrors
-        ``pubsub_source._keepalive_entry``): the cursor moved (rows were
-        dropped/sampled, each still entering the id-dedup window) but nothing
-        was emitted, so without this token the next cycle would deterministically
-        re-fetch and re-drop the identical window forever.
-        """
+        """Advance a filtered/sampled tail through the FIFO queue without a log line."""
         value = self._checkpoint_value(key, window, watermark, big_object=big_object)
         return LogEntry(
             timestamp=datetime.now(UTC),
@@ -563,7 +599,7 @@ class EventLogObjectsSource:
         watermark: str,
         seen: set[str],
         stop: asyncio.Event,
-    ) -> list[dict[str, object]]:
+    ) -> list[_BigObjectRow]:
         """Sweep newest-first, then emit the oldest uncommitted slice first.
 
         Never return a partial sweep on shutdown or a failed query: its newer
@@ -621,7 +657,7 @@ class EventLogObjectsSource:
                         boundary_keys.add(row.identifier)
         if stop.is_set():
             return []
-        return [r.record for r in sorted(collected.values(), key=lambda r: r.timestamp)]
+        return sorted(collected.values(), key=lambda r: r.timestamp)
 
     async def _query_big_object_page(
         self, obj: EventLogObjectConfig, where: str
