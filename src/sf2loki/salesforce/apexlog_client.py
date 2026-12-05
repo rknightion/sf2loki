@@ -29,6 +29,8 @@ from sf2loki.salesforce.soql_client import (
     SoqlClient,
     SoqlError,
     SoqlThrottledError,
+    escape_soql_string,
+    is_salesforce_id,
     to_soql_datetime_literal,
 )
 
@@ -123,11 +125,15 @@ class ApexLogClient:
         that a full page doesn't exceed. ``ORDER BY StartTime ASC, Id ASC`` makes
         the (StartTime, Id) pair a total order so repeated calls with an
         advancing since_id always make forward progress within a tied StartTime.
+        A non-empty *since_id* that is not a Salesforce Id raises :class:`ApexLogError`.
         """
         ts_literal = to_soql_datetime_literal(since)
         if since_id:
+            if not is_salesforce_id(since_id):
+                raise ApexLogError("ApexLog listing: invalid Id cursor")
+            escaped_id = escape_soql_string(since_id)
             where = [
-                f"(StartTime > {ts_literal} OR (StartTime = {ts_literal} AND Id > '{since_id}'))"
+                f"(StartTime > {ts_literal} OR (StartTime = {ts_literal} AND Id > '{escaped_id}'))"
             ]
         else:
             where = [f"StartTime >= {ts_literal}"]

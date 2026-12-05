@@ -51,6 +51,7 @@ from sf2loki.salesforce.apexlog_client import (
     ApexLogMeta,
     ApexLogThrottledError,
 )
+from sf2loki.salesforce.soql_client import is_salesforce_id
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
@@ -183,13 +184,23 @@ class ApexLogSource:
         # current watermark, so the listing query resumes exactly after it
         # instead of re-fetching the whole StartTime bucket every cycle.
         since_id = window[-1] if window else ""
+        replay_boundary = bool(window) and not is_salesforce_id(since_id)
+        if replay_boundary:
+            _log.warning("apexlog: invalid stored Id cursor; replaying from the timestamp boundary")
+            window.pop()
+            since_id = ""
+        # A page of known rows can move the query cursor during replay, but it
+        # must not change the checkpoint attached to an emitted entry.
+        replay_after: tuple[str, str] | None = None
+        replayed_ids: set[str] = set()
         emitted_any = False
         any_progress = False
 
         while True:
+            query_ts, query_id = replay_after or (watermark, since_id)
             try:
                 page = await self._client.list_logs(
-                    since=watermark, users=self._cfg.users, page_size=_PAGE_LIMIT, since_id=since_id
+                    since=query_ts, users=self._cfg.users, page_size=_PAGE_LIMIT, since_id=query_id
                 )
             except ApexLogThrottledError as exc:
                 self._metrics.soql_poll_errors.labels(source="apexlog", object="apexlog").inc()
@@ -215,6 +226,24 @@ class ApexLogSource:
             new_logs = [m for m in page if m.id and m.id not in seen]
             if not new_logs:
                 if len(page) >= _PAGE_LIMIT:
+                    if replay_boundary and not stop.is_set():
+                        # The inclusive replay can start with a whole page of
+                        # already committed rows. Page over them without emitting.
+                        tail = page[-1]
+                        tail_ts = _watermark_datetime(tail.start_time)
+                        query_dt = _watermark_datetime(query_ts)
+                        if (
+                            is_salesforce_id(tail.id)
+                            and tail_ts is not None
+                            and query_dt is not None
+                            and tail_ts >= query_dt
+                            and tail.id != query_id
+                            and tail.id not in replayed_ids
+                            and all(m.id in seen for m in page)
+                        ):
+                            replayed_ids.add(tail.id)
+                            replay_after = (tail.start_time, tail.id)
+                            continue
                     # With the (StartTime, Id) cursor in place this should not
                     # happen in normal operation — it means the tiebreak isn't
                     # making forward progress (a backend/logic bug), which is
@@ -240,6 +269,7 @@ class ApexLogSource:
                         )
                 break
 
+            replay_after = None
             self._consecutive_stalls = 0
             any_progress = True
 
