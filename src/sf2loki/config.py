@@ -1,8 +1,8 @@
 """Configuration: pydantic models loaded from YAML and/or env, with file-injected secrets.
 
 Precedence (highest first): environment (``SF2LOKI_*`` with ``__`` nesting) >
-YAML file > model defaults. Secrets come from ``*_file`` paths or inline; a
-missing/unreadable secret file is fatal at load time (no silent blanks).
+YAML file > model defaults. A nonblank inline secret takes precedence over its
+``*_file`` path. Otherwise, a configured secret file must be readable and nonblank.
 """
 
 from __future__ import annotations
@@ -427,7 +427,17 @@ class EventLogObjectConfig(StrictModel):
     )
     lookback: Duration = Field(
         default=timedelta(hours=1),
-        description="Initial window to fetch on first run (no checkpoint).",
+        description="Initial history to fetch without a checkpoint, measured back from the cutoff.",
+    )
+    settle_window: Duration = Field(
+        default=timedelta(0),
+        ge=timedelta(0),
+        description=(
+            "Poll only timestamps strictly before local UTC now minus this duration. "
+            "Adds ingest delay to reduce the risk of missing late-visible rows. "
+            "Defaults to 5m for big_object: true and 0 for standard and custom objects. "
+            "Set explicitly to 0 to disable."
+        ),
     )
     sample: SampleRate = Field(
         default=1.0,
@@ -460,6 +470,12 @@ class EventLogObjectConfig(StrictModel):
             "ASC path (streamed page-by-page, already bounded)."
         ),
     )
+
+    @model_validator(mode="after")
+    def _default_big_object_settle_window(self) -> EventLogObjectConfig:
+        if self.big_object and "settle_window" not in self.model_fields_set:
+            self.settle_window = timedelta(minutes=5)
+        return self
 
 
 class EventLogObjectsConfig(StrictModel):
@@ -1478,12 +1494,12 @@ def as_single_org_view(cfg: Config, org: OrgConfig) -> Config:
 def _resolve_secret_file(
     file: Path | None, existing: SecretStr | None, what: str
 ) -> SecretStr | None:
-    if existing is not None:
+    if existing is not None and existing.get_secret_value().strip():
         return existing
     if file is None:
         return None
     try:
-        return SecretStr(file.read_text().strip())
+        value = file.read_text().strip()
     except PermissionError as exc:
         raise ConfigError(
             f"cannot read {what} from {file}: permission denied. The service runs "
@@ -1494,6 +1510,9 @@ def _resolve_secret_file(
         ) from exc
     except OSError as exc:
         raise ConfigError(f"cannot read {what} from {file}: {exc}") from exc
+    if not value:
+        raise ConfigError(f"{what} file {file} is empty or contains only whitespace")
+    return SecretStr(value)
 
 
 def _resolve_salesforce_secrets(sf: SalesforceConfig, *, where: str = "") -> None:

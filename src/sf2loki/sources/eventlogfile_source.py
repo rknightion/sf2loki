@@ -133,6 +133,36 @@ def _parse_created(created_date: str) -> datetime | None:
     return None
 
 
+def _is_valid_watermark(value: str) -> bool:
+    # Match the parser used by to_soql_datetime_literal, including the UTC
+    # conversion for offset timestamps near datetime's representable bounds.
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
+        if dt.tzinfo is not None:
+            dt.astimezone(UTC)
+    except ValueError, OverflowError:
+        return False
+    return True
+
+
+def _parse_checkpoint(raw: str) -> tuple[str, dict[str, object]] | None:
+    """Validate the shared watermark; callers decode their own id window.
+
+    Keep the original timestamp spelling for CreatedDate boundary comparisons.
+    A bare timestamp (e.g. from ``state set``) carries no ids.
+    """
+    try:
+        parsed = json.loads(raw)
+    except ValueError, RecursionError:
+        return (raw, {}) if _is_valid_watermark(raw) else None
+    if not isinstance(parsed, dict):
+        return None
+    since = parsed.get("last_created")
+    if not isinstance(since, str) or not _is_valid_watermark(since):
+        return None
+    return since, parsed
+
+
 def _parse_carried_ids(raw_ids: object) -> list[_CarriedId]:
     """Decode the checkpoint "ids" window, accepting both formats.
 
@@ -517,13 +547,19 @@ class EventLogFileSource:
         default_since = (now - self._cfg.lookback).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         raw = await state.load(key)
-        if raw is None:
-            since = default_since
-            ids: list[_CarriedId] = []
-        else:
-            parsed: dict[str, object] = json.loads(raw)
-            since = str(parsed.get("last_created") or default_since)
-            ids = _parse_carried_ids(parsed.get("ids", []))
+        checkpoint = _parse_checkpoint(raw) if raw is not None else None
+        since = default_since
+        ids: list[_CarriedId] = []
+        if checkpoint is not None:
+            since, parsed = checkpoint
+            ids = _parse_carried_ids(parsed.get("ids"))
+        elif raw is not None:
+            _log.warning(
+                "eventlogfile: invalid checkpoint %s; using the configured lookback "
+                "without carried ids. If this repeats, inspect the key with state show",
+                key,
+            )
+            self._metrics.soql_poll_errors.labels(source="eventlogfile", object=event_type).inc()
 
         # "current" is the carried checkpoint in effect BEFORE the next file is
         # processed; it starts as the pre-cycle checkpoint loaded above.

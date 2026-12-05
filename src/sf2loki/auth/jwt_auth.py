@@ -77,6 +77,7 @@ class TokenProvider:
         self._cached: AccessToken | None = None
         self._org_id_cached: str | None = None
         self._lock: asyncio.Lock = asyncio.Lock()
+        self._rejected_during_mint: str | None = None
         self._metrics = metrics if metrics is not None else Metrics()
 
     # ------------------------------------------------------------------
@@ -100,8 +101,16 @@ class TokenProvider:
             cached = self._cached
             if self._is_valid(cached):
                 return cached
-            self._cached = await self._mint_token()
-        return self._cached
+            try:
+                minted = await self._mint_token()
+                # A refresh can reissue the same bearer value. Do not put it
+                # back if a caller saw it rejected while the mint was pending.
+                if minted.value == self._rejected_during_mint:
+                    raise AuthError("token endpoint reissued a rejected access token")
+                self._cached = minted
+                return minted
+            finally:
+                self._rejected_during_mint = None
 
     async def org_id(self) -> str:
         """Return the Salesforce organisation ID.
@@ -147,8 +156,18 @@ class TokenProvider:
         # Defensive fallback if the retry iterator ends without a result.
         raise AuthError("userinfo fetch failed unexpectedly")  # pragma: no cover
 
-    def invalidate(self) -> None:
-        """Clear the cached token (call when a downstream caller receives a 401)."""
+    def invalidate(self, failed: AccessToken | None = None) -> None:
+        """Clear the cache if it still holds the rejected bearer value.
+
+        Pass the token sent with the failed request. Without it, clear the
+        cache unconditionally. A different cached token may still be rejected
+        on retry; this does not change the caller's retry budget.
+        """
+        if failed is not None:
+            if self._cached is None or self._cached.value != failed.value:
+                return
+            if self._lock.locked():
+                self._rejected_during_mint = failed.value
         self._cached = None
 
     def has_token(self) -> bool:

@@ -39,7 +39,7 @@ class FakeTokenProvider:
             expires_at=datetime.now(UTC) + timedelta(hours=1),
         )
 
-    def invalidate(self) -> None:
+    def invalidate(self, failed: AccessToken | None = None) -> None:
         self.invalidated = True
 
 

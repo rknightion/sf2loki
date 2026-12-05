@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from typing import Self
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -18,6 +20,7 @@ from sf2loki.auth.jwt_auth import AccessToken
 from sf2loki.config import EventLogObjectConfig, EventLogObjectsConfig, SalesforceConfig
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.soql_client import to_soql_datetime_literal
+from sf2loki.sources import eventlog_objects_source
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.state.file_store import FileCheckpointStore
 
@@ -75,6 +78,15 @@ def make_elo_cfg(
 
 def _query_url(instance: str = "https://x.my.salesforce.com", version: str = "60.0") -> str:
     return f"{instance}/services/data/v{version}/query"
+
+
+def _mock_utc_clock(monkeypatch: pytest.MonkeyPatch, read_now: Callable[[], datetime]) -> None:
+    class ClockDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(read_now().timestamp(), tz)
+
+    monkeypatch.setattr(eventlog_objects_source, "datetime", ClockDatetime)
 
 
 # ---------------------------------------------------------------------------
@@ -1331,6 +1343,97 @@ async def test_big_object_drain_aborts_on_stop_without_committing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("seconds", [0, 3], ids=["disabled", "settled"])
+@respx.mock
+async def test_asc_settle_window_captures_late_rows_across_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, seconds: int
+) -> None:
+    """Previous timestamps and smaller IDs at the same timestamp can become visible later."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    now = datetime(2026, 6, 30, 10, 0, 4, 123900, tzinfo=UTC)
+    _mock_utc_clock(monkeypatch, lambda: now)
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    floor = "2026-06-30T09:59:59.000Z"
+    await store.commit(key, floor)
+    tie_ts = "2026-06-30T10:00:01.123Z"
+    next_cutoff = "2026-06-30T10:00:02.123Z"
+    rows = [
+        {"Id": "older", "EventDate": "2026-06-30T10:00:00.999Z"},
+        *({"Id": f"tie{i:03d}", "EventDate": tie_ts} for i in range(201)),
+    ]
+    at_next_cutoff = {"Id": "newer", "EventDate": next_cutoff}
+    visible = rows[-1:]
+    queries: list[str] = []
+
+    def query_page(request: httpx.Request) -> httpx.Response:
+        nonlocal now
+        query = request.url.params["q"]
+        queries.append(query)
+        if len(queries) == 2:
+            # The first query in cycle two takes time. Its follow-up must use
+            # the cycle's original cutoff, not admit the newly settled row.
+            now += timedelta(seconds=1)
+        since = re.search(r"EventDate >=? (\S+)", query)
+        assert since is not None
+        last_id = re.search(r"Id > '([^']+)'", query)
+        bound = re.search(r"EventDate (<|<=) (\S+)", query)
+        selected = [
+            row
+            for row in visible
+            if (row["EventDate"], row["Id"]) > (since[1], last_id[1] if last_id else "")
+            and (
+                bound is None
+                or row["EventDate"] < bound[2]
+                or (bound[1] == "<=" and row["EventDate"] == bound[2])
+            )
+        ]
+        return httpx.Response(200, json={"records": selected[:200], "done": True})
+
+    respx.get(_query_url()).mock(side_effect=query_page)
+    cfg = make_elo_cfg()
+    # Trusted override keeps this runtime regression runnable on the test-only
+    # head, before the user-facing setting is added to the config schema.
+    cfg.objects[0] = cfg.objects[0].model_copy(update={"settle_window": timedelta(seconds=seconds)})
+    metrics = Metrics()
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], metrics=metrics, poll_once=True)
+        first = [e async for e in source.events(store, asyncio.Event())]
+        if seconds:
+            assert first == []  # The only visible row is exactly at the exclusive cutoff.
+            assert await store.load(key) == floor
+            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+            assert metrics.registry.get_sample_value(
+                "sf2loki_watermark_stalls_total",
+                {"source": "eventlog_objects", "object": "LoginEvent"},
+            ) in (None, 0.0)
+        else:
+            assert [json.loads(e.line) for e in first] == rows[-1:]
+            await store.commit(key, first[-1].checkpoint.value)
+
+        now += timedelta(seconds=1)
+        visible = [*rows, at_next_cutoff]
+        second = [e async for e in source.events(store, asyncio.Event())]
+
+    if seconds:
+        assert [json.loads(e.line) for e in second] == rows
+        assert len(queries) == 3
+        assert f" AND EventDate < {tie_ts} " in queries[0]
+        assert all(f" AND EventDate < {next_cutoff} " in q for q in queries[1:])
+    else:
+        assert [json.loads(e.line) for e in second] == [at_next_cutoff]
+        order = "ORDER BY EventDate ASC, Id ASC LIMIT 200"
+        first_where = f"EventDate >= {floor}"
+        second_where = f"(EventDate > {tie_ts} OR (EventDate = {tie_ts} AND Id > 'tie200'))"
+        assert queries == [
+            f"SELECT FIELDS(ALL) FROM LoginEvent WHERE {where} {order}"
+            for where in (first_where, second_where)
+        ]
+
+
+@pytest.mark.asyncio
 @respx.mock
 async def test_asc_more_than_page_limit_ties_drains_completely(
     tmp_path: pytest.TempPathFactory,
@@ -1418,6 +1521,73 @@ def _mock_big_object_query(records: list[dict[str, str]]) -> list[str]:
 
     respx.get(_query_url()).mock(side_effect=side_effect)
     return range_queries
+
+
+def test_settle_window_defaults_for_big_objects_only_and_honours_explicit_zero() -> None:
+    standard = EventLogObjectConfig(name="LoginHistory")
+    big = EventLogObjectConfig(name="LoginEvent", big_object=True)
+    explicit = EventLogObjectConfig.model_validate(
+        {"name": "LoginEvent", "big_object": True, "settle_window": 0}
+    )
+    assert (
+        standard.model_dump()["settle_window"]
+        == explicit.model_dump()["settle_window"]
+        == timedelta(0)
+    )
+    assert big.model_dump()["settle_window"] == timedelta(minutes=5)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_big_object_settle_window_bounds_first_page_and_drains_ties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A short lookback must not roll past a deferred boundary before the first commit."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    now = datetime(2026, 6, 30, 10, 5, 0, 123900, tzinfo=UTC)
+    _mock_utc_clock(monkeypatch, lambda: now)
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    tie_ts = "2026-06-30T10:00:00.123Z"
+    later_cutoff = "2026-06-30T10:00:01.123Z"
+    ids = [f"tie{i:03d}" for i in range(201)]
+    ranges = _mock_big_object_query(
+        [
+            _big_object_row("fresh", "2026-06-30T10:05:00.123Z"),
+            _big_object_row("deferred", later_cutoff),
+            _big_object_row("between", "2026-06-30T10:00:00.124Z"),
+            *(_big_object_row(identifier, tie_ts) for identifier in reversed(ids)),
+        ]
+    )
+    cfg = make_big_object_cfg(lookback=timedelta(milliseconds=100))
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        assert [e async for e in source.events(store, asyncio.Event())] == []
+        assert await store.load(key) is None
+        assert len(respx.calls) == 1
+        first_query = respx.calls.last.request.url.params["q"]
+        assert f"EventDate >= 2026-06-30T10:00:00.023Z AND EventDate < {tie_ts} " in first_query
+
+        now += timedelta(seconds=1)
+        second = [e async for e in source.events(store, asyncio.Event())]
+        emitted = [json.loads(e.line)["EventIdentifier"] for e in second]
+        assert emitted[-1] == "between"
+        assert sorted(emitted[:-1]) == ids
+        assert ranges
+        second_queries = [call.request.url.params["q"] for call in respx.calls][1:]
+        assert (
+            f"EventDate >= 2026-06-30T10:00:00.023Z AND EventDate < {later_cutoff} "
+            in second_queries[0]
+        )
+        assert any(f" AND EventDate <= {tie_ts} " in q for q in second_queries)
+        assert any(f" AND EventDate < {tie_ts} " in q for q in second_queries)
+        await store.commit(key, second[-1].checkpoint.value)
+
+        now += timedelta(seconds=1)
+        third = [e async for e in source.events(store, asyncio.Event())]
+        assert [json.loads(e.line)["EventIdentifier"] for e in third] == ["deferred"]
 
 
 @pytest.mark.asyncio

@@ -95,7 +95,8 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
 #           - name: ""  # The event object API name to poll (e.g. LoginEvent). (required)
 #             timestamp_field: EventDate  # The field used as the per-row event time for polling/checkpointing.
 #             poll_interval: 5m  # How often to poll this object.
-#             lookback: 1h  # Initial window to fetch on first run (no checkpoint).
+#             lookback: 1h  # Initial history to fetch without a checkpoint, measured back from the cutoff.
+#             settle_window: 0s  # Poll only timestamps strictly before local UTC now minus this duration. Adds ingest delay to reduce the risk of missing late-visible rows. Defaults to 5m for big_object: true and 0 for standard and custom objects. Set explicitly to 0 to disable.
 #             sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic by record Id hash (replay-stable). 1.0 keeps everything.
 #             big_object: false  # Set true for Salesforce Big Objects (the stored RTEM event family: LoginEvent, ApiEvent, FileEventStore, *EventStore, ...). Big Objects reject ORDER BY ASC, so the source drains them newest-first (ORDER BY timestamp_field DESC) with a ratcheting upper bound and re-sorts each cycle's window ascending before emitting. Leave false for standard and custom objects (LoginHistory, MyAudit__c), which use the ASC path.
 #             max_catchup_records: 200000  # Cap on records collected into memory per big_object DESC drain cycle. The drain buffers a cycle's window in memory to re-sort it ascending; a post-outage catch-up over a large gap would otherwise be unbounded and can OOM. When the cap is hit the drain emits that (internally sorted) segment and ratchets its upper bound down so catch-up proceeds in bounded chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the ASC path (streamed page-by-page, already bounded).
@@ -230,7 +231,8 @@ sources:  # Single-org event source selection and settings. Ignored (and rejecte
       - name: ""  # The event object API name to poll (e.g. LoginEvent). (required)
         timestamp_field: EventDate  # The field used as the per-row event time for polling/checkpointing.
         poll_interval: 5m  # How often to poll this object.
-        lookback: 1h  # Initial window to fetch on first run (no checkpoint).
+        lookback: 1h  # Initial history to fetch without a checkpoint, measured back from the cutoff.
+        settle_window: 0s  # Poll only timestamps strictly before local UTC now minus this duration. Adds ingest delay to reduce the risk of missing late-visible rows. Defaults to 5m for big_object: true and 0 for standard and custom objects. Set explicitly to 0 to disable.
         sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic by record Id hash (replay-stable). 1.0 keeps everything.
         big_object: false  # Set true for Salesforce Big Objects (the stored RTEM event family: LoginEvent, ApiEvent, FileEventStore, *EventStore, ...). Big Objects reject ORDER BY ASC, so the source drains them newest-first (ORDER BY timestamp_field DESC) with a ratcheting upper bound and re-sorts each cycle's window ascending before emitting. Leave false for standard and custom objects (LoginHistory, MyAudit__c), which use the ASC path.
         max_catchup_records: 200000  # Cap on records collected into memory per big_object DESC drain cycle. The drain buffers a cycle's window in memory to re-sort it ascending; a post-outage catch-up over a large gap would otherwise be unbounded and can OOM. When the cap is hit the drain emits that (internally sorted) segment and ratchets its upper bound down so catch-up proceeds in bounded chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the ASC path (streamed page-by-page, already bounded).
