@@ -841,6 +841,9 @@ class PubSubSource:
             key=f"pubsub:{topic}",
             value=base64.b64encode(ev.replay_id).decode("ascii"),
         )
+        if "replay_id" in self._sm_fields:
+            # The envelope wins in metadata only; the transformed JSON is unchanged.
+            sm["replay_id"] = checkpoint.value
         return LogEntry(
             timestamp=timestamp,
             labels=labels,
