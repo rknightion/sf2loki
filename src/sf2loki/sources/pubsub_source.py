@@ -15,7 +15,7 @@ import random
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import grpc
 import grpc.aio
@@ -85,7 +85,9 @@ async def _receive_until_stop(
     stream: AsyncIterator[DecodedEvent | KeepaliveEvent], stop: asyncio.Event
 ) -> AsyncGenerator[DecodedEvent | KeepaliveEvent]:
     """Interrupt only the receive, not downstream work on an event already received."""
-    waiters: set[asyncio.Future[object]] = {asyncio.create_task(stop.wait())}
+    waiters: set[asyncio.Future[Literal[True]] | asyncio.Future[DecodedEvent | KeepaliveEvent]] = {
+        asyncio.create_task(stop.wait())
+    }
     try:
         while not stop.is_set():
             receive = asyncio.ensure_future(anext(stream))
