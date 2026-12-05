@@ -58,7 +58,7 @@ from sf2loki.config import (
 )
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
-from sf2loki.obs.metrics import Metrics
+from sf2loki.obs.metrics import Metrics, record_entries_dropped
 from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileClient,
     EventLogFileError,
@@ -93,11 +93,6 @@ _MAX_CONSECUTIVE_PUSH_FAILURES = 10
 # Guard thresholds (module docstring / issue #23).
 _RETENTION_WARN_AGE = timedelta(days=30)
 _LOKI_OOO_WARN_AGE = timedelta(days=7)
-
-# Reasons LokiSink's internal 400/413 split-and-drop path (sinks/loki/sink.py)
-# tags dropped entries with; summed at the end of the run for the "rows
-# dropped" summary stat (see _dropped_from_metrics).
-_DROP_REASONS: tuple[str, ...] = ("bad_request", "oversized_413")
 
 
 def parse_backfill_date(value: str) -> datetime:
@@ -202,21 +197,12 @@ class _TypeCursor:
 
 
 def _dropped_from_metrics(metrics: Metrics) -> int:
-    """Sum LokiSink's per-entry drop counter across the reasons it can tag.
+    """Sum all drop series from this run's private metrics instance.
 
-    LokiSink drops entries internally (400/413 split-and-drop, see
-    sinks/loki/sink.py) without always propagating an exception to the
-    caller, so the accurate total lives in the shared metrics counter rather
-    than anything this module can tally from return values alone.
+    LokiSink counts rejected entries during a split without raising to the
+    caller. Its counts and backfill's own counts go to the same instrument.
     """
-    total = 0.0
-    for reason in _DROP_REASONS:
-        value = metrics.registry.get_sample_value(
-            "sf2loki_loki_entries_dropped_total", {"reason": reason}
-        )
-        if value is not None:
-            total += value
-    return int(total)
+    return int(metrics.registry.sum_samples("sf2loki_loki_entries_dropped_total"))
 
 
 def _warn_retention(since: datetime, ingest_timestamps: bool) -> None:
@@ -348,7 +334,7 @@ async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bo
             backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
             continue
         except PermanentSinkError as exc:
-            metrics.loki_entries_dropped.labels(reason=exc.reason).inc(len(batch.entries))
+            record_entries_dropped(metrics, batch.entries, exc.reason)
             log.error(
                 "backfill: dropping undeliverable batch",
                 entries=len(batch.entries),

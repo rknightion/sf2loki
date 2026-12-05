@@ -48,7 +48,7 @@ from sf2loki.obs.logging import (
     redact_url_userinfo,
     url_userinfo_warnings,
 )
-from sf2loki.obs.metrics import Metrics
+from sf2loki.obs.metrics import Metrics, record_entries_dropped
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.apexlog_source import ApexLogSource
@@ -452,7 +452,7 @@ class Pipeline:
             admitted = await self._governor.admit(lines, bytes_, stop)
             if not admitted:
                 # Deliberate drop: advance only keys without an earlier gap.
-                self._metrics.loki_entries_dropped.labels(reason="budget").inc(len(real))
+                record_entries_dropped(self._metrics, real, "budget")
                 log.warning("dropping over-budget batch", entries=len(real), bytes=bytes_)
                 await self._commit(lane, all_entries)
                 return
@@ -489,7 +489,7 @@ class Pipeline:
                 # gap. A permanent error is not a stuck sink: clear the
                 # continuous-failure mark so readiness doesn't degrade for it.
                 lane.failing_since = None
-                self._metrics.loki_entries_dropped.labels(reason=exc.reason).inc(len(batch.entries))
+                record_entries_dropped(self._metrics, batch.entries, exc.reason)
                 log.error(
                     "dropping undeliverable batch",
                     entries=len(batch.entries),

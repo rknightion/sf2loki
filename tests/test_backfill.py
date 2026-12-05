@@ -33,6 +33,7 @@ from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.cli import main
 from sf2loki.config import Config
 from sf2loki.model import Batch
+from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileClient,
     EventLogFileError,
@@ -1107,6 +1108,77 @@ async def test_permanent_sink_error_counts_rows_dropped_and_continues(
     out = capsys.readouterr().out
     assert "rows_dropped=1" in out
     assert "rows_pushed=0" in out
+
+
+@respx.mock
+async def test_backfill_sums_drops_across_event_types_after_split_retry(
+    tmp_path,
+    private_key_pem: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(backfill_module, "_RETRY_BACKOFF_BASE", 0.0)
+    metrics = Metrics()
+    monkeypatch.setattr(backfill_module, "Metrics", lambda: metrics)
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    _mock_token()
+    _mock_list_files(
+        {"Login": [_file("f1", "Login", _created(1))], "API": [_file("f2", "API", _created(1))]}
+    )
+    _mock_downloads(
+        {
+            "f1": _csv([(_ts(1), "reject-login"), (_ts(0.9), "accept-login")]),
+            "f2": _csv([(_ts(1), "reject-api")]),
+        }
+    )
+    retried = False
+    delivered: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal retried
+        rows = [json.loads(value[1])["ROW"] for value in _all_values([json.loads(request.content)])]
+        if "reject-login" in rows:
+            return httpx.Response(400)
+        if "reject-api" in rows:
+            return httpx.Response(413)
+        # Retryable at the caller: the already-isolated Login row will replay too.
+        if not retried:
+            retried = True
+            return httpx.Response(401)
+        delivered.extend(rows)
+        return httpx.Response(204)
+
+    respx.post(LOKI_URL).mock(side_effect=respond)
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=["Login", "API"],
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+        org_name="example-org",
+    )
+
+    assert code == 0
+    assert delivered == ["accept-login"]
+    summary = re.search(r"\brows_pushed=(\d+) rows_dropped=(\d+)\b", capsys.readouterr().out)
+    assert summary is not None
+    assert summary.groups() == ("1", "2")
+    name = "sf2loki_loki_entries_dropped_total"
+    for event_type, reason in (("Login", "bad_request"), ("API", "oversized_413")):
+        assert (
+            metrics.registry.get_sample_value(
+                name,
+                {
+                    "source": "eventlogfile",
+                    "event_type": event_type,
+                    "reason": reason,
+                    "org": "example-org",
+                },
+            )
+            == 1.0
+        )
 
 
 # ---------------------------------------------------------------------------

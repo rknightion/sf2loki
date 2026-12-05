@@ -17,9 +17,9 @@ import httpx
 import tenacity
 
 from sf2loki.config import LokiConfig
-from sf2loki.model import Batch
+from sf2loki.model import Batch, LogEntry
 from sf2loki.obs.logging import get_logger
-from sf2loki.obs.metrics import Metrics
+from sf2loki.obs.metrics import Metrics, record_entries_dropped
 from sf2loki.shaping import cap_line
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.labels import guard_static_labels
@@ -237,6 +237,9 @@ class LokiSink:
 
     async def push(self, batch: Batch) -> None:
         """Encode *batch* and POST it to Loki, with retries and 400/413 splitting."""
+        await self._push(batch)
+
+    async def _push(self, batch: Batch, dropped: dict[str, list[LogEntry]] | None = None) -> None:
         if not batch.entries:
             return
 
@@ -271,19 +274,22 @@ class LokiSink:
             # alone) must NOT discard the other half: drop+count just the poison
             # and keep delivering the rest. Only a top-level single-entry batch
             # propagates PermanentSinkError (no parent to absorb it).
+            rejected: dict[str, list[LogEntry]] = {} if dropped is None else dropped
             mid = len(batch.entries) // 2
             for half in (Batch(entries=batch.entries[:mid]), Batch(entries=batch.entries[mid:])):
                 try:
-                    await self.push(half)
+                    await self._push(half, rejected)
                 except PermanentSinkError as exc:
-                    self._metrics.loki_entries_dropped.labels(reason=exc.reason).inc(
-                        len(half.entries)
-                    )
+                    rejected.setdefault(exc.reason, []).extend(half.entries)
+            # A retryable sibling failure causes the caller to replay the whole
+            # batch. Count drops only once the outer split finishes.
+            if dropped is None:
+                for drop_reason, entries in rejected.items():
+                    record_entries_dropped(self._metrics, entries, drop_reason)
                     log.warning(
                         "dropping undeliverable Loki entries (permanent error during split)",
-                        entries=len(half.entries),
-                        reason=exc.reason,
-                        error=str(exc),
+                        entries=len(entries),
+                        reason=drop_reason,
                     )
             return
 
