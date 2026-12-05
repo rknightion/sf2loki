@@ -68,16 +68,17 @@ SOQL-polling progress. Its labels map directly to checkpoint keys:
 | `eventlogfile` | the EventLogFile `EventType` (e.g. `ApiTotalUsage`) | `eventlogfile:ApiTotalUsage` |
 | `apexlog` | `apexlog` | `apexlog` (fixed key) |
 
-Pub/Sub streaming checkpoints aren't covered by `sf2loki_watermark_timestamp_seconds`
-(that gauge only tracks SOQL-polling watermarks) — their checkpoint key is
-`pubsub:<topic path>` (e.g. `pubsub:/event/LoginEventStream`); a stuck Pub/Sub stream
-instead shows up in the `sf2loki_last_push_success_timestamp_seconds`-based alerts.
+For Pub/Sub, use `sf2loki_last_replay_commit_timestamp_seconds`. Its `topic` label
+maps to `pubsub:<topic path>` (e.g. `pubsub:/event/LoginEventStream`). This gauge
+shows when the replay ID was last committed, not the timestamp of the event.
 
-In a **multi-org** deployment, every key above is additionally prefixed
-`org=<name>:` for every org except the first configured one (which also keeps the
-legacy unprefixed key as a migration fallback). Run `sf2loki state show` (optionally
-with `--key 'org=<name>:*'`) to see the exact key as it actually exists in the
-configured store rather than guessing the prefix.
+In a **multi-org** deployment, commits for every org add `org=<name>:` to the
+keys above. Both gauges show that configured name as `org="<name>"`; their other
+labels still map to the part of the key after the prefix. In a single-org
+deployment, the keys are unprefixed and neither gauge carries an `org` label.
+Only the first configured org falls back to the legacy unprefixed key on a load
+miss. Run `sf2loki state show` (optionally with `--key 'org=<name>:*'`) to see the
+exact key in the configured store.
 
 Backfill runs (`sf2loki backfill`) use a *separate* state file
 (`<state file>-backfill<suffix>`) with keys shaped `backfill:{interval}:{event_type}`
