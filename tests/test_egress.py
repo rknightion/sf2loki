@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import pytest
 import structlog.testing
@@ -314,7 +315,7 @@ class PauseStop(asyncio.Event):
         self.waiting = asyncio.Event()
         self._deadline: asyncio.Timeout | None = None
 
-    async def wait(self) -> bool:
+    async def wait(self) -> Literal[True]:
         async with asyncio.timeout(None) as deadline:
             self._deadline = deadline
             self.waiting.set()
