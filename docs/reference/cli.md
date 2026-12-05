@@ -150,12 +150,12 @@ Prints generated configuration documentation to stdout — no config file needed
 sf2loki config example > config.yaml
 ```
 
-## `sf2loki state show|set|delete`
+## `sf2loki state`
 
-Inspects and repairs checkpoints in the configured state store. See the
+Inspects, repairs and migrates checkpoints in the configured state store. See the
 [state runbook](../deployment/state.md) for stuck-watermark recovery walkthroughs.
 
-All three subcommands refuse by default when the config selects an HA coordinator.
+State subcommands refuse by default when the config selects an HA coordinator.
 `--force` bypasses that refusal and the file store's exclusive lock. Stop the leader
 and all standbys before using it.
 
@@ -187,3 +187,10 @@ Removes a checkpoint key so its source restarts from its preset/lookback.
 ```bash
 sf2loki --config config.yaml state delete 'pubsub:/event/LoginEventStream'
 ```
+
+### `state export` and `state import`
+
+Export writes a JSON checkpoint document to stdout. Import reads that format from
+stdin and merges it into the configured store. Use `--if-empty` to avoid merging
+into a target that already has checkpoints. See the
+[offline migration procedure](../deployment/state.md#migrating-state-backends).

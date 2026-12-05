@@ -20,23 +20,59 @@ checkpoint is stuck.
 sf2loki --config config.yaml state show [--key GLOB]  # pretty-print checkpoints
 sf2loki --config config.yaml state set KEY VALUE      # write one key
 sf2loki --config config.yaml state delete KEY         # remove a key
+sf2loki --config config.yaml state export             # write JSON to stdout
+sf2loki --config config.yaml state import [--if-empty] # read JSON from stdin
 ```
 
-All three operate through the same `build_store` factory the daemon itself uses, so
-they work with every backend. `--key` on `show` is an `fnmatch` glob
-(default `*`, every key); values are never redacted — checkpoint state is not secret.
+The commands use the same configured store as the daemon. `--key` on `show` is an
+`fnmatch` glob (default `*`, every key). Checkpoint values are not redacted.
+
+## Migrating state backends
+
+Move the checkpoints when switching between `file`, `s3` and `gcs`. Starting the
+new store empty can replay a lookback window or leave a Pub/Sub ingestion gap.
+
+1. Stop all writers on both stores, including any HA standbys, and prevent automatic
+   restarts during the cutover. If either config selects an HA coordinator, add
+   `--force` to the corresponding `state` commands only after every replica is offline.
+2. Export from the old backend. Keep the dump separate from the state file and
+   restrict access to it: the JSON contains plaintext checkpoint keys and values,
+   not the deployment config. The internal `__fence_epoch__` is not exported, and
+   import rejects it rather than carrying a fence from another backend.
+
+   ```bash
+   umask 077
+   sf2loki --config old.yaml state export > state-dump.json
+   ```
+
+3. Point a copy of the config at the new backend. Leave the configured org names
+   unchanged: `org=<name>:` key prefixes are copied verbatim. Use the service user
+   for file targets so the daemon can read the imported state.
+4. Import and verify the target before restarting the daemon with the new config.
+
+   ```bash
+   sf2loki --config new.yaml state import --if-empty < state-dump.json
+   sf2loki --config new.yaml state show
+   ```
+
+   `--if-empty` refuses a target that already contains checkpoints. Omit it only
+   for an intentional merge: imported keys replace matching keys, and other keys
+   stay in place. If a command fails, stop and resolve the error before restarting.
+
+An in-progress [backfill](#backfill-checkpoints) has its own document. Migrate it
+separately with configs that point directly to the old and new backfill targets.
 
 ## Backend behavior
 
 | Backend | Concurrency control | Failure mode |
 | --- | --- | --- |
-| `file` | Exclusive `flock` with `coordinate.type: noop` only | In standalone mode, `state show/set/delete` refuses while another process holds the lock. In HA, the daemon does not take the flock, so the CLI refuses based on the configured coordinator instead. |
+| `file` | Exclusive `flock` with `coordinate.type: noop` only | In standalone mode, a `state` command refuses while another process holds the lock. In HA, the daemon does not take the flock, so the CLI refuses based on the configured coordinator instead. |
 | `s3` | Conditional write (`If-Match` ETag, or `If-None-Match: *` for the first write) | No lock file to hold — a concurrent writer (the live daemon, or a second operator) racing the CLI gets a clear "another writer raced; retry" error instead of silently losing data. |
 | `gcs` | Conditional write via generation precondition (`ifGenerationMatch`) | Same fail-fast shape as `s3`, using GCS's generation number instead of an ETag. |
 
 ## Repairing checkpoints in an HA pair
 
-With `file_lease` or `k8s_lease`, all three state commands refuse by default, regardless
+With `file_lease` or `k8s_lease`, state commands refuse by default, regardless
 of the store backend. An expired or missing lease does not prove that no replica can
 write. Even an object store's conditional writes cannot stop a running leader from
 replacing a successful repair on its next commit.
