@@ -140,9 +140,16 @@ See [High Availability](high-availability.md) for the coordinator model and
 
 ## Hardening & NetworkPolicy
 
-The container runs as uid/gid `10001`, `readOnlyRootFilesystem: true`, all
-capabilities dropped, `seccompProfile: RuntimeDefault` — none of this is
-configurable away, it ships hardened by default.
+The chart ships hardened by default: it runs the container as a non-root user
+with uid, gid and filesystem group `10001`, uses the `RuntimeDefault` seccomp
+profile, mounts a read-only root filesystem, drops all capabilities and disallows
+privilege escalation.
+
+Override these defaults with `podSecurityContext` and `securityContext`. The chart
+rejects explicit root or privilege-escalation settings covered by the
+[render guard](https://github.com/rknightion/sf2loki/tree/main/deploy/helm#security-contexts)
+unless you explicitly opt out. Changing `readOnlyRootFilesystem` does not remove
+the need for the `/tmp` and state directory `emptyDir` mounts.
 
 `networkPolicy.enabled` (default `false`) renders a default-deny
 ingress+egress policy that permits DNS, the health port, and the sf2loki
