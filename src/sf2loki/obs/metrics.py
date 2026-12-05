@@ -22,6 +22,8 @@ from opentelemetry.sdk.metrics.export import (
 )
 from opentelemetry.sdk.resources import Resource
 
+from sf2loki import __version__
+
 if TYPE_CHECKING:
     from sf2loki.config import TelemetryConfig
 
@@ -259,7 +261,7 @@ class Metrics:
     def __init__(
         self,
         *,
-        version: str = "0.1.0",
+        version: str = __version__,
         telemetry: TelemetryConfig | None = None,
         otlp_headers: Mapping[str, str] | None = None,
     ) -> None:
@@ -314,6 +316,12 @@ class Metrics:
             meter.create_counter(
                 "sf2loki_loki_entries_dropped",
                 description="Loki entries dropped as undeliverable (permanent errors), per reason",
+            )
+        )
+        self.pipeline_entries_abandoned = _Counter(
+            meter.create_counter(
+                "sf2loki_pipeline_entries_abandoned",
+                description="Log entries abandoned during shutdown and left for replay",
             )
         )
         self.loki_push_duration = _Histogram(

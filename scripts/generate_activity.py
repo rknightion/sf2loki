@@ -595,11 +595,24 @@ class Salesforce:
         if not resp.is_success:
             log.debug("search failed HTTP %d: %s", resp.status_code, resp.text[:200])
 
-    async def list_reports(self) -> list[str]:
-        resp = await self._request("GET", f"{self._base}/analytics/reports")
-        if not resp.is_success:
+    async def _list_analytics_ids(self, sobject: str) -> list[str]:
+        # The Analytics list endpoints only show recently viewed items.
+        # SOQL discovers inventory visible to this user, even with no UI history.
+        try:
+            page = await self.query(f"SELECT Id FROM {sobject}")
+            ids = [record["Id"] for record in page["records"]]
+            while next_page := page.get("nextRecordsUrl"):
+                resp = await self._request("GET", f"{self.instance_url}{next_page}")
+                resp.raise_for_status()
+                page = resp.json()
+                ids.extend(record["Id"] for record in page["records"])
+        except httpx.HTTPStatusError as exc:
+            log.debug("%s discovery failed HTTP %d", sobject, exc.response.status_code)
             return []
-        return [r["id"] for r in resp.json()]
+        return ids
+
+    async def list_reports(self) -> list[str]:
+        return await self._list_analytics_ids("Report")
 
     async def run_report(self, report_id: str) -> None:
         resp = await self._request(
@@ -703,12 +716,7 @@ class Salesforce:
             log.debug("async report %s failed HTTP %d", report_id, resp.status_code)
 
     async def list_dashboards(self) -> list[str]:
-        resp = await self._request("GET", f"{self._base}/analytics/dashboards")
-        if not resp.is_success:
-            return []
-        payload = resp.json()
-        items = payload.get("dashboards", payload) if isinstance(payload, dict) else payload
-        return [d["id"] for d in items if isinstance(d, dict) and "id" in d]
+        return await self._list_analytics_ids("Dashboard")
 
     async def get_dashboard(self, dashboard_id: str) -> None:
         resp = await self._request("GET", f"{self._base}/analytics/dashboards/{dashboard_id}")

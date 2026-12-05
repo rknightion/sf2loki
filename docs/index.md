@@ -12,9 +12,9 @@ Monitoring** (RTEM) data into Grafana Loki. It pulls from four source types — 
 async-iterator seam, and pushes the result to Loki (or any Loki-compatible endpoint) as
 protobuf+snappy, structured-metadata-carrying log lines.
 
-The load-bearing design decisions are what keep it running unattended: a fixed Loki label
-allowlist enforced at startup so nothing high-cardinality (`user_id`, `source_ip`, `replay_id`, …)
-ever becomes a stream label; an **either/or-per-category** rule that ingests each event category
+The load-bearing design decisions are what keep it running unattended: a fixed allowlist for
+static Loki stream labels, with [opt-in structured metadata](sources/index.md#label-cardinality-discipline)
+for high-cardinality fields; an **either/or-per-category** rule that ingests each event category
 from exactly one source so the same activity can't double-count; and an active-passive **HA**
 model (file lease or Kubernetes `Lease`) for the single Pub/Sub subscriber the API allows, so a
 crashed leader fails over without a second instance double-delivering events.

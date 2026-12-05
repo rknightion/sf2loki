@@ -84,8 +84,9 @@ sources:
     `commitTimestamp`, …) ships as-is. Event time comes from `ChangeEventHeader.commitTimestamp`
     when there's no `EventDate`/`CreatedDate`.
 
-Custom-event and CDC categories are orthogonal to the RTEM/ELF categories — `Order_Shipped__e`
-normalizes to `order_shipped__e`, `AccountChangeEvent` to `accountchange` — so they never trip
-the [either/or overlap guard](index.md#one-category-one-source). The guard also does not link a CDC
-channel to SOQL polling of the same object, so choose one per object; see
+Custom platform events and CDC do not overlap with Real-Time Event Monitoring or EventLogFile
+categories. The [startup overlap guard](index.md#one-category-one-source) does reject an
+explicit single-object CDC topic, such as `/data/AccountChangeEvent`, alongside SOQL polling
+of the same object. It does not infer membership of bundled channels such as
+`/data/ChangeEvents` or `/data/MyChannel__chn`. See
 [Polling or Change Data Capture](eventlog-objects.md#polling-or-change-data-capture).
