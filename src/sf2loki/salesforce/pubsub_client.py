@@ -3,7 +3,7 @@
 Wraps the generated PubSubStub to provide:
 - Authenticated bidi-streaming subscriptions with automatic flow-control top-ups.
 - Schema fetching via GetSchema (delegated to AvroCodec for caching/decoding).
-- A single :class:`DecodedEvent` dataclass as the public output type.
+- Decoded subscription events and topic capability metadata.
 """
 
 from __future__ import annotations
@@ -153,6 +153,15 @@ class KeepaliveEvent:
     latest_replay_id: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class TopicProbe:
+    """Topic metadata returned by GetTopic, without tenant identifiers."""
+
+    topic_name: str
+    can_subscribe: bool
+    schema_id: str
+
+
 # ---------------------------------------------------------------------------
 # PubSubClient
 # ---------------------------------------------------------------------------
@@ -248,18 +257,15 @@ class PubSubClient:
             raise
         return resp.schema_json
 
-    async def get_topic(self, topic: str) -> None:
+    async def get_topic(self, topic: str) -> TopicProbe:
         """Probe *topic* via the GetTopic RPC without subscribing.
 
-        Used by ``sf2loki doctor`` to verify per-topic Pub/Sub reachability
-        (a missing RTEM entitlement or a mistyped channel name surfaces as a
-        gRPC error here, e.g. ``NOT_FOUND``, instead of only being discovered
-        once a real subscription is attempted). Raises the underlying
-        :class:`grpc.aio.AioRpcError` on failure; callers handle it.
+        Callers must check ``can_subscribe`` even when the RPC succeeds.
+        RPC failures raise the underlying :class:`grpc.aio.AioRpcError`.
         """
         tok, metadata = await self._metadata()
         try:
-            await self._stub().GetTopic(
+            resp = await self._stub().GetTopic(
                 pb.TopicRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
                     topic_name=topic
                 ),
@@ -268,6 +274,11 @@ class PubSubClient:
         except grpc.aio.AioRpcError as exc:
             self._handle_rpc_error(exc, tok)
             raise
+        return TopicProbe(
+            topic_name=resp.topic_name,
+            can_subscribe=resp.can_subscribe,
+            schema_id=resp.schema_id,
+        )
 
     async def subscribe(
         self,

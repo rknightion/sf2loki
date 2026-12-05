@@ -11,7 +11,8 @@ import asyncio
 import json
 import pathlib
 import unittest.mock
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1883,3 +1884,95 @@ async def test_per_org_clients_on_shared_httpx_client_track_own_clock_skew() -> 
     # Each client's own skew, not stomped on by the other's response.
     assert abs(skew_a_seen - skew_a) < timedelta(seconds=5)
     assert abs(skew_b_seen - skew_b) < timedelta(seconds=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gate_after", [0, 2, 3, 4], ids=["cancel", "aclose", "aclose-buffered", "aclose-blocked-put"]
+)
+async def test_consumer_unwind_releases_inflight_download(tmp_path: Path, gate_after: int) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json", exclusive_lock=False)
+    key = "eventlogfile:Login"
+    checkpoint = {"last_created": "2026-06-30T00:00:00Z", "ids": []}
+    await store.commit(key, json.dumps(checkpoint))
+    file = make_file_meta(id="incomplete")
+    later = make_file_meta(id="later", created_date="2026-06-30T02:00:00.000+0000")
+    waiting = asyncio.Event()
+    cancelled = asyncio.Event()
+    released = asyncio.Event()
+    gate = asyncio.Event()
+    download_context: ContextVar[str] = ContextVar("download_context")
+
+    class PausedDownloadClient(FakeEventLogFileClient):
+        async def download(self, file_meta: EventLogFileMeta) -> AsyncIterator[dict[str, str]]:
+            self.download_calls.append(file_meta.id)
+            token = download_context.set(file_meta.id)
+            try:
+                if gate_after == 0:
+                    waiting.set()
+                    await gate.wait()
+                for index, row in enumerate("abcd", start=1):
+                    # Signal just before row four so the worker then suspends at
+                    # the third entry's queue put, with the second still buffered.
+                    if gate_after == index == 4:
+                        waiting.set()
+                    yield {"ROW": row}
+                    if gate_after == index < 4:
+                        waiting.set()
+                        await gate.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            finally:
+                # A deferred async-generator finaliser runs in a different
+                # context and cannot reset a token owned by the download.
+                download_context.reset(token)
+                released.set()
+
+    client = PausedDownloadClient(files=[file, later], rows_by_id={})
+    source = EventLogFileSource(make_elf_cfg(), client, sm_fields=[], poll_once=True)
+    events = source.events(store, asyncio.Event())
+    assert isinstance(events, AsyncGenerator)
+    before = asyncio.all_tasks()
+    try:
+        async with asyncio.timeout(2) as deadline:
+            if gate_after == 0:
+                pull = asyncio.ensure_future(anext(events))
+                await waiting.wait()
+                pull.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pull
+            else:
+                first = await anext(events)
+                await waiting.wait()
+                assert json.loads(first.line)["ROW"] == "a"
+                assert json.loads(first.checkpoint.value) == checkpoint
+                await store.commit(first.checkpoint.key, first.checkpoint.value)
+                await events.aclose()
+
+        assert not deadline.expired(), "unwind waited for a consumer that had already stopped"
+        # At a blocked put the iterator is suspended at yield, not an HTTP
+        # read. It still has to close before the public iterator returns.
+        assert released.is_set(), "consumer returned before closing the download"
+        if gate_after != 4:
+            assert cancelled.is_set()
+        assert not (asyncio.all_tasks() - before)
+        with pytest.raises(StopAsyncIteration):
+            await anext(events)
+        assert [call[0] for call in client.list_calls] == ["Login"]
+        assert client.download_calls == [file.id]
+        raw = await store.load(key)
+        assert raw is not None
+        assert json.loads(raw) == checkpoint
+    finally:
+        # Reap leaks on red runs too. The old runner can block on the full
+        # queue even after cancellation, so give it a second cancellation.
+        for _ in range(3):
+            pending = asyncio.all_tasks() - before
+            if not pending:
+                break
+            for task in pending:
+                task.cancel()
+            await asyncio.wait(pending, timeout=0.1)
+        async with asyncio.timeout(2):
+            await events.aclose()
