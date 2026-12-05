@@ -182,11 +182,13 @@ async def test_app_pushes_labels_for_configured_topology(
         )
     )
     streams: list[dict[str, str]] = []
+    token_hosts: list[str] = []
 
     async def send(
         _client: httpx.AsyncClient, request: httpx.Request, **_kwargs: object
     ) -> httpx.Response:
         if request.url.path == "/services/oauth2/token":
+            token_hosts.append(request.url.host)
             return httpx.Response(
                 200,
                 json={
@@ -225,6 +227,8 @@ async def test_app_pushes_labels_for_configured_topology(
         "event_type": "Test__e",
     }
     if multi_org:
+        # The finite Pub/Sub fixtures do not mint tokens; both requests come from startup.
+        assert sorted(token_hosts) == ["production.example.invalid", "sandbox.example.invalid"]
         assert sorted(streams, key=lambda labels: labels["org"]) == [
             {
                 **common,
@@ -411,6 +415,8 @@ async def test_startup_userinfo_and_rest_delivery(
     assert pushed_labels["configured"]["sf_org_id"] == "00D-configured"
     assert pushed_labels["auto"]["environment"] == "sandbox"
     for name in ("auto", "configured"):
+        assert pushed_labels[name]["job"] == "sf2loki"
+        assert pushed_labels[name]["service_name"] == "sf2loki"
         checkpoint = json.loads(state_path.read_text())[f"org={name}:eventlog_objects:ApiEvent"]
         assert json.loads(checkpoint) == {"last_ts": row_time, "ids": [f"row-{name}"]}
 
