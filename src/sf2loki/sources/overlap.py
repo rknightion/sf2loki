@@ -22,7 +22,7 @@ from collections.abc import Sequence
 # Identifiers whose normalised (suffix-stripped, lowercased, de-spaced) stem
 # does NOT already match the canonical category. Most do (e.g. ELF "API" ->
 # "api" matches the ApiEventStream/ApiEvent stem "api"), so this map only
-# holds true exceptions. Applied uniformly to Pub/Sub topics, stored objects,
+# holds true exceptions. Applied to Pub/Sub monitoring topics, stored objects,
 # and ELF EventTypes. Keyed by normalised stem -> canonical category.
 #
 # - loginhistory: the standard LoginHistory object covers the same login
@@ -54,8 +54,22 @@ def _strip_channel_suffix(name: str) -> str:
     return name
 
 
+def _object_category(api_name: str) -> str:
+    """Keep CDC object identities separate from monitoring categories."""
+    return f"object:{api_name.lower()}"
+
+
 def category_of_pubsub(topic: str) -> str:
-    """Canonical category for a Pub/Sub topic (``/event/LoginEventStream`` -> ``login``)."""
+    """Canonical category for a Pub/Sub topic, including single-object CDC."""
+    prefix, _, name = topic.rpartition("/")
+    if prefix == "/data" and name.endswith("ChangeEvent"):
+        stem = name.removesuffix("ChangeEvent")
+        if stem.endswith("__"):
+            if base := stem.removesuffix("__"):
+                return _object_category(f"{base}__c")
+        elif stem:
+            return _object_category(stem)
+
     key = _strip_channel_suffix(_basename(topic)).lower()
     return _CATEGORY_ALIASES.get(key, key)
 
@@ -87,8 +101,9 @@ def check_overlap(
     """Raise :class:`OverlapError` if a category is fed by more than one source.
 
     Each argument lists the identifiers for an *enabled* source (empty when the
-    source is disabled). When ``allow_overlap`` is true the guard only logs
-    nothing and returns — the caller has opted into the duplication.
+    source is disabled). When ``allow_overlap`` is true the guard returns without
+    checking. Single-object CDC topics match SOQL polling by exact object API name
+    (ignoring case), not by the monitoring category stem.
     """
     if allow_overlap:
         return
@@ -97,7 +112,11 @@ def check_overlap(
     for topic in pubsub_topics:
         buckets[category_of_pubsub(topic)].add(("pubsub", topic))
     for obj in stored_objects:
-        buckets[category_of_stored_object(obj)].add(("eventlog_objects", obj))
+        member = ("eventlog_objects", obj)
+        buckets[category_of_stored_object(obj)].add(member)
+        # Also match a single-object CDC topic by its full API name, without
+        # stripping monitoring suffixes or mapping history to its parent.
+        buckets[_object_category(obj)].add(member)
     for et in elf_event_types:
         buckets[category_of_elf(et)].add(("eventlogfile", et))
 

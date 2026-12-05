@@ -50,6 +50,13 @@ replacing a successful repair on its next commit.
 `--force` bypasses both the state-file lock and the HA refusal. It does not disable
 object-store conditional writes. Use it only after confirming all replicas are stopped.
 
+For the file backend, run `state set` and `state delete` as the same user as the service.
+These commands replace the checkpoint file, so repairing it as root can leave a file the
+service cannot read even when the directory is writable. If that happens, restore the
+checkpoint file's ownership to the service user (uid `10001` in the container) and check
+its read permissions. Run [`doctor`](../reference/cli.md#sf2loki-doctor) as the service user
+to verify access before restarting.
+
 ## Identifying the stuck key from `watermark_ts`
 
 The `sf2loki_watermark_timestamp_seconds` gauge (`source`, `object` labels) tracks

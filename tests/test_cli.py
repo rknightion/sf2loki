@@ -1,13 +1,19 @@
-"""Tests for the CLI entrypoint (cli.py), focused on --check (offline validation)."""
+"""Tests for the CLI entrypoint and its offline configuration diagnostics."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING, Never
 
 import pytest
+import respx
 
+from sf2loki.app import App
 from sf2loki.cli import main
+
+if TYPE_CHECKING:
+    from sf2loki.config import Config
 
 
 def _valid_config(tmp_path: Path) -> Path:
@@ -55,8 +61,11 @@ sink:
     assert "FAILED" in capsys.readouterr().err
 
 
-def test_check_fails_on_source_overlap(tmp_path: Path) -> None:
-    """Two sources feeding the same category must fail the offline check."""
+def test_check_fails_on_source_overlap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sources feeding the same category must fail both entry points."""
+    monkeypatch.setattr(App, "run", _unexpected_daemon_start)
     key = tmp_path / "key.pem"
     key.write_text("PK")
     p = tmp_path / "overlap.yaml"
@@ -79,8 +88,71 @@ sink:
     url: http://loki:3100/loki/api/v1/push
 """.lstrip()
     )
-    rc = main(["--config", str(p), "--check"])
+    rc_check = main(["--config", str(p), "--check"])
+    capsys.readouterr()
+    rc_run = main(["--config", str(p)])
+    assert rc_check == rc_run == 2
+    err = capsys.readouterr().err
+    assert "overlap" in err.lower()
+    assert "Traceback" not in err
+    assert len(err.splitlines()) == 1
+
+
+def _unexpected_daemon_start(_app: App) -> None:
+    pytest.fail("invalid wiring must not start the daemon")
+
+
+def _config_with_static_label(tmp_path: Path, label_key: str) -> Path:
+    p = _valid_config(tmp_path)
+    p.write_text(p.read_text() + f"    labels: {{{label_key}: synthetic-label-value}}\n")
+    return p
+
+
+@pytest.mark.parametrize("label_key", ["user_id", "event_type", "synthetic-marker"])
+def test_run_path_rejects_invalid_static_label(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    label_key: str,
+) -> None:
+    monkeypatch.setattr(App, "run", _unexpected_daemon_start)
+    p = _config_with_static_label(tmp_path, label_key)
+
+    assert main(["--config", str(p)]) == 2
+
+    err = capsys.readouterr().err
+    assert "sink.loki.labels" in err
+    assert "Traceback" not in err
+    assert "synthetic-" not in err
+    assert len(err.splitlines()) == 1
+
+
+def test_backfill_rejects_invalid_static_label_before_network(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    p = _config_with_static_label(tmp_path, "user_id")
+    # --config is global. Putting it after backfill would exit 2 in argparse.
+    with respx.mock as http:
+        rc = main(["--config", str(p), "backfill", "--since", "2026-01-01"])
+        assert not http.calls
+
     assert rc == 2
+    err = capsys.readouterr().err
+    assert "sink.loki.labels" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
+def test_run_path_keeps_unexpected_build_errors_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    def broken_build(_cfg: Config) -> Never:
+        raise error_type("broken wiring implementation")
+
+    monkeypatch.setattr(App, "build", broken_build)
+
+    with pytest.raises(error_type, match="broken wiring implementation"):
+        main(["--config", str(_valid_config(tmp_path))])
 
 
 def test_config_example_subcommand_prints_yaml(capsys):

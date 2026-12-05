@@ -53,10 +53,16 @@ sf2loki --check --config config.yaml
 Live end-to-end preflight: authenticates for real, checks the integration user's permissions,
 probes Pub/Sub topic reachability, reports which configured EventLogFile types the org has
 produced files for, and pushes exactly **one** test line to Loki (labelled
-`source=sf2loki-doctor`) to confirm the write path — that push is the only write `doctor` ever
-performs. Prints a PASS/WARN/FAIL table and exits `1` if anything FAILed, `0` otherwise (WARNs are
-fine). Checks run in dependency order; a check whose dependency FAILed reports SKIP instead of
-failing confusingly.
+`source=sf2loki-doctor`) to confirm the write path. Prints a PASS/WARN/FAIL table and exits `1`
+if anything FAILed, `0` otherwise (WARNs are fine). Checks run in dependency order; a check whose
+dependency FAILed reports SKIP instead of failing confusingly.
+
+Run `doctor` as the service user with the same mounts. For file-backed state and file leases,
+it uses scratch files to test the directories and checks that the service can open the
+configured files that already exist. It opens state and lease files read-only and checks
+read/write access to the state lock sidecar only when running without an HA coordinator.
+It does not change checkpoints, take the state lock, or renew the lease. Missing files are
+normal on first boot.
 
 | Flag | Description |
 |---|---|
