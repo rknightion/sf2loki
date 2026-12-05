@@ -77,8 +77,11 @@ class FakeEventLogFileClient:
     first ``anext()``. Ids listed in ``errors`` raise :class:`EventLogFileError`
     (as the real client does on a non-2xx LogFile response, e.g. a body-not-ready
     404); ids in ``throttled`` raise :class:`EventLogFileThrottledError`; ids in
-    ``mid_stream_errors`` yield their first row then fail (CSV parse error
-    mid-file). ``list_error`` / ``discover_error`` raise on listing/discovery —
+    ``mid_stream_errors`` and ``mid_stream_throttled`` yield two rows before
+    raising a parse error or a synthetic throttle respectively, allowing the
+    source's lookahead to emit the first row. ``mid_stream_throttle_gate`` can
+    hold the throttle until the consumer receives that row.
+    ``list_error`` / ``discover_error`` raise on listing/discovery —
     the real client wraps everything (incl. inner SOQL failures) into the
     EventLogFileError family, so that is what the fake raises too.
     ``discover_throttled`` yields control before raising a discovery throttle.
@@ -99,6 +102,8 @@ class FakeEventLogFileClient:
     errors: set[str] = field(default_factory=set)
     throttled: set[str] = field(default_factory=set)
     mid_stream_errors: set[str] = field(default_factory=set)
+    mid_stream_throttled: set[str] = field(default_factory=set)
+    mid_stream_throttle_gate: asyncio.Event | None = None
     list_error: Exception | None = None
     discovered_types: list[str] = field(default_factory=list)
     discover_error: bool = False
@@ -151,8 +156,15 @@ class FakeEventLogFileClient:
         rows = self.rows_by_id.get(file_meta.id, [])
         for i, row in enumerate(rows):
             yield row
-            if i == 1 and file_meta.id in self.mid_stream_errors:
-                raise EventLogFileError(f"CSV parse failed mid-file for {file_meta.id}")
+            if i == 1:
+                if file_meta.id in self.mid_stream_throttled:
+                    if self.mid_stream_throttle_gate is not None:
+                        await self.mid_stream_throttle_gate.wait()
+                    raise EventLogFileThrottledError(
+                        f"download throttled mid-file for {file_meta.id}"
+                    )
+                if file_meta.id in self.mid_stream_errors:
+                    raise EventLogFileError(f"CSV parse failed mid-file for {file_meta.id}")
 
 
 async def _run_cycle(source: EventLogFileSource, store: FileCheckpointStore) -> list[LogEntry]:
@@ -1126,6 +1138,62 @@ async def test_throttled_download_aborts_rest_of_cycle(
     assert entries == []
     assert client.download_calls == ["f1"]  # f2 skipped
     assert len(client.list_calls) == 1  # second type never listed this cycle
+
+
+@pytest.mark.asyncio
+async def test_mid_file_throttle_does_not_abandon_old_file(tmp_path: Path) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json", exclusive_lock=False)
+    key = "eventlogfile:Login"
+    prior_created = _created_ago(timedelta(hours=72))
+    prior_ids = [["prior", prior_created]]
+    checkpoint = {"last_created": prior_created, "ids": prior_ids}
+    await store.commit(key, json.dumps(checkpoint))
+    old = make_file_meta(id="old", created_date=_created_ago(timedelta(hours=48)))
+    recent = make_file_meta(id="recent", created_date=_created_ago(timedelta(hours=1)))
+    gate = asyncio.Event()
+    client = FakeEventLogFileClient(
+        files=[],
+        files_by_type={"Login": [old, recent]},
+        rows_by_id={old.id: [{"ROW": "a"}, {"ROW": "b"}], recent.id: [{"ROW": "c"}]},
+        mid_stream_throttled={old.id},
+        mid_stream_throttle_gate=gate,
+    )
+    cfg = make_elf_cfg(
+        event_types=["Login", "API"], download_max_age=timedelta(hours=24), concurrency=1
+    )
+    source = EventLogFileSource(cfg, client, sm_fields=[], poll_once=True)
+
+    entries = []
+    async with asyncio.timeout(2):
+        async for entry in source.events(store, asyncio.Event()):
+            entries.append(entry)
+            gate.set()  # let the download report the throttle after the consumer receives a row
+
+    assert len(entries) == 1, "a throttle must not emit later rows or an advance-only checkpoint"
+    (first,) = entries
+    assert not first.checkpoint_only
+    assert json.loads(first.line)["ROW"] == "a"
+    assert first.checkpoint.key == key
+    assert json.loads(first.checkpoint.value) == checkpoint
+    assert client.download_calls == [old.id]
+    assert [call[0] for call in client.list_calls] == ["Login"]
+    await store.commit(first.checkpoint.key, first.checkpoint.value)
+
+    client.mid_stream_throttled.clear()
+    client.download_calls.clear()
+    client.list_calls.clear()
+    recovered = await _run_cycle(source, store)
+
+    assert client.download_calls == [old.id, recent.id]
+    assert [call[0] for call in client.list_calls] == ["Login", "API"]
+    assert not any(entry.checkpoint_only for entry in recovered)
+    assert [json.loads(entry.line)["ROW"] for entry in recovered] == ["a", "b", "c"]
+    raw = await store.load(key)
+    assert raw is not None
+    assert json.loads(raw) == {
+        "last_created": recent.created_date,
+        "ids": [*prior_ids, [old.id, old.created_date], [recent.id, recent.created_date]],
+    }
 
 
 # ---------------------------------------------------------------------------
