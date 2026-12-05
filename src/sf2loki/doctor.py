@@ -293,7 +293,7 @@ async def _check_entitlement(
     http_client: httpx.AsyncClient,
     metrics: Metrics,
 ) -> CheckResult:
-    """Report configured explicit EventTypes that have produced no files."""
+    """Warn about missing explicit EventTypes or an empty wildcard discovery."""
     elf_cfg = cfg.sources.eventlogfile
     if not elf_cfg.enabled:
         return CheckResult("entitlement", "SKIP", "eventlogfile source disabled")
@@ -312,8 +312,15 @@ async def _check_entitlement(
             f"; no {elf_cfg.interval} files found for {', '.join(missing)} — check Event "
             "Monitoring entitlement or the type name"
         )
+    if not produced and any(t.name == EVENT_TYPE_WILDCARD for t in elf_cfg.event_types):
+        detail += "; files may not have arrived yet; check Event Monitoring entitlement"
+        if elf_cfg.interval == "Hourly":
+            detail += (
+                "; check the hourly opt-in in Salesforce Setup or set interval: Daily "
+                "if the org only produces Daily files"
+            )
         return CheckResult("entitlement", "WARN", detail)
-    return CheckResult("entitlement", "PASS", detail)
+    return CheckResult("entitlement", "WARN" if missing else "PASS", detail)
 
 
 # ---------------------------------------------------------------------------

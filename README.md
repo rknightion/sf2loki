@@ -25,11 +25,11 @@ See [the architecture docs](docs/architecture.md) for the full architecture, fro
   [sources: Pub/Sub — custom events & CDC](docs/sources/pubsub.md)).
 - **Loki sink**: protobuf + snappy by default (canonical push wire format), JSON + gzip as a debug
   encoding. Both carry structured metadata.
-- **Cardinality discipline**: a fixed label allowlist (`job`, `source`, `event_type`, `sf_org_id`,
-  `environment`); everything high-cardinality (`user_id`, `source_ip`, `replay_id`, …) goes to
-  structured metadata or the JSON line — never labels. A startup guard fails fast on stray labels.
-  Structured-metadata promotion is configurable globally and **per ELF event type**; per-type `labels`
-  is an explicit opt-in escape hatch for the rare low-cardinality column you want as a stream label.
+- **Cardinality discipline**: a fixed stream label allowlist, checked at startup. To filter by
+  high-cardinality fields, select their exact Salesforce names as structured metadata (for example,
+  RTEM `UserId`, `SourceIp` and `SessionKey`). Select `replay_id` to attach the Pub/Sub replay cursor.
+  See [structured metadata and labels](docs/sources/index.md#label-cardinality-discipline) for
+  source-specific names and the per-ELF-type overrides.
 - **Loki-safe lines**: one entry per ELF row (never a whole file as one line), plus a per-line byte cap
   (`batch.max_line_bytes`, default 256 KiB) that truncates an oversized line before push so one fat row
   can't get its whole batch rejected.
