@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.1](https://github.com/rknightion/sf2loki/compare/v1.1.0...v1.1.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **docker:** upgrade OpenSSL in the runtime image ([#461](https://github.com/rknightion/sf2loki/issues/461)) ([20d31f0](https://github.com/rknightion/sf2loki/commit/20d31f092dddff8f73862e1dcc8f948d43fabbd2))
+
+
+### Documentation
+
+* **loop:** record the dev org features, auth and fixtures ([#468](https://github.com/rknightion/sf2loki/issues/468)) ([ff51fca](https://github.com/rknightion/sf2loki/commit/ff51fca34964b30a6a906bec00f27622783cca4a))
+
 ## [1.1.0](https://github.com/rknightion/sf2loki/compare/v1.0.0...v1.1.0) (2026-12-03)
 
 
