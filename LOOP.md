@@ -24,8 +24,37 @@ The tracker working model is `~/repos/agent-docs/docs/github-tracker.md` (mainta
 
 ## Credentials
 
-- The DEV Salesforce org credentials sit in the gitignored `.env.dev`; the Grafana dev stack is gcx
-  context `rkaidev`. Both belong to the root: a lane does no live validation.
+- The DEV Salesforce org credentials sit in the gitignored `.env.dev`, with `secrets/` (`server.key`,
+  `client-secret`, `loki-token`, group 10001, mode 640) and `state/` (owner uid 10001, mode 770). The
+  source of truth is the owner's credentials tree under `salesforce/sf2loki-dev/`: `admin.env` (the UI
+  admin login), `eca.env` (consumer key and secret, integration username, org id), `server.key` /
+  `server.crt`, and `config.all-sources.yaml`. The Grafana dev stack is gcx context `rkaidev`; the push
+  token is scoped to `logs:write` and `metrics:write` on that stack only. All of this belongs to the
+  root: a lane does no live validation.
+- The org is a Developer Edition (production org type, not a sandbox) with a My Domain login URL. It has
+  Real-Time Event Monitoring: every Event Manager stream and its storage are on, Event Log File
+  generation, Login Forensics, Transaction Security, Lightning Logger events and Test Threat Detection
+  (beta) are on. It has no "View Real-Time Event Monitoring Data" permission; the integration user reads
+  the stored events through View All Data. Whether it produces Hourly Event Log Files is not settled:
+  the org was new on 2026-12-05 and had produced no files yet.
+- Auth: one External Client App, `sf2loki`, with JWT bearer (certificate uploaded) and client
+  credentials both enabled, scopes `api`, `refresh_token` and `openid`, permitted users "admin
+  approved" through the `sf2loki_Integration` permission set, client credentials Run As the integration
+  user, and a 12-hour session timeout on the app policy. The integration user has a full Salesforce
+  licence on the Minimum Access profile plus `sf2loki_Integration`. Re-authenticate by minting a token
+  with either flow from `eca.env`; nothing interactive is needed. To change the app, edit it through the
+  Metadata API (`ExtlClntApp*` types) or the admin UI login.
+- Fixtures for every source: custom object `sf2loki_Audit__c` (polled on `CreatedDate`, CDC on), custom
+  platform event `/event/sf2loki_Test__e`, CDC on Account, Contact, Opportunity, Case and the custom
+  object, custom channel `/data/sf2loki_Channel__chn` (Account and Case), the `sf2loki` report and
+  dashboard folders, and Apex class `Sf2lokiActivity` scheduled at :02, :17, :32 and :47 each hour. Each
+  run writes an audit row, publishes the platform event, touches an Account and logs debug lines. The
+  `sf2loki` debug level has TraceFlags on the integration and admin users that expire after about 24
+  hours; renew them before an ApexLog test.
+- `SF2LOKI_TAG=main docker compose --env-file .env.dev up` runs the committed `config.docker.yaml`
+  (JWT, Pub/Sub `"*"`, Hourly ELF). `config.all-sources.yaml` adds client credentials, the custom
+  channels, every polled object and ApexLog; mount it with its own state directory. Run `doctor` as
+  `--config <path> doctor` (#466). `just activity` writes to the org, so ask first.
 
 ## Traps
 
