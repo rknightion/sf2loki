@@ -22,6 +22,7 @@ from pydantic import (
     Field,
     SecretStr,
     ValidationError,
+    field_validator,
     model_validator,
 )
 from pydantic_settings import (
@@ -84,6 +85,10 @@ def _parse_duration(value: object) -> object:
 
 
 Duration = Annotated[timedelta, BeforeValidator(_parse_duration)]
+
+# Maximum time before the assumed expiry at which the provider refreshes a token.
+REFRESH_SKEW = timedelta(seconds=60)
+_MIN_TOKEN_TTL = 2 * REFRESH_SKEW
 
 
 # ---------------------------------------------------------------------------
@@ -222,12 +227,23 @@ class SalesforceConfig(StrictModel):
             "Assumed access-token lifetime (Salesforce returns no expires_in for "
             "these flows; the real lifetime is the org's session timeout, which "
             "can be as short as 15m). Refresh is also reactive on 401, so this "
-            "only tunes proactive re-mint cadence."
+            "only tunes proactive re-mint cadence. Minimum: 2m."
         ),
     )
     limits: SalesforceLimitsConfig = Field(
         default_factory=SalesforceLimitsConfig, description="Org-limits metric poller settings."
     )
+
+    @field_validator("token_ttl")
+    @classmethod
+    def _validate_token_ttl(cls, ttl: timedelta) -> timedelta:
+        if ttl < _MIN_TOKEN_TTL:
+            raise ValueError(
+                f"salesforce.token_ttl of {ttl.total_seconds()}s is below the "
+                f"{_MIN_TOKEN_TTL.total_seconds() / 60:g}m minimum (twice the "
+                f"{REFRESH_SKEW.total_seconds():g}s proactive refresh skew)"
+            )
+        return ttl
 
     @model_validator(mode="after")
     def _resolve_login_url_and_validate_mode(self) -> SalesforceConfig:

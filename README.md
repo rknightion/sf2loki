@@ -258,6 +258,9 @@ a sawtooth on `sf2loki_pubsub_reconnects` and `sf2loki_auth_refreshes` roughly e
 session-timeout interval is your org's timeout at work, not a fault. To reduce the churn, raise the
 integration user's session timeout (a profile-level Session Settings override works) and set
 `salesforce.token_ttl` to match so proactive re-mints land before Salesforce kills the session.
+The minimum is `2m`. If an earlier override was below `2m`, use an explicit duration such as
+`15m` when it matches your session timeout, or remove the override if the `1h` default is
+appropriate. Check both YAML and `SF2LOKI_SALESFORCE__TOKEN_TTL` in the environment.
 
 ## Configuration
 

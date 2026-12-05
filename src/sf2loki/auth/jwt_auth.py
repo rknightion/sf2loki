@@ -14,14 +14,11 @@ import httpx
 import jwt
 import tenacity
 
-from sf2loki.config import SalesforceConfig
+from sf2loki.config import REFRESH_SKEW, SalesforceConfig
 from sf2loki.obs.metrics import Metrics
 
 # JWT assertion lifetime — Salesforce rejects exp > 3 minutes in the future.
 _JWT_LIFETIME: timedelta = timedelta(seconds=180)
-
-# Proactive refresh skew: re-mint when less than this time remains on the token.
-_REFRESH_SKEW: timedelta = timedelta(seconds=60)
 
 
 class AuthError(Exception):
@@ -79,7 +76,8 @@ class TokenProvider:
 
     Tokens are cached in memory; the cache is cleared either reactively via
     :meth:`invalidate` (called by callers that receive a 401) or proactively
-    when the token is within :data:`_REFRESH_SKEW` of expiry.
+    when the remaining lifetime reaches a quarter of the configured TTL,
+    capped at :data:`~sf2loki.config.REFRESH_SKEW`.
 
     Thread-/task-safety: an :class:`asyncio.Lock` ensures that concurrent
     ``await token()`` calls do not double-mint.
@@ -212,12 +210,12 @@ class TokenProvider:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_valid(token: AccessToken | None) -> TypeGuard[AccessToken]:
+    def _is_valid(self, token: AccessToken | None) -> TypeGuard[AccessToken]:
         """Return True if *token* is present and not near expiry."""
         if token is None:
             return False
-        return datetime.now(UTC) < token.expires_at - _REFRESH_SKEW
+        skew = min(REFRESH_SKEW, self._cfg.token_ttl / 4)
+        return datetime.now(UTC) < token.expires_at - skew
 
     def _mint_jwt(self) -> str:
         """Mint a signed RS256 JWT assertion for the token endpoint."""
