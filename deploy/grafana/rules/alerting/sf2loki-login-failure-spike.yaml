@@ -10,7 +10,7 @@ metadata:
   annotations:
     grafana.app/folder: sf2loki
 spec:
-  title: sf2loki login failure spike
+  title: sf2loki elevated EventLogFile login failures
   trigger:
     interval: 60s
   for: 5m
@@ -21,18 +21,18 @@ spec:
     service: sf2loki
   annotations:
     summary: Elevated Salesforce login failures
-    description: 'More than 10 failed Salesforce logins in the last 10m (value: {{ $values.A.Value }}).'
+    description: 'More than 360 failed EventLogFile logins in six hours (value: {{ $values.A.Value }}).'
   expressions:
     A:
       source: true
       datasourceUID: grafanacloud-logs
       queryType: instant
       relativeTimeRange:
-        from: 10m
+        from: 6h
         to: 0s
       model:
         refId: A
-        expr: sum(count_over_time({job="sf2loki", event_type="Login", source="eventlogfile"} | json s="LOGIN_STATUS" | s!="LOGIN_NO_ERROR" | s!="" [10m]))
+        expr: sum(count_over_time({job="sf2loki", event_type="Login", source="eventlogfile"} | json s="LOGIN_STATUS" | s!="LOGIN_NO_ERROR" | s!="" [6h]))
         queryType: instant
         datasource:
           type: loki
@@ -50,4 +50,4 @@ spec:
         - evaluator:
             type: gt
             params:
-            - 10
+            - 360

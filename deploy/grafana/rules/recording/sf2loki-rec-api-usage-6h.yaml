@@ -6,12 +6,13 @@
 apiVersion: rules.alerting.grafana.app/v0alpha1
 kind: RecordingRule
 metadata:
-  name: sf2loki-rec-apex-callout-errors-5m
+  # Keep the original UID so upgrades replace the existing rule.
+  name: sf2loki-rec-api-usage-5m
   annotations:
     grafana.app/folder: sf2loki
 spec:
-  title: sf2loki Apex callout errors (5m)
-  metric: sf2loki_apex_callout_errors:count5m
+  title: sf2loki API usage by family (6h)
+  metric: sf2loki_api_usage:count6h
   targetDatasourceUID: grafanacloud-prom
   trigger:
     interval: 60s
@@ -21,11 +22,11 @@ spec:
       datasourceUID: grafanacloud-logs
       queryType: instant
       relativeTimeRange:
-        from: 5m
+        from: 6h
         to: 0s
       model:
         refId: A
-        expr: sum(count_over_time({job="sf2loki", event_type="ApexCallout", source="eventlogfile"} | json s="SUCCESS" | s="0" [5m]))
+        expr: sum by (API_FAMILY)(count_over_time({job="sf2loki", event_type="ApiTotalUsage", source="eventlogfile"} | json API_FAMILY="API_FAMILY" [6h]))
         queryType: instant
         datasource:
           type: loki

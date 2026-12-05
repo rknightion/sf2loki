@@ -15,19 +15,28 @@ These evaluate a LogQL query against Loki every 60s and record the result as
 a Prometheus series (via `targetDatasourceUID: grafanacloud-prom`), so
 dashboards and alerts can read a cheap metric instead of re-scanning logs.
 
-| Rule | Recorded metric | Source query |
+!!! warning "Use a window wider than EventLogFile delivery lag"
+    The rules query event time, not ingestion time. The six-hour window is for Hourly files.
+    For Daily files or longer delays, widen the LogQL range and Grafana relative time range
+    together and adjust the thresholds. See [Metrics](metrics.md) for the lag signal.
+
+Replace references to these four `:count5m` metrics with `:count6h` and retune count-based
+thresholds for six hours. Rule UIDs are unchanged, so applying the updated files replaces
+existing rules rather than installing duplicate evaluations.
+
+| Rule file | Recorded metric | Source query |
 |---|---|---|
-| `sf2loki-rec-login-failures-5m` | `sf2loki_login_failures:count5m` | Failed `Login` events (`LOGIN_STATUS` ≠ `LOGIN_NO_ERROR`), 5m |
-| `sf2loki-rec-apex-callout-errors-5m` | `sf2loki_apex_callout_errors:count5m` | `ApexCallout` events with `SUCCESS="0"`, 5m |
-| `sf2loki-rec-events-5m` | `sf2loki_events:count5m` | All events, `by (source, event_type)`, 5m |
-| `sf2loki-rec-api-usage-5m` | `sf2loki_api_usage:count5m` | `ApiTotalUsage` events, `by (API_FAMILY)`, 5m |
+| `sf2loki-rec-login-failures-6h` | `sf2loki_login_failures:count6h` | Failed `Login` events (`LOGIN_STATUS` ≠ `LOGIN_NO_ERROR`), 6h |
+| `sf2loki-rec-apex-callout-errors-6h` | `sf2loki_apex_callout_errors:count6h` | `ApexCallout` events with `SUCCESS="0"`, 6h |
+| `sf2loki-rec-events-6h` | `sf2loki_events:count6h` | All events, `by (source, event_type)`, 6h |
+| `sf2loki-rec-api-usage-6h` | `sf2loki_api_usage:count6h` | `ApiTotalUsage` events, `by (API_FAMILY)`, 6h |
 
 ## Alert rules
 
 | Rule | Severity | Signal | Datasource |
 |---|---|---|---|
-| `sf2loki-login-failure-spike` | warning | More than 10 failed Salesforce logins in the last 10m | Loki (`grafanacloud-logs`) |
-| `sf2loki-apex-callout-error-rate` | warning | `ApexCallout` error rate above 10% over the last 10m | Loki (`grafanacloud-logs`) |
+| `sf2loki-login-failure-spike` | warning | More than 360 EventLogFile login failures over six hours | Loki (`grafanacloud-logs`) |
+| `sf2loki-apex-callout-error-rate` | warning | `ApexCallout` error rate above 10% over six hours, with at least 20 callouts | Loki (`grafanacloud-logs`) |
 | `sf2loki-api-limit-low` | critical | Lowest Salesforce org-limit headroom below 10% (`sf2loki_salesforce_limit_remaining` / `sf2loki_salesforce_limit_max`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-ingest-lag-high` | warning | p95 ingest lag above 15m (900s), sustained 10m (`sf2loki_ingest_lag_seconds_bucket`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-loki-push-failing` | critical | Loki push failure rate above 5% over 5m (`sf2loki_loki_push_total`) | Prometheus/OTLP (`grafanacloud-prom`) |

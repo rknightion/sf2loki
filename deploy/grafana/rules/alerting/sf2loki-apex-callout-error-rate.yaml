@@ -21,18 +21,18 @@ spec:
     service: sf2loki
   annotations:
     summary: Apex callout error rate above 10%
-    description: Salesforce ApexCallout error rate is {{ $values.A.Value }}% over the last 10m.
+    description: Salesforce ApexCallout error rate is {{ $values.A.Value }}% over six hours, with at least 20 callouts.
   expressions:
     A:
       source: true
       datasourceUID: grafanacloud-logs
       queryType: instant
       relativeTimeRange:
-        from: 10m
+        from: 6h
         to: 0s
       model:
         refId: A
-        expr: sum(count_over_time({job="sf2loki", event_type="ApexCallout", source="eventlogfile"} | json s="SUCCESS" | s="0" [10m])) / sum(count_over_time({job="sf2loki", event_type="ApexCallout", source="eventlogfile"}[10m])) * 100
+        expr: sum(count_over_time({job="sf2loki", event_type="ApexCallout", source="eventlogfile"} | json s="SUCCESS" | s="0" [6h])) / sum(count_over_time({job="sf2loki", event_type="ApexCallout", source="eventlogfile"}[6h])) * 100 and sum(count_over_time({job="sf2loki", event_type="ApexCallout", source="eventlogfile"}[6h])) >= 20
         queryType: instant
         datasource:
           type: loki
