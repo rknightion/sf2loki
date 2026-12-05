@@ -43,7 +43,9 @@ from typing import Any
 
 import httpx
 
-from sf2loki.auth.jwt_auth import TokenProvider
+# Reuse the daemon's label policy rather than duplicating it. app does not import backfill.
+from sf2loki.app import build_static_labels, deployment_static_labels
+from sf2loki.auth.jwt_auth import AuthError, TokenProvider
 from sf2loki.config import EVENT_TYPE_WILDCARD, Config, EventLogFileTypeConfig
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
@@ -732,8 +734,8 @@ async def run_backfill(
     ``cfg`` must be a single-org view (see ``config.as_single_org_view``): the CLI
     resolves ``--org`` to one org before calling, so ``cfg.salesforce`` is set.
 
-    ``org_name`` namespaces the checkpoint key per org (issue #40) — the CLI
-    should pass the resolved org's ``name`` (``config.select_org``/
+    ``org_name`` labels the stream and namespaces the checkpoint key per org.
+    The CLI should pass the resolved org's ``name`` (``config.select_org``/
     ``resolved_orgs()``; empty for single-org configs, which keeps the legacy
     unprefixed key). ``legacy_fallback`` should be set only for the FIRST
     configured org (mirroring ``app.py``'s ``legacy_fallback=(index == 0)`` for
@@ -756,7 +758,6 @@ async def run_backfill(
 
     stats = _RunStats()
     ingest_clock = _IngestClock(datetime.now(UTC))
-    static_labels = dict(cfg.sink.loki.labels)
     # Same redaction/filter rules the daemon's EventLogFile source applies —
     # backfilled history must not leak fields the live path redacts.
     salt = cfg.sources.transform_salt.get_secret_value() if cfg.sources.transform_salt else ""
@@ -767,6 +768,38 @@ async def run_backfill(
     t0 = time.monotonic()
     exit_code = 0
     try:
+        try:
+            # TokenProvider uses the configured ID when set, otherwise Salesforce userinfo.
+            org_id: object = await tokens.org_id()
+        except AuthError, KeyError, TypeError, ValueError:
+            org_id = None
+        if not isinstance(org_id, str) or not org_id.strip():
+            # AuthError can include a raw OAuth response. Print the remedy, not the body.
+            msg = (
+                f"{_LOG_PREFIX}: could not resolve the Salesforce org ID; "
+                "check Salesforce authentication and the openid scope, "
+                "or configure salesforce.org_id for the selected org"
+            )
+            log.error(msg)
+            print(msg, file=sys.stderr)
+            return 1
+
+        operator_labels = cfg.sink.loki.labels
+        if org_name:
+            # The original multi-org config forbids static per-org identity labels.
+            # Keep the selected org authoritative even in a derived config view.
+            static_labels = {
+                **deployment_static_labels(operator_labels),
+                "org": org_name,
+                "environment": cfg.salesforce.environment,
+                "sf_org_id": org_id,
+            }
+        else:
+            static_labels = build_static_labels(
+                environment=cfg.salesforce.environment,
+                org_id=org_id,
+                operator_labels=operator_labels,
+            )
         resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
         for event_type in resolved_types:
             ok = await _process_event_type(

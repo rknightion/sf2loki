@@ -95,6 +95,20 @@ sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
 
+Backfilled streams carry `job=sf2loki`, `service_name=sf2loki`, the selected Salesforce
+`environment` and `sf_org_id`, plus `source=eventlogfile` and the `event_type`. Multi-org
+backfills also carry `org` with the selected org name. Single-org deployments can override
+the identity defaults with `sink.loki.labels`. In multi-org deployments, keep `org`,
+`environment` and `sf_org_id` per org rather than setting them in `sink.loki.labels`.
+Event-time backfills add `backfill="true"`; `--ingest-timestamps` does not. If the org ID is
+not configured, backfill resolves it through Salesforce userinfo (requires the `openid`
+scope) and stops before pushing if the lookup fails.
+
+Older backfills that lacked these identity labels remain in their original Loki streams.
+Upgrading does not relabel those records or reset backfill checkpoints. If you deliberately
+replay that history, new pushes use the new label set and can duplicate records across
+streams.
+
 Prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls used,
 elapsed time).
 

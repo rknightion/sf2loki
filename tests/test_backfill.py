@@ -37,6 +37,7 @@ from sf2loki.state.file_store import FileCheckpointStore
 LOGIN_URL = "https://login.salesforce.com"
 INSTANCE_URL = "https://myorg.my.salesforce.com"
 TOKEN_ENDPOINT = f"{LOGIN_URL}/services/oauth2/token"
+USERINFO_URL = f"{INSTANCE_URL}/services/oauth2/userinfo"
 QUERY_URL = f"{INSTANCE_URL}/services/data/v60.0/query"
 LOKI_URL = "http://loki:3100/loki/api/v1/push"
 
@@ -94,9 +95,12 @@ def _make_cfg(tmp_path, private_key_pem: str, **overrides: object) -> Config:
     return Config(**merged)
 
 
-def _mock_token() -> None:
+def _mock_token() -> respx.Route:
     respx.post(TOKEN_ENDPOINT).mock(
         return_value=httpx.Response(200, json={"access_token": "tok", "instance_url": INSTANCE_URL})
+    )
+    return respx.get(USERINFO_URL).mock(
+        return_value=httpx.Response(200, json={"organization_id": "synthetic-org-a"})
     )
 
 
@@ -328,8 +332,8 @@ async def test_files_pushed_oldest_file_first(tmp_path, private_key_pem: str) ->
 async def test_default_strategy_adds_backfill_label_and_true_timestamps(
     tmp_path, private_key_pem: str
 ) -> None:
-    cfg = _make_cfg(tmp_path, private_key_pem)
-    _mock_token()
+    cfg = _make_cfg(tmp_path, private_key_pem, salesforce={"environment": "sandbox"})
+    userinfo = _mock_token()
     f1 = _file("f1", "Login", _created(1))
     _mock_list_files({"Login": [f1]})
     row_ts = _ts(1)
@@ -349,9 +353,16 @@ async def test_default_strategy_adds_backfill_label_and_true_timestamps(
     assert code == 0
     body = _decode_pushes(route)[0]
     stream = body["streams"][0]  # type: ignore[index]
-    assert stream["stream"]["backfill"] == "true"  # type: ignore[index]
-    assert stream["stream"]["source"] == "eventlogfile"  # type: ignore[index]
-    assert stream["stream"]["event_type"] == "Login"  # type: ignore[index]
+    assert stream["stream"] == {  # type: ignore[index]
+        "job": "sf2loki",
+        "service_name": "sf2loki",
+        "environment": "sandbox",
+        "sf_org_id": "synthetic-org-a",
+        "source": "eventlogfile",
+        "event_type": "Login",
+        "backfill": "true",
+    }
+    assert userinfo.call_count == 1
     pushed_ts_ns = int(stream["values"][0][0])  # type: ignore[index]
     expected = datetime.strptime(row_ts, "%Y%m%d%H%M%S.%f").replace(tzinfo=UTC)
     assert abs(pushed_ts_ns - int(expected.timestamp() * 1_000_000_000)) < 1_000_000_000
@@ -361,7 +372,7 @@ async def test_default_strategy_adds_backfill_label_and_true_timestamps(
 async def test_ingest_timestamps_mode_preserves_event_time_no_backfill_label_monotonic(
     tmp_path, private_key_pem: str
 ) -> None:
-    cfg = _make_cfg(tmp_path, private_key_pem)
+    cfg = _make_cfg(tmp_path, private_key_pem, salesforce={"environment": "sandbox"})
     _mock_token()
     f1 = _file("f1", "Login", _created(1))
     _mock_list_files({"Login": [f1]})
@@ -385,7 +396,14 @@ async def test_ingest_timestamps_mode_preserves_event_time_no_backfill_label_mon
     assert code == 0
     body = _decode_pushes(route)[0]
     stream = body["streams"][0]  # type: ignore[index]
-    assert "backfill" not in stream["stream"]  # type: ignore[index]
+    assert stream["stream"] == {  # type: ignore[index]
+        "job": "sf2loki",
+        "service_name": "sf2loki",
+        "environment": "sandbox",
+        "sf_org_id": "synthetic-org-a",
+        "source": "eventlogfile",
+        "event_type": "Login",
+    }
     values = stream["values"]  # type: ignore[index]
     ts_values = [int(v[0]) for v in values]
     assert ts_values == sorted(ts_values)
@@ -407,7 +425,9 @@ async def test_static_sink_labels_are_merged_onto_every_stream(
     tmp_path, private_key_pem: str
 ) -> None:
     cfg = _make_cfg(
-        tmp_path, private_key_pem, sink={"loki": {"labels": {"environment": "bf-test"}}}
+        tmp_path,
+        private_key_pem,
+        sink={"loki": {"labels": {"service_name": "salesforce", "environment": "bf-test"}}},
     )
     _mock_token()
     f1 = _file("f1", "Login", _created(1))
@@ -427,7 +447,94 @@ async def test_static_sink_labels_are_merged_onto_every_stream(
 
     assert code == 0
     body = _decode_pushes(route)[0]
-    assert body["streams"][0]["stream"]["environment"] == "bf-test"  # type: ignore[index]
+    assert body["streams"][0]["stream"] == {  # type: ignore[index]
+        "job": "sf2loki",
+        "service_name": "salesforce",
+        "environment": "bf-test",
+        "sf_org_id": "synthetic-org-a",
+        "source": "eventlogfile",
+        "event_type": "Login",
+        "backfill": "true",
+    }
+
+
+@respx.mock
+async def test_named_orgs_push_to_distinct_streams(tmp_path, private_key_pem: str) -> None:
+    cfg = _make_cfg(
+        tmp_path, private_key_pem, sink={"loki": {"labels": {"service_name": "salesforce"}}}
+    )
+    userinfo = _mock_token()
+    userinfo.side_effect = [
+        httpx.Response(200, json={"organization_id": "synthetic-org-a"}),
+        httpx.Response(200, json={"organization_id": "synthetic-org-b"}),
+    ]
+    _mock_list_files({"Login": [_file("f1", "Login", _created(1))]})
+    _mock_downloads({"f1": _csv([(_ts(1), "row")])})
+    route = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    for name in ("a", "b"):
+        assert (
+            await run_backfill(
+                cfg,
+                since=datetime(2026, 6, 1, tzinfo=UTC),
+                until=None,
+                event_types=["Login"],
+                interval="Daily",
+                ingest_timestamps=False,
+                concurrency=1,
+                org_name=name,
+            )
+            == 0
+        )
+
+    assert [body["streams"][0]["stream"] for body in _decode_pushes(route)] == [  # type: ignore[index]
+        {
+            "job": "sf2loki",
+            "service_name": "salesforce",
+            "environment": "production",
+            "sf_org_id": f"synthetic-org-{name}",
+            "org": name,
+            "source": "eventlogfile",
+            "event_type": "Login",
+            "backfill": "true",
+        }
+        for name in ("a", "b")
+    ]
+    assert userinfo.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(403, "synthetic response body"), (200, "{}"), (200, '{"organization_id": ""}')],
+)
+@respx.mock
+async def test_failed_userinfo_aborts_before_listing_or_push(
+    tmp_path, private_key_pem: str, capsys: pytest.CaptureFixture[str], status: int, body: str
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    userinfo = _mock_token()
+    userinfo.return_value = httpx.Response(status, text=body)
+    listings = _mock_list_files({"Login": [_file("f1", "Login", _created(1))]})
+    _mock_downloads({"f1": _csv([(_ts(1), "row")])})
+    route = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "could not resolve the Salesforce org ID" in err
+    assert body not in err
+    assert userinfo.call_count == 1
+    assert not listings
+    assert not route.called
 
 
 # ---------------------------------------------------------------------------
