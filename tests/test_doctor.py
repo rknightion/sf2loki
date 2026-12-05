@@ -1143,8 +1143,11 @@ async def test_check_state_object_azure_only_probes_separate_blob(
 ) -> None:
     from sf2loki.config import StateConfig
 
-    state = StateConfig(
-        store="azure", azure={"container": "checkpoints", "connection_string_file": "/mount/secret"}
+    state = StateConfig.model_validate(
+        {
+            "store": "azure",
+            "azure": {"container": "checkpoints", "connection_string_file": "/mount/secret"},
+        }
     )
     fake_store = _FakeCheckpointStore()
     seen: list[StateConfig] = []

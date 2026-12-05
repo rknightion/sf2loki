@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -15,7 +16,9 @@ from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictEr
 
 
 def config(**azure: Any) -> StateConfig:
-    return StateConfig(store="azure", azure={"container": "checkpoints", **azure})
+    return StateConfig.model_validate(
+        {"store": "azure", "azure": {"container": "checkpoints", **azure}}
+    )
 
 
 def test_azure_requires_container_and_auth_location() -> None:
@@ -104,12 +107,12 @@ class Blob:
 
 @pytest.fixture
 async def store(monkeypatch: pytest.MonkeyPatch):
-    from sf2loki.state.azure_store import AzureCheckpointStore
+    module = importlib.import_module("sf2loki.state.azure_store")
 
     monkeypatch.setattr("sf2loki.state.s3_store._WAIT_MIN", 0)
     monkeypatch.setattr("sf2loki.state.s3_store._WAIT_MAX", 0)
     blob = Blob()
-    store = AzureCheckpointStore(
+    store = module.AzureCheckpointStore(
         config(account_url="https://account.example.invalid").azure, client_factory=blob.connect
     )
     try:
