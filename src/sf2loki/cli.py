@@ -227,6 +227,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     state_delete_parser.add_argument("key")
     state_delete_parser.add_argument("--force", action="store_true", help=state_force_help)
 
+    state_export_parser = state_subparsers.add_parser(
+        "export", help="Write checkpoints as a JSON object to stdout."
+    )
+    state_export_parser.add_argument("--force", action="store_true", help=state_force_help)
+
+    state_import_parser = state_subparsers.add_parser(
+        "import", help="Merge checkpoints from a JSON object on stdin."
+    )
+    state_import_parser.add_argument("--force", action="store_true", help=state_force_help)
+    state_import_parser.add_argument(
+        "--if-empty", action="store_true", help="Refuse if the store already contains checkpoints."
+    )
+
     args = parser.parse_args(argv)
 
     if args.command == "config":
@@ -290,12 +303,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     if args.command == "state":
-        from sf2loki.statecmd import run_state_delete, run_state_set, run_state_show
+        from sf2loki.statecmd import (
+            run_state_delete,
+            run_state_export,
+            run_state_import,
+            run_state_set,
+            run_state_show,
+        )
 
         if args.state_command == "show":
             return uvloop.run(run_state_show(args.config, key_glob=args.key_glob, force=args.force))
         if args.state_command == "set":
             return uvloop.run(run_state_set(args.config, args.key, args.value, force=args.force))
+        if args.state_command == "export":
+            return uvloop.run(run_state_export(args.config, force=args.force))
+        if args.state_command == "import":
+            return uvloop.run(
+                run_state_import(args.config, if_empty=args.if_empty, force=args.force)
+            )
         return uvloop.run(run_state_delete(args.config, args.key, force=args.force))
 
     if args.check:
