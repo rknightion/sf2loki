@@ -41,7 +41,10 @@ fullnameOverride: ""
 # ── ServiceAccount ──────────────────────────────────────────────────────────────
 serviceAccount:
   create: true
-  # Name of the SA to create/use. Defaults to the chart fullname when empty.
+  # When empty, use the chart fullname if create is true, or the namespace's
+  # default ServiceAccount if create is false. HA rejects any name that resolves
+  # to default. With create: false and ha.enabled: true, name an existing,
+  # dedicated ServiceAccount in the release namespace.
   name: ""
   # Annotations — e.g. an IRSA role-arn (EKS) or iam.gke.io/gcp-service-account (GKE)
   # so the pod can reach an S3/GCS state store via workload identity.
@@ -433,6 +436,7 @@ config:
 #           lookback: 1h  # Initial window to fetch on first run (no checkpoint).
 #           users: [integration@example.com]  # Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user.
 #           max_body_bytes: 5242880  # Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped.
+#           download_max_age: 2h  # Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance.
 #           sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything.
 #           # Rules run on the decoded payload BEFORE field routing, label promotion,
 #           # and timestamp extraction — so redacting the timestamp column triggers the
@@ -569,6 +573,7 @@ config:
       lookback: 1h  # Initial window to fetch on first run (no checkpoint).
       users: [integration@example.com]  # Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user.
       max_body_bytes: 5242880  # Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped.
+      download_max_age: 2h  # Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance.
       sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything.
       # Rules run on the decoded payload BEFORE field routing, label promotion,
       # and timestamp extraction — so redacting the timestamp column triggers
@@ -615,7 +620,7 @@ config:
         daily_byte_budget: 0  # Maximum pre-compression bytes pushed per UTC day; 0 disables. The used counter persists in the state store, so restarts don't reset it. WARN at 80%, ERROR + budget_action at 100%.
         budget_action: pause  # What to do when the daily budget is exhausted: pause (hold pushes + checkpoints until the next UTC day; data delayed, never lost, readiness reports degraded) | drop (keep running, discard over-budget entries).
       labels: {environment: prod}  # Static stream labels merged onto every push (job + sf_org_id are added automatically).
-      structured_metadata_fields: [replay_id, schema_id, event_uuid, user_id, username, source_ip, session_key]  # Event fields promoted to Loki structured metadata (not stream labels).
+      structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey]  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
   state:  # Checkpoint/state store settings.
     store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra).
     file:  # File-backed state store settings.

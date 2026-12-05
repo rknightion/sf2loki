@@ -57,10 +57,11 @@ logic below); only the across-type ordering becomes concurrent. Entries from
 concurrently-running types interleave into the yielded stream, which is safe
 because the pipeline commits the most recent checkpoint value *per key* — an
 interleaved Login row and API row never contend for the same key. A
-REQUEST_LIMIT_EXCEEDED throttle sets a shared ``asyncio.Event``: a type that
-hasn't started yet (still waiting on the semaphore) skips entirely; a type
-already running finishes under its own unchanged internal logic (which may
-itself detect the same throttle and stop early). See ``_process_cycle``.
+REQUEST_LIMIT_EXCEEDED throttle sets a shared ``asyncio.Event``. If EventType
+discovery was throttled, the event is set before any worker runs and the whole
+cycle is skipped. If a worker is throttled, types waiting on the semaphore
+skip entirely; types already running finish under their own unchanged logic
+(which may detect the same throttle and stop early). See ``_process_cycle``.
 """
 
 from __future__ import annotations
@@ -332,16 +333,19 @@ class EventLogFileSource:
         downloading its next file — propagates backpressure all the way to
         the Salesforce calls, exactly as the fully-sequential version did.
 
-        Throttle abort: when a worker's ``_process_event_type`` run finishes
-        having set ``self._cycle_throttled`` (REQUEST_LIMIT_EXCEEDED), this
-        sets ``throttle_event``. A type that hasn't started yet (still queued
-        behind the semaphore) checks the event and skips outright — mirroring
+        Throttle abort: seed ``throttle_event`` from ``self._cycle_throttled``
+        before starting workers, so throttled discovery skips the whole cycle.
+        If a worker itself hits REQUEST_LIMIT_EXCEEDED, it sets the event when
+        its ``_process_event_type`` run finishes. A type still queued behind
+        the semaphore checks the event and skips outright, mirroring
         the old "break the remaining types" abort. A type already running is
         NOT interrupted: it keeps going under its own unchanged internal
         logic (which independently detects and reacts to the same throttle).
         """
         queue: asyncio.Queue[LogEntry | _CycleDone] = asyncio.Queue(maxsize=1)
         throttle_event = asyncio.Event()
+        if self._cycle_throttled:
+            throttle_event.set()
         semaphore = asyncio.Semaphore(self._cfg.concurrency)
 
         async def worker(type_cfg: EventLogFileTypeConfig) -> None:
@@ -403,8 +407,8 @@ class EventLogFileSource:
         interval, drop any in ``exclude``, and fold in the explicit per-type
         entries (which always win, so their structured-metadata / label overrides
         apply). Re-run each cycle, so newly-enabled EventTypes are picked up
-        without a restart. A discovery failure is non-fatal: fall back to the
-        explicit types so a transient error can't stop ingestion.
+        without a restart. A discovery failure falls back to the explicit types
+        unless the API budget is exhausted, in which case no type runs this cycle.
         """
         explicit = [t for t in self._cfg.event_types if t.name != EVENT_TYPE_WILDCARD]
         if not self._cfg.discover:
@@ -413,14 +417,21 @@ class EventLogFileSource:
         try:
             discovered = await self._client.list_event_types(self._cfg.interval)
         except EventLogFileError as exc:
+            self._metrics.soql_poll_errors.labels(source="eventlogfile", object="discovery").inc()
             if isinstance(exc, EventLogFileThrottledError):
                 self._cycle_throttled = True
-            self._metrics.soql_poll_errors.labels(source="eventlogfile", object="discovery").inc()
-            _log.warning(
-                "eventlogfile: EventType discovery failed; using %d explicit type(s) only: %s",
-                len(explicit),
-                exc,
-            )
+                _log.warning(
+                    "eventlogfile: EventType discovery throttled; abandoning poll cycle "
+                    "and skipping %d explicit type(s): %s",
+                    len(explicit),
+                    exc,
+                )
+            else:
+                _log.warning(
+                    "eventlogfile: EventType discovery failed; using %d explicit type(s) only: %s",
+                    len(explicit),
+                    exc,
+                )
             return explicit
 
         exclude = set(self._cfg.exclude)

@@ -20,8 +20,7 @@ _REQUEST_LIMIT_ERROR_CODE = "REQUEST_LIMIT_EXCEEDED"
 
 
 class SoqlError(Exception):
-    """Raised when the Salesforce SOQL query endpoint returns a non-2xx (non-401) response
-    or the request fails at the transport layer (connect/read/timeout)."""
+    """Raised on a failed SOQL request or a malformed successful response."""
 
 
 class SoqlThrottledError(SoqlError):
@@ -30,6 +29,25 @@ class SoqlThrottledError(SoqlError):
     Callers should back off (skip to the next poll interval) rather than retry
     immediately; Salesforce sends no Retry-After.
     """
+
+
+def _malformed_response(response: httpx.Response, reason: str) -> SoqlError:
+    # Gateway responses may carry private data in the body or header parameters.
+    # Report only known media types and the size, never a body prefix or an arbitrary header.
+    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if not media_type:
+        media_type = "missing"
+    elif media_type not in {
+        "application/json",
+        "application/octet-stream",
+        "text/html",
+        "text/plain",
+    }:
+        media_type = "other"
+    return SoqlError(
+        f"SOQL response {reason} "
+        f"(HTTP {response.status_code}, content-type {media_type}, {len(response.content)} bytes)"
+    )
 
 
 def to_soql_datetime_literal(value: str) -> str:
@@ -63,8 +81,8 @@ class SoqlClient:
     - One transparent retry on 401 (token invalidation + re-mint).
     - :class:`SoqlThrottledError` on 403 ``REQUEST_LIMIT_EXCEEDED`` (plus the
       ``salesforce_api_throttled`` metric).
-    - :class:`SoqlError` on any other non-2xx response or transport failure —
-      callers only ever see the SoqlError family.
+    - :class:`SoqlError` on other non-2xx responses, transport failures or
+      malformed 2xx bodies (including invalid JSON and non-object JSON).
     """
 
     def __init__(
@@ -122,8 +140,22 @@ class SoqlClient:
                     )
                 raise SoqlError(f"SOQL query failed: HTTP {response.status_code} — {response.text}")
 
-            body = response.json()
-            for record in body.get("records", []):
+            try:
+                body = response.json()
+            except ValueError, RecursionError:
+                # Avoid including decoder diagnostics that can contain response bytes.
+                raise _malformed_response(
+                    response, "was not JSON or could not be decoded"
+                ) from None
+            if not isinstance(body, dict):
+                raise _malformed_response(response, "JSON had an invalid shape: expected an object")
+
+            records = body.get("records", [])
+            if not isinstance(records, list):
+                raise _malformed_response(response, "records must be an array")
+            if not all(isinstance(record, dict) for record in records):
+                raise _malformed_response(response, "each record must be an object")
+            for record in records:
                 yield record
 
             # Pagination: nextRecordsUrl is an absolute path (e.g. /services/data/...)

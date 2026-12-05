@@ -290,6 +290,25 @@ async def test_non_object_state_document_raises_actionable_error() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [b'{"k1": "v1"', b"\xff\xfe", b'{"k1": "\xed\xa0\x80"}'],
+    ids=["truncated", "invalid-bom", "invalid-utf8-in-json"],
+)
+async def test_load_reports_corrupt_object_without_retrying(body: bytes) -> None:
+    store, backend, _ = make_store()
+    backend._objects[("test-bucket", "sf2loki/state.json")] = (body, 1)
+
+    with pytest.raises(StateObjectCorruptError) as err:
+        await store.load("k1")
+
+    assert "gs://test-bucket/sf2loki/state.json" in str(err.value)
+    assert "restore a known-good copy" in str(err.value)
+    assert backend.download_metadata_calls == 1
+    assert backend.download_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_close_exits_client_context() -> None:
     store, _, factory = make_store()
     await store.load("k1")  # forces the client to be created (entered)

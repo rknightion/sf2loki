@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -970,6 +971,66 @@ def make_big_object_cfg(
     )
 
 
+def _big_object_row(identifier: str, timestamp: str) -> dict[str, str]:
+    return {
+        "Id": "000000000000000AAA",
+        "EventIdentifier": identifier,
+        "EventDate": timestamp,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["LoginEvent", "ApiEvent"])
+@respx.mock
+async def test_big_object_placeholder_id_is_not_the_row_key(tmp_path: Path, name: str) -> None:
+    """Equal placeholder IDs do not collapse rows, including on same-time restart."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    path = tmp_path / "state.json"
+    store = FileCheckpointStore(path)
+    key = f"eventlog_objects:{name}"
+    timestamp = "2026-06-30T10:00:00.000+0000"
+    placeholder = "000000000000000AAA"
+    await store.commit(key, json.dumps({"last_ts": timestamp, "ids": [placeholder]}))
+    records = [
+        {
+            "Id": placeholder,
+            "EventDate": timestamp,
+            "EventIdentifier": f"{i:08x}-0000-4000-8000-000000000000",
+        }
+        for i in range(3)
+    ]
+    respx.get(_query_url()).mock(
+        return_value=httpx.Response(200, json={"records": records, "done": True})
+    )
+
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        cfg = make_big_object_cfg(name=name)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        entries = [e async for e in source.events(store, asyncio.Event())]
+        identifiers = {r["EventIdentifier"] for r in records}
+        assert {json.loads(e.line)["EventIdentifier"] for e in entries} == identifiers
+        assert len(entries) == len(identifiers)
+
+        # Crash part way through the batch: only the first entry was committed.
+        await store.commit(key, entries[0].checkpoint.value)
+        store.close()
+        store = FileCheckpointStore(path)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        resumed = [e async for e in source.events(store, asyncio.Event())]
+        known = json.loads(entries[0].line)["EventIdentifier"]
+        assert {json.loads(e.line)["EventIdentifier"] for e in resumed} == identifiers - {known}
+        assert len(resumed) == len(identifiers) - 1
+
+        await store.commit(key, resumed[-1].checkpoint.value)
+        store.close()
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        reopened = FileCheckpointStore(path)
+        assert [e async for e in source.events(reopened, asyncio.Event())] == []
+        reopened.close()
+
+
 @pytest.mark.asyncio
 @respx.mock
 async def test_big_object_query_uses_desc_and_emits_ascending(
@@ -985,8 +1046,8 @@ async def test_big_object_query_uses_desc_and_emits_ascending(
             200,
             json={
                 "records": [
-                    {"Id": "b", "EventDate": "2026-06-30T10:02:00.000+0000"},
-                    {"Id": "a", "EventDate": "2026-06-30T10:01:00.000+0000"},
+                    _big_object_row("b", "2026-06-30T10:02:00.000+0000"),
+                    _big_object_row("a", "2026-06-30T10:01:00.000+0000"),
                 ],
                 "done": True,
             },
@@ -1022,21 +1083,21 @@ async def test_big_object_ratchets_upper_bound_across_pages(
     store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
     captured: list[str] = []
 
-    # page 1: 200 rows newest->oldest (minute 200 down to 1), oldest = 10:01:00 (Id "p1-199").
+    # page 1: 200 rows newest->oldest (minute 200 down to 1), oldest = 10:01:00.
     # Built from a real datetime so every timestamp is valid and strictly descending.
     base = datetime(2026, 6, 30, 10, 0, 0, tzinfo=UTC)
     page1 = [
-        {
-            "Id": f"p1-{i}",
-            "EventDate": (base + timedelta(minutes=200 - i)).strftime("%Y-%m-%dT%H:%M:%S.000+0000"),
-        }
+        _big_object_row(
+            f"p1-{i}",
+            (base + timedelta(minutes=200 - i)).strftime("%Y-%m-%dT%H:%M:%S.000+0000"),
+        )
         for i in range(200)
     ]
     oldest1 = page1[-1]["EventDate"]  # 2026-06-30T10:01:00.000+0000
     # page 2: short page, older, PLUS a re-fetched boundary tie at oldest1 (deduped)
     page2 = [
-        {"Id": "p1-199", "EventDate": oldest1},  # boundary tie, already seen
-        {"Id": "p2-a", "EventDate": "2026-06-30T09:59:00.000+0000"},
+        _big_object_row("p1-199", oldest1),  # boundary tie, already seen
+        _big_object_row("p2-a", "2026-06-30T09:59:00.000+0000"),
     ]
 
     def _capture(request: httpx.Request) -> httpx.Response:
@@ -1057,8 +1118,8 @@ async def test_big_object_ratchets_upper_bound_across_pages(
     assert len(captured) == 2  # ratcheted to a second page
     # 2nd query re-bounds with <= the oldest of page 1 (tie-safe, not strict <)
     assert f"EventDate <= {to_soql_datetime_literal(oldest1)}" in captured[1]
-    # 201 distinct ids emitted (200 from page1 + 1 new from page2; the tie deduped)
-    ids = [json.loads(e.checkpoint.value)["ids"][-1] for e in entries]
+    # 201 distinct keys emitted (200 from page1 + 1 new from page2; the tie deduped)
+    ids = [json.loads(e.checkpoint.value)["event_identifiers"][-1] for e in entries]
     assert ids.count("p1-199") == 1
     assert "p2-a" in ids
     assert len(entries) == 201
@@ -1066,31 +1127,68 @@ async def test_big_object_ratchets_upper_bound_across_pages(
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_big_object_full_page_all_seen_terminates(
-    tmp_path: pytest.TempPathFactory,
-) -> None:
-    """A full page that adds no new ids stops the drain (no hot loop)."""
-    store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
-    page = [{"Id": f"x{i}", "EventDate": "2026-06-30T10:00:00.000+0000"} for i in range(200)]
+async def test_big_object_undrained_tie_does_not_emit_newer_records(tmp_path: Path) -> None:
+    """If the tie query ignores the key range, neither newer rows nor ties may ship."""
+    from sf2loki.salesforce.soql_client import SoqlClient
 
-    calls = {"n": 0}
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    floor = "2026-06-30T09:00:00Z"
+    await store.commit(key, floor)
+    timestamp = "2026-06-30T10:00:00.000+0000"
+    ties = [_big_object_row(f"{i:08x}-0000-4000-8000-000000000000", timestamp) for i in range(200)]
+    newer = _big_object_row("newer", "2026-06-30T11:00:00.000+0000")
+    calls = 0
 
     def _capture(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        # Always return the SAME full page of ties -> second query adds nothing new
+        nonlocal calls
+        calls += 1
+        # The first bounded range incorrectly gives back the entire seed page.
+        page = [newer, *ties[:199]] if calls == 1 else ties
         return httpx.Response(200, json={"records": page, "done": True})
 
     respx.get(_query_url()).mock(side_effect=_capture)
-
     async with httpx.AsyncClient() as client:
-        from sf2loki.salesforce.soql_client import SoqlClient
-
         soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
         source = EventLogObjectsSource(make_big_object_cfg(), soql, sm_fields=[], poll_once=True)
-        entries = [e async for e in source.events(store, asyncio.Event())]
+        assert [e async for e in source.events(store, asyncio.Event())] == []
 
-    assert len(entries) == 200  # the 200 distinct ties, emitted once
-    assert calls["n"] == 2  # one ratchet, then the all-seen guard stops it
+    assert calls == 3
+    assert await store.load(key) == floor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unusable", [{}, {"EventIdentifier": " "}, {"EventIdentifier": 123}])
+@respx.mock
+async def test_big_object_missing_key_does_not_advance(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, unusable: dict[str, object]
+) -> None:
+    """A newer valid row must not hide an unidentifiable older row in the window."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    floor = "2026-06-30T09:00:00Z"
+    await store.commit(key, floor)
+    respx.get(_query_url()).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "records": [
+                    _big_object_row("newer", "2026-06-30T11:00:00Z"),
+                    {"Id": "000000000000000AAA", "EventDate": "2026-06-30T10:00:00Z", **unusable},
+                ],
+                "done": True,
+            },
+        )
+    )
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(make_big_object_cfg(), soql, sm_fields=[], poll_once=True)
+        assert [e async for e in source.events(store, asyncio.Event())] == []
+
+    assert await store.load(key) == floor
+    assert "no usable EventIdentifier" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1114,19 +1212,13 @@ async def test_big_object_throttle_aborts_without_crashing(
 async def test_big_object_boundary_record_deduped_across_cycles(
     tmp_path: pytest.TempPathFactory,
 ) -> None:
-    """A big_object's >= watermark query is inclusive (tie-safe), so a poll cycle
-    that resumes from a stored checkpoint re-fetches the boundary record whose
-    timestamp equals the committed watermark. ``_drain_big_object`` only dedups
-    WITHIN one drain (its own ``collected`` dict) — it has no memory of the
-    PREVIOUS cycle's committed id window — so without a cross-cycle filter that
-    boundary record would be re-emitted as a duplicate LogEntry every cycle.
-    Mirrors ``test_boundary_tie_records_deduped_by_id`` for the ASC path."""
+    """A committed identifier at the inclusive lower boundary does not ship again."""
     store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
     boundary_ts = "2026-06-30T10:00:00.000+0000"
     boundary_id = "a"
     await store.commit(
         "eventlog_objects:LoginEvent",
-        json.dumps({"last_ts": boundary_ts, "ids": [boundary_id]}),
+        json.dumps({"last_ts": boundary_ts, "ids": [], "event_identifiers": [boundary_id]}),
     )
 
     # DESC drain: newest first. "b" is strictly newer than the committed
@@ -1137,8 +1229,8 @@ async def test_big_object_boundary_record_deduped_across_cycles(
             200,
             json={
                 "records": [
-                    {"Id": "b", "EventDate": "2026-06-30T10:01:00.000+0000"},
-                    {"Id": boundary_id, "EventDate": boundary_ts},
+                    _big_object_row("b", "2026-06-30T10:01:00.000+0000"),
+                    _big_object_row(boundary_id, boundary_ts),
                 ],
                 "done": True,
             },
@@ -1153,9 +1245,9 @@ async def test_big_object_boundary_record_deduped_across_cycles(
         entries = [e async for e in source.events(store, asyncio.Event())]
 
     assert len(entries) == 1
-    assert '"Id": "b"' in entries[0].line
+    assert json.loads(entries[0].line)["EventIdentifier"] == "b"
     final = json.loads(entries[0].checkpoint.value)
-    assert boundary_id in final["ids"] and "b" in final["ids"]
+    assert final["event_identifiers"] == ["b"]  # older boundaries cannot be returned again
 
 
 @pytest.mark.asyncio
@@ -1205,10 +1297,10 @@ async def test_big_object_drain_aborts_on_stop_without_committing(
 
     base = datetime(2026, 6, 30, 10, 0, 0, tzinfo=UTC)
     full_page = [
-        {
-            "Id": f"p-{i}",
-            "EventDate": (base + timedelta(minutes=200 - i)).strftime("%Y-%m-%dT%H:%M:%S.000+0000"),
-        }
+        _big_object_row(
+            f"p-{i}",
+            (base + timedelta(minutes=200 - i)).strftime("%Y-%m-%dT%H:%M:%S.000+0000"),
+        )
         for i in range(200)  # a full page -> the drain would ratchet to page 2
     ]
     calls = {"n": 0}
@@ -1286,48 +1378,174 @@ async def test_asc_more_than_page_limit_ties_drains_completely(
     assert "r249" in final["ids"]
 
 
-@pytest.mark.asyncio
-@respx.mock
-async def test_big_object_more_than_page_limit_ties_drains_completely(
-    tmp_path: pytest.TempPathFactory,
-) -> None:
-    """The DESC symmetric fix: >_PAGE_LIMIT tied records at the ratchet bound
-    must fully drain via a page-aware id-window escape (NOT IN pagination),
-    not stop after the first page. Big Objects reject a compound ORDER BY, so
-    this mirrors the ASC path's Id tiebreak without one."""
-    store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
-    tie_ts = "2026-06-30T10:00:00.000+0000"
-    ids = [f"x{i:03d}" for i in range(250)]
-
-    call_count = 0
+def _mock_big_object_query(records: list[dict[str, str]]) -> list[str]:
+    """Serve timestamp-sorted rows under the actual SOQL window and key bounds."""
+    range_queries: list[str] = []
+    rows = [(to_soql_datetime_literal(row["EventDate"]), row) for row in records]
 
     def side_effect(request: httpx.Request) -> httpx.Response:
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            page_ids = ids[:200]
-        elif call_count == 2:
-            page_ids = ids[200:]
-        else:
-            page_ids = []
-        return httpx.Response(
-            200,
-            json={"records": [{"Id": i, "EventDate": tie_ts} for i in page_ids], "done": True},
+        query = request.url.params["q"]
+        where = re.fullmatch(
+            r"SELECT FIELDS\(ALL\) FROM LoginEvent WHERE (.+) ORDER BY EventDate DESC LIMIT 200",
+            query,
         )
+        assert where is not None
+        clause = where[1]
+        partition = re.fullmatch(
+            r"EventDate = (\S+)(?: AND EventIdentifier >= '([^']+)')?"
+            r"(?: AND EventIdentifier <= '([^']+)')?",
+            clause,
+        )
+        if partition:
+            range_queries.append(query)
+            ts, lo, hi = partition.groups()
+            selected = [
+                r
+                for row_ts, r in rows
+                if row_ts == ts
+                and (lo is None or lo <= r["EventIdentifier"])
+                and (hi is None or r["EventIdentifier"] <= hi)
+            ]
+        else:
+            window = re.fullmatch(r"EventDate >= (\S+)(?: AND EventDate (<|<=) (\S+))?", clause)
+            assert window is not None
+            since, op, upper = window.groups()
+            selected = []
+            for ts, row in rows:
+                if ts >= since and (upper is None or ts < upper or (op == "<=" and ts == upper)):
+                    selected.append(row)
+        return httpx.Response(200, json={"records": selected[:200], "done": True})
 
     respx.get(_query_url()).mock(side_effect=side_effect)
+    return range_queries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tie_count", "cap"), [(250, 0), (425, 75)])
+@respx.mock
+async def test_big_object_more_than_page_limit_ties_drains_completely(
+    tmp_path: Path, tie_count: int, cap: int
+) -> None:
+    """Fetch a crowded boundary before advancing, even when the buffer cuts through it."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    await store.commit(key, "2026-06-30T08:00:00Z")
+    tie_ts = "2026-06-30T10:00:00.000+0000"
+    ids = [f"000-boundary-{i:04d}" for i in range(tie_count - 1)] + ["zzz-boundary"]
+    records = [
+        _big_object_row("newer", "2026-06-30T11:00:00.000+0000"),
+        *(_big_object_row(identifier, tie_ts) for identifier in reversed(ids)),
+        _big_object_row("older", "2026-06-30T09:00:00.000+0000"),
+    ]
+    range_queries = _mock_big_object_query(records)
+    cfg = make_big_object_cfg()
+    cfg.objects[0].max_catchup_records = cap
+    emitted = []
+    cycles = (len(records) + cap - 1) // cap if cap else 1
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        for _ in range(cycles):
+            source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+            entries = [e async for e in source.events(store, asyncio.Event())]
+            assert entries
+            if cap:
+                assert len(entries) <= cap
+            await store.commit(key, entries[-1].checkpoint.value)
+            emitted.extend(json.loads(e.line)["EventIdentifier"] for e in entries)
+
+        assert [e async for e in source.events(store, asyncio.Event())] == []
+
+    assert range_queries
+    assert emitted[0] == "older"
+    assert emitted[-1] == "newer"
+    assert sorted(emitted[1:-1]) == ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed_count", [0, 2048], ids=["fresh", "resumed"])
+@respx.mock
+async def test_big_object_large_tie_snapshot_bytes_are_linear(
+    tmp_path: Path, committed_count: int
+) -> None:
+    """Even with a large committed prefix, a cycle retains only linear snapshot bytes."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    key = "eventlog_objects:LoginEvent"
+    tie_ts = "2026-06-30T10:00:00.000+0000"
+    ids = [f"long-opaque-event-key-without-uuid-{i:04d}" for i in range(2301)]
+    committed = ids[:committed_count]
+    path = tmp_path / "state.json"
+    store = FileCheckpointStore(path)
+    await store.commit(key, json.dumps({"last_ts": tie_ts, "event_identifiers": committed}))
+    _mock_big_object_query([_big_object_row(identifier, tie_ts) for identifier in reversed(ids)])
 
     async with httpx.AsyncClient() as client:
-        from sf2loki.salesforce.soql_client import SoqlClient
-
         soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
         source = EventLogObjectsSource(make_big_object_cfg(), soql, sm_fields=[], poll_once=True)
         entries = [e async for e in source.events(store, asyncio.Event())]
+        emitted = [json.loads(e.line)["EventIdentifier"] for e in entries]
+        assert sorted(emitted) == ids[committed_count:]
 
-    assert len(entries) == 250
-    assert call_count == 3
-    finals = {json.loads(e.checkpoint.value)["last_ts"] for e in entries}
-    assert finals == {tie_ts}
+        # Model a consumer holding the batch: repeated references cost only once,
+        # but rebuilding equal strings would still allocate a snapshot per entry.
+        snapshots = {id(e.checkpoint.value): e.checkpoint.value for e in entries}
+        final = entries[-1].checkpoint.value
+        assert sum(len(value.encode()) for value in snapshots.values()) <= 4 * len(final.encode())
+
+        # At each possible FIFO commit point, only the emitted prefix may be
+        # recorded. Previously committed keys may not be lost on a resumed tie.
+        seen = set(committed)
+        previous = None
+        recorded = set(committed)
+        for identifier, entry in zip(emitted, entries, strict=True):
+            seen.add(identifier)
+            value = entry.checkpoint.value
+            if value is not previous:
+                checkpoint = json.loads(value)
+                assert checkpoint["last_ts"] == tie_ts
+                advanced = set(checkpoint["event_identifiers"])
+                assert recorded <= advanced <= seen
+                recorded, previous = advanced, value
+        assert recorded == set(ids)
+
+        await store.commit(key, final)
+        store.close()
+        reopened = FileCheckpointStore(path)
+        assert [e async for e in source.events(reopened, asyncio.Event())] == []
+        reopened.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_big_object_filtered_tail_is_checkpointed(tmp_path: Path) -> None:
+    """A retained tie cut off by the cap can progress even when its tail is filtered."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    tie_ts = "2026-06-30T10:00:00.000+0000"
+    await store.commit(key, tie_ts)
+    _mock_big_object_query([_big_object_row(i, tie_ts) for i in ("next-cycle", "kept", "filtered")])
+    cfg = make_big_object_cfg()
+    cfg.objects[0].max_catchup_records = 2
+    cfg.transforms.append(TransformRule(action="drop_row", match={"EventIdentifier": "filtered"}))
+
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        entries = [e async for e in source.events(store, asyncio.Event())]
+        assert [
+            json.loads(e.line)["EventIdentifier"] for e in entries if not e.checkpoint_only
+        ] == ["kept"]
+        # The final FIFO token may cover the filtered row, but never overflow.
+        final = json.loads(entries[-1].checkpoint.value)
+        assert final["last_ts"] == tie_ts
+        assert set(final["event_identifiers"]) == {"kept", "filtered"}
+        await store.commit(key, entries[-1].checkpoint.value)
+        resumed = [e async for e in source.events(store, asyncio.Event())]
+        assert [json.loads(e.line)["EventIdentifier"] for e in resumed] == ["next-cycle"]
 
 
 @pytest.mark.asyncio
@@ -1406,12 +1624,10 @@ async def test_big_object_catchup_bounded_by_max_catchup_records(
 
     def make_page(start_minute: int, count: int) -> list[dict[str, str]]:
         return [
-            {
-                "Id": f"p{start_minute + i:04d}",
-                "EventDate": (base - timedelta(minutes=start_minute + i)).strftime(
-                    "%Y-%m-%dT%H:%M:%S.000+0000"
-                ),
-            }
+            _big_object_row(
+                f"p{start_minute + i:04d}",
+                (base - timedelta(minutes=start_minute + i)).strftime("%Y-%m-%dT%H:%M:%S.000+0000"),
+            )
             for i in range(count)
         ]
 
@@ -1444,7 +1660,7 @@ async def test_big_object_catchup_bounded_by_max_catchup_records(
     assert len(entries) == 250
     assert call_count == 3  # the full sweep still ran, all the way to a short page
 
-    ids_kept = {json.loads(e.line)["Id"] for e in entries}
+    ids_kept = {json.loads(e.line)["EventIdentifier"] for e in entries}
     assert "p0000" not in ids_kept  # newest-overflow evicted (recoverable later)
     assert "p0199" not in ids_kept
     assert "p0200" in ids_kept  # boundary + everything older retained
