@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -34,7 +36,7 @@ class FakeTokenProvider:
     async def org_id(self) -> str:
         return "00Dxx"
 
-    def invalidate(self) -> None:
+    def invalidate(self, failed: AccessToken | None = None) -> None:
         self._invalidated = True
 
 
@@ -128,14 +130,99 @@ async def test_download_body_401_retries_once() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_download_body_retries_server_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    route = respx.get(url).mock(
+        side_effect=[httpx.Response(500), httpx.Response(500), httpx.Response(200, text="body-ok")]
+    )
+    metrics = Metrics()
+    async with httpx.AsyncClient() as client:
+        c = ApexLogClient(make_cfg(), FakeTokenProvider(), client, metrics=metrics)
+        assert await c.download_body("07L1") == "body-ok"
+    assert route.call_count == 3
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_apexlog_download_errors_total", {"reason": "HTTP 500"}
+        )
+        == 2.0
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_download_body_error_raises() -> None:
-    respx.get(f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body").mock(
+    route = respx.get(f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body").mock(
         return_value=httpx.Response(404, text="not found")
     )
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
-        with pytest.raises(ApexLogError):
+        with pytest.raises(ApexLogError, match="HTTP 404"):
             await c.download_body("07L1")
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_download_body_retries_read_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    route = respx.get(url).mock(
+        side_effect=[httpx.ReadTimeout("slow"), httpx.Response(200, text="ok")]
+    )
+    async with httpx.AsyncClient() as client:
+        c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
+        assert await c.download_body("07L1") == "ok"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_download_body_throttle_raises_without_retry() -> None:
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    route = respx.get(url).mock(return_value=httpx.Response(403, text="REQUEST_LIMIT_EXCEEDED"))
+    metrics = Metrics()
+    async with httpx.AsyncClient() as client:
+        c = ApexLogClient(make_cfg(), FakeTokenProvider(), client, metrics=metrics)
+        with pytest.raises(ApexLogThrottledError):
+            await c.download_body("07L1")
+    assert route.call_count == 1
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_salesforce_api_throttled_total", {"api": "apexlog_body"}
+        )
+        == 1.0
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_download_body_transient_budget_is_bounded_and_separate_from_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    route = respx.get(url).mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "3"}),
+            httpx.Response(401),
+            httpx.Response(500),
+            httpx.Response(503),
+        ]
+    )
+    async with httpx.AsyncClient() as client:
+        c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
+        with pytest.raises(ApexLogError, match="HTTP 503"):
+            await c.download_body("07L1")
+    assert [call.request.headers["Authorization"] for call in route.calls] == [
+        "Bearer tok",
+        "Bearer tok",
+        "Bearer tok-refreshed",
+        "Bearer tok-refreshed",
+    ]
+    assert sleep.await_count == 2
+    assert sleep.await_args_list[0].args == (3.0,)
 
 
 @pytest.mark.asyncio

@@ -10,16 +10,13 @@ factory the daemon uses so all three backends (file/s3/gcs) work identically.
 Checkpoint values are not secret — ``state show`` redacts nothing.
 
 Safety model:
-- The file backend's exclusive flock is acquired lazily, on first
-  ``load``/``commit``/``delete`` (see ``FileCheckpointStore._ensure_loaded``),
-  so *every* subcommand here — including a read-only ``show`` — attempts it.
-  If the daemon is running against the same state file, that raises
-  :class:`~sf2loki.state.file_store.StateFileLockError`; this module reports
-  a clear "the daemon is running" message and exits non-zero, unless
-  ``--force`` was passed (which builds the store with ``exclusive_lock=False``,
-  bypassing the flock — unsafe if the daemon is genuinely still running,
-  since writes can then race and clobber each other).
-- The s3/gcs backends need no lock check (there is no sidecar lock), but a
+- With a real coordinator, the daemon does not take the state-file flock.
+  All state commands refuse before opening the store unless ``--force`` is
+  passed. Stop all replicas before using the override.
+- With ``coordinate.type: noop``, the file backend takes an exclusive flock
+  on first ``load``/``commit``/``delete``. Every command, including ``show``,
+  refuses if the lock is held, unless ``--force`` was passed.
+- The s3/gcs backends have no sidecar lock, but a
   concurrent writer against the same object can still lose a compare-and-swap
   race; that surfaces as
   :class:`~sf2loki.state.s3_store.StateStoreConflictError`, reported here as
@@ -40,8 +37,10 @@ from __future__ import annotations
 
 import fnmatch
 import inspect
+import json
 import sys
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -49,13 +48,12 @@ from sf2loki.config import ConfigError, load
 from sf2loki.state import build_store
 from sf2loki.state.file_store import _EPOCH_KEY as _FILE_STORE_EPOCH_KEY
 from sf2loki.state.file_store import StateFileLockError
-from sf2loki.state.s3_store import StateStoreConflictError
+from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictError
 
 # Mirrors cli.py's _CONFIG_ERROR_EXIT_CODE: a bad/unloadable config, or a
 # state backend selected without its extra installed.
 _CONFIG_ERROR_EXIT_CODE = 2
-# A runtime operational failure once the config itself is fine: the file
-# store's flock is held by another process, or an object-store CAS race.
+# An operational failure after loading a valid config.
 _OPERATION_ERROR_EXIT_CODE = 1
 
 # Internal bookkeeping, not a source checkpoint. Only forced repair of a
@@ -93,6 +91,30 @@ async def _close_store(store: Any) -> None:
         pass
 
 
+def _file_lease_hint(path: Path) -> str:
+    """Best-effort status only: a lease snapshot cannot establish quiescence."""
+    stale = "The file lease looks stale (missing, invalid or expired)."
+    try:
+        lease = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(lease, dict) or not isinstance(lease.get("holder"), str):
+            return stale
+        expiry = lease.get("expires_at")
+        if not isinstance(expiry, str):
+            return stale
+        expires_at = datetime.fromisoformat(expiry)
+    except FileNotFoundError, ValueError, RecursionError:
+        return stale
+    except OSError:
+        return "The file lease could not be read."
+
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    if expires_at <= datetime.now(UTC):
+        return stale
+    # Holder IDs can contain internal hostnames. Do not echo them.
+    return f"The file lease looks unexpired (expires_at={expires_at.isoformat()})."
+
+
 async def _run(
     config_path: Path | None,
     *,
@@ -112,6 +134,19 @@ async def _run(
         print(
             "sf2loki: repairing the reserved fence epoch requires the file store", file=sys.stderr
         )
+        return _OPERATION_ERROR_EXIT_CODE
+
+    coordinator = cfg.coordinate.type
+    if coordinator != "noop" and not force:
+        print(
+            f"sf2loki: refusing state command with coordinate.type={coordinator}.\n"
+            "Coordinated daemons do not take the state-file lock. "
+            "Stop the leader and all standbys before inspecting or repairing checkpoints, "
+            "then rerun with --force to bypass this check.",
+            file=sys.stderr,
+        )
+        if coordinator == "file_lease":
+            print(_file_lease_hint(cfg.coordinate.file_lease.path), file=sys.stderr)
         return _OPERATION_ERROR_EXIT_CODE
 
     try:
@@ -137,6 +172,9 @@ async def _run(
             f"sf2loki: {exc}\nAnother writer raced this state object; retry the command.",
             file=sys.stderr,
         )
+        return _OPERATION_ERROR_EXIT_CODE
+    except StateObjectCorruptError as exc:
+        print(f"sf2loki: {exc}", file=sys.stderr)
         return _OPERATION_ERROR_EXIT_CODE
     finally:
         await _close_store(store)

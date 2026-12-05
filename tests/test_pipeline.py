@@ -6,16 +6,20 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 import structlog.testing
 
 from sf2loki import app as app_module
 from sf2loki.app import Pipeline
-from sf2loki.config import LokiBatchConfig
+from sf2loki.config import EgressConfig, LokiBatchConfig
+from sf2loki.egress import EgressGovernor
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
+from sf2loki.state.base import CheckpointStore
+from sf2loki.state.file_store import FileCheckpointStore
 
 # The `wait_until` fixture (tests/conftest.py): bounded poll-for-condition,
 # used throughout this file in place of a fixed `asyncio.sleep(N)` wherever
@@ -409,6 +413,204 @@ async def test_keepalive_token_not_committed_when_push_abandoned(
     await asyncio.wait_for(task, timeout=0.5)
 
     assert state.committed == {}  # neither the real token nor the keepalive
+
+
+@pytest.mark.parametrize("later_outcome", ["success", "permanent", "budget"])
+async def test_shutdown_abandonment_blocks_later_batch_checkpoint(later_outcome: str) -> None:
+    key = "pubsub:/event/X"
+    healthy = "pubsub:/event/Y"
+    stop = asyncio.Event()
+
+    class ShutdownSink(FakeSink):
+        async def push(self, batch: Batch) -> None:
+            if self.attempts == 0:
+                stop.set()
+            elif later_outcome == "permanent":
+                self._permanent = True
+            await super().push(batch)
+
+    source = FakeSource(
+        [
+            _entry(key, "v1"),
+            _entry(key, "v2"),
+            _entry(key, "v3", "over budget"),
+            _entry(healthy, "v1"),
+        ]
+    )
+    source.name = "pubsub"
+    sink = ShutdownSink(fail_times=1)
+    state = FakeState()
+    await state.commit(key, "v0")
+    metrics = Metrics()
+    governor = (
+        EgressGovernor(
+            EgressConfig(daily_byte_budget=4, budget_action="drop"), state=state, metrics=metrics
+        )
+        if later_outcome == "budget"
+        else None
+    )
+    pipe = Pipeline(
+        sources=[source],
+        sink=sink,
+        state=state,
+        batch=_batch_cfg(max_entries=2, flush_interval=timedelta(seconds=30)),
+        metrics=metrics,
+        governor=governor,
+    )
+
+    await asyncio.wait_for(pipe.run(stop), timeout=2)
+
+    if later_outcome == "success":
+        (batch,) = sink.pushed
+        assert [entry.checkpoint for entry in batch.entries] == [
+            CheckpointToken(key=key, value="v3"),
+            CheckpointToken(key=healthy, value="v1"),
+        ]
+    else:
+        assert sink.pushed == []
+        assert (
+            metrics.registry.get_sample_value(
+                "sf2loki_loki_entries_dropped_total", {"reason": later_outcome}
+            )
+            == 2
+        )
+    assert sink.attempts == (1 if later_outcome == "budget" else 2)
+    assert state.committed == {key: "v0", healthy: "v1"}
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_last_replay_commit_timestamp_seconds", {"topic": "/event/X"}
+        )
+        is None
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_last_replay_commit_timestamp_seconds", {"topic": "/event/Y"}
+        )
+        is not None
+    )
+
+
+async def test_shutdown_abandonment_blocks_later_keepalive_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, wait_until: WaitUntil
+) -> None:
+    monkeypatch.setattr(app_module, "_RETRY_BACKOFF_BASE", 30.0)
+    key = "pubsub:/event/X"
+    marker_key = "pubsub:/event/Z"
+    healthy = "pubsub:/event/Y"
+
+    class BatchState(FakeState):
+        def __init__(self) -> None:
+            super().__init__()
+            self.writes: list[dict[str, str]] = []
+
+        async def commit_many(self, items: dict[str, str]) -> None:
+            self.writes.append(dict(items))
+            self.committed.update(items)
+
+    source = FakeSource(
+        [
+            _entry(key, "v1"),
+            _keepalive(marker_key, "v1"),
+            _keepalive(key, "v9"),
+            _keepalive(marker_key, "v9"),
+            _keepalive(healthy, "v1"),
+        ]
+    )
+    source.name = "pubsub"
+    sink = FakeSink(fail_times=10**6)  # no recovery: the next batches never touch the sink
+    state = BatchState()
+    metrics = Metrics()
+    pipe = Pipeline(
+        sources=[source],
+        sink=sink,
+        state=state,
+        batch=_batch_cfg(max_entries=2, flush_interval=timedelta(seconds=30)),
+        metrics=metrics,
+    )
+    stop = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(pipe.run(stop))
+        try:
+            await wait_until(lambda: sink.attempts == 1)  # first push failed, retry is in backoff
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+
+    assert sink.attempts == 1
+    assert sink.pushed == []
+    assert state.writes == [{healthy: "v1"}]  # no empty commit_many call for the fenced batch
+    for topic in ("/event/X", "/event/Z"):
+        assert (
+            metrics.registry.get_sample_value(
+                "sf2loki_last_replay_commit_timestamp_seconds", {"topic": topic}
+            )
+            is None
+        )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_pipeline_entries_abandoned_total", {"reason": "shutdown"}
+        )
+        == 1
+    )  # count undelivered log entries, not checkpoint-only tokens
+    assert any(
+        event["log_level"] == "warning"
+        and event.get("checkpoint_keys") == [key, marker_key]
+        and event.get("entries") == 1
+        for event in captured
+    )
+
+
+async def test_shutdown_abandonment_replays_on_next_run(tmp_path: Path) -> None:
+    key = "pubsub:/event/X"
+    stop = asyncio.Event()
+
+    class ReplaySource:
+        name = "pubsub"
+
+        async def events(
+            self, state: CheckpointStore, stop: asyncio.Event
+        ) -> AsyncIterator[LogEntry]:
+            committed = await state.load(key)
+            for value in ("v1", "v2", "v3"):
+                if committed is None or value > committed:
+                    yield _entry(key, value)
+
+    class ShutdownSink(FakeSink):
+        async def push(self, batch: Batch) -> None:
+            if self.attempts == 0:
+                stop.set()
+            await super().push(batch)
+
+    sink = ShutdownSink(fail_times=1)
+    store = FileCheckpointStore(tmp_path / "state.json")
+    try:
+        await store.commit(key, "v0")
+        pipe = Pipeline(
+            sources=[ReplaySource()],
+            sink=sink,
+            state=store,
+            batch=_batch_cfg(max_entries=1),
+            metrics=Metrics(),
+        )
+        await asyncio.wait_for(
+            app_module._drain_with_grace(pipe.run(stop), stop, grace=1), timeout=2
+        )
+        assert [e.checkpoint.value for batch in sink.pushed for e in batch.entries] == ["v2", "v3"]
+
+        # Match leadership loss/re-acquisition: discard cached state, then run
+        # the same pipeline with a fresh stop event and the same resume store.
+        pipe.reset_state()
+        await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+        assert [e.checkpoint.value for batch in sink.pushed for e in batch.entries] == [
+            "v2",
+            "v3",
+            "v1",
+            "v2",
+            "v3",
+        ]
+        assert await store.load(key) == "v3"
+    finally:
+        store.close()
 
 
 async def test_keepalive_skips_static_labels_and_ingest_metrics() -> None:

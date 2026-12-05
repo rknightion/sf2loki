@@ -99,7 +99,8 @@
 | `name` | `str` | "" | yes | The event object API name to poll (e.g. LoginEvent). |
 | `timestamp_field` | `str` | EventDate | no | The field used as the per-row event time for polling/checkpointing. |
 | `poll_interval` | `Duration` | 5m | no | How often to poll this object. |
-| `lookback` | `Duration` | 1h | no | Initial window to fetch on first run (no checkpoint). |
+| `lookback` | `Duration` | 1h | no | Initial history to fetch without a checkpoint, measured back from the cutoff. |
+| `settle_window` | `Duration` | 0s | no | Poll only timestamps strictly before local UTC now minus this duration. Adds ingest delay to reduce the risk of missing late-visible rows. Defaults to 5m for big_object: true and 0 for standard and custom objects. Set explicitly to 0 to disable. |
 | `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic by record Id hash (replay-stable). 1.0 keeps everything. |
 | `big_object` | `bool` | false | no | Set true for Salesforce Big Objects (the stored RTEM event family: LoginEvent, ApiEvent, FileEventStore, *EventStore, ...). Big Objects reject ORDER BY ASC, so the source drains them newest-first (ORDER BY timestamp_field DESC) with a ratcheting upper bound and re-sorts each cycle's window ascending before emitting. Leave false for standard and custom objects (LoginHistory, MyAudit__c), which use the ASC path. |
 | `max_catchup_records` | `int` | 200000 | no | Cap on records collected into memory per big_object DESC drain cycle. The drain buffers a cycle's window in memory to re-sort it ascending; a post-outage catch-up over a large gap would otherwise be unbounded and can OOM. When the cap is hit the drain emits that (internally sorted) segment and ratchets its upper bound down so catch-up proceeds in bounded chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the ASC path (streamed page-by-page, already bounded). |
@@ -139,6 +140,7 @@
 | `lookback` | `Duration` | 1h | no | Initial window to fetch on first run (no checkpoint). |
 | `users` | `list[str]` | [integration@example.com] | no | Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user. |
 | `max_body_bytes` | `int` | 5242880 | no | Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped. |
+| `download_max_age` | `Duration` | 2h | no | Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance. |
 | `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything. |
 | `transforms` | `list[TransformRule]` |  | no | Redaction/filter rules applied to each log's metadata before shaping. |
 

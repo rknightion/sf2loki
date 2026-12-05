@@ -166,12 +166,86 @@ def test_build_rejects_overlapping_category() -> None:
         App.build(cfg)
 
 
-def test_build_allows_overlap_when_opted_in() -> None:
+@pytest.mark.parametrize(
+    ("topic", "object_name"),
+    [
+        ("/data/AccountChangeEvent", "Account"),
+        ("/data/MyThing__ChangeEvent", "MyThing__c"),
+        ("/data/pkg__MyThing__ChangeEvent", "pkg__mything__c"),
+    ],
+)
+def test_build_rejects_cdc_with_soql_polling_of_same_object(topic: str, object_name: str) -> None:
+    cfg = _cfg(
+        sources={
+            "pubsub": {"enabled": True, "topics": [topic]},
+            "eventlog_objects": {
+                "enabled": True,
+                "objects": [{"name": object_name, "timestamp_field": "LastModifiedDate"}],
+            },
+        }
+    )
+    with pytest.raises(OverlapError) as exc:
+        App.build(cfg)
+    assert f"pubsub={topic}" in str(exc.value)
+    assert f"eventlog_objects={object_name}" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("topic", "object_name"),
+    [
+        ("/data/AccountChangeEvent", "AccountHistory"),
+        ("/data/MyThing__ChangeEvent", "MyThing__History"),
+        ("/data/OpportunityChangeEvent", "OpportunityFieldHistory"),
+        ("/data/AccountChangeEvent", "Account__c"),
+        ("/data/MyChannel__chn", "Account"),
+        ("/data/ChangeEvents", "Account"),
+    ],
+)
+def test_build_allows_cdc_with_distinct_or_unknown_object(topic: str, object_name: str) -> None:
+    cfg = _cfg(
+        sources={
+            "pubsub": {"enabled": True, "topics": [topic]},
+            "eventlog_objects": {
+                "enabled": True,
+                "objects": [{"name": object_name, "timestamp_field": "CreatedDate"}],
+            },
+        }
+    )
+    assert set(_source_types(App.build(cfg))) == {PubSubSource, EventLogObjectsSource}
+
+
+def test_build_ignores_cdc_topic_excluded_by_pubsub_filter() -> None:
+    topic = "/data/AccountChangeEvent"
+    cfg = _cfg(
+        sources={
+            "pubsub": {"enabled": True, "topics": [topic], "exclude": ["/data/*"]},
+            "eventlog_objects": {
+                "enabled": True,
+                "objects": [{"name": "Account", "timestamp_field": "LastModifiedDate"}],
+            },
+        }
+    )
+    assert set(_source_types(App.build(cfg))) == {PubSubSource, EventLogObjectsSource}
+
+
+@pytest.mark.parametrize(
+    ("topic", "object_name", "timestamp_field"),
+    [
+        ("/event/LoginEventStream", "LoginEvent", "EventDate"),
+        ("/data/AccountChangeEvent", "Account", "LastModifiedDate"),
+    ],
+)
+def test_build_allows_overlap_when_opted_in(
+    topic: str, object_name: str, timestamp_field: str
+) -> None:
     cfg = _cfg(
         sources={
             "allow_overlap": True,
-            "pubsub": {"enabled": True, "topics": ["/event/LoginEventStream"]},
-            "eventlog_objects": {"enabled": True, "objects": [{"name": "LoginEvent"}]},
+            "pubsub": {"enabled": True, "topics": [topic]},
+            "eventlog_objects": {
+                "enabled": True,
+                "objects": [{"name": object_name, "timestamp_field": timestamp_field}],
+            },
         }
     )
     appn = App.build(cfg)

@@ -8,7 +8,7 @@ already annotated for IRSA/workload-identity by infra IaC).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ include "sf2loki.serviceAccountName" . }}
+  name: {{ include "sf2loki.serviceAccountName" . | quote }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "sf2loki.labels" . | nindent 4 }}
@@ -32,6 +32,10 @@ NEVER a ConfigMap or any other in-cluster object, so there are deliberately NO c
 any other resource) rules here — leases are the only thing this Role ever grants.
 */ -}}
 {{- if .Values.ha.enabled }}
+{{- $accountName := include "sf2loki.serviceAccountName" . }}
+{{- if or (empty (trim $accountName)) (eq (trim $accountName) "default") }}
+{{- fail "ha.enabled requires a dedicated ServiceAccount: the lease RoleBinding cannot use the namespace's shared default ServiceAccount. Set serviceAccount.name to a non-default name, or use serviceAccount.create=true with a non-default chart fullname." }}
+{{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -66,7 +70,7 @@ metadata:
     {{- include "sf2loki.labels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "sf2loki.serviceAccountName" . }}
+    name: {{ $accountName | quote }}
     namespace: {{ .Release.Namespace }}
 roleRef:
   kind: Role

@@ -18,11 +18,13 @@ two standbys can both rename their tmp file over an expired lease; whichever
 landed last owns it, so after writing we pause briefly and re-read — if the
 holder is no longer us, we lost the race and back off.
 
-``_read`` distinguishes a genuinely absent/corrupt lease (``None`` — safe to
-treat as claimable) from a transient I/O error reading it (``_LeaseReadError``
-— we can't tell if a live holder exists, so never guess: back off instead of
-contesting in ``_acquire``, and go through the same pause+verify discipline as
-a contested rename in ``_hold`` rather than blindly rewriting).
+``_read`` distinguishes a genuinely absent/corrupt lease (``None``, safe to
+contest) from a transient I/O error (``_LeaseReadError``). A standby backs off
+in ``_acquire`` because it cannot know whether a live holder exists. A leader
+may pause and verify in ``_hold`` to ride out a brief storage blip. If reads
+are still failing, it may renew only before the last confirmed expiry and
+less than one ttl since the last successful read. At either limit it
+surrenders rather than guessing. An unverified write extends neither limit.
 
 ``epoch`` is a monotonically increasing integer fence token written into the
 lease: each winning acquisition advances it past the previous lease epoch
@@ -119,6 +121,7 @@ class FileLeaseCoordinator:
         )
         self._is_leader: bool = False
         self._epoch: int = 0
+        self._acquired_expires_at: datetime | None = None
 
     # ------------------------------------------------------------------
     # Fencing contract (consumed by the state store via set_fence)
@@ -246,6 +249,7 @@ class FileLeaseCoordinator:
                     and not confirm.expired(self._utcnow())
                 ):
                     self._epoch = confirm.epoch
+                    self._acquired_expires_at = confirm.expires_at
                     return True
                 # Lost the race to another standby: back off and retry.
                 log.info("lost file-lease race; backing off", holder=self._holder)
@@ -262,52 +266,87 @@ class FileLeaseCoordinator:
 
     async def _hold(self, stop: asyncio.Event) -> None:
         """Renew the lease until leadership is lost or stop fires."""
-        last_ok = self._utcnow()
+        last_ok = last_confirmed = self._utcnow()
+        # Use the expiry seen on acquisition, not a fresh ttl at _hold entry:
+        # on_acquire may have taken up some or all of the lease's lifetime.
+        confirmed_until = self._acquired_expires_at
+
+        def confirmation_expired(now: datetime) -> bool:
+            return (now - last_confirmed).total_seconds() >= self._ttl or (
+                confirmed_until is not None and now >= confirmed_until
+            )
+
         while not stop.is_set():
             if await self._pause(self._renew, stop):
                 return
-            now = self._utcnow()
-            # Re-read before renewing: a foreign holder means we were fenced out
-            # during a pause/GC gap — surrender immediately. A missing or
-            # unreadable lease (deleted out from under us, or a transient I/O
-            # error) is NOT "safe to blindly rewrite": it's treated as
-            # CONTESTED, same as _acquire — pause + verify-read before
-            # deciding, so a concurrent standby's claim during that window is
-            # honored instead of clobbered.
+            # Pause and verify a missing or unreadable lease so that a
+            # concurrent standby's claim is honoured rather than overwritten.
             try:
                 lease = self._read()
             except _LeaseReadError as exc:
+                if confirmation_expired(self._utcnow()):
+                    log.warning(
+                        "cannot read file lease before renew past confirmed validity; surrendering",
+                        holder=self._holder,
+                        error=str(exc),
+                    )
+                    return
                 log.warning(
                     "cannot read file lease before renew; treating as contested",
                     holder=self._holder,
                     error=str(exc),
                 )
                 lease = None
-            if lease is not None and lease.holder != self._holder:
-                log.warning(
-                    "file lease taken over by another holder; surrendering",
-                    holder=self._holder,
-                    new_holder=lease.holder,
-                )
-                return
+            else:
+                if lease is not None and lease.holder != self._holder:
+                    log.warning(
+                        "file lease taken over by another holder; surrendering",
+                        holder=self._holder,
+                        new_holder=lease.holder,
+                    )
+                    return
+                last_confirmed = self._utcnow()
+                if lease is not None:
+                    confirmed_until = lease.expires_at
+
+            unverified = False
+            now = last_confirmed
             if lease is None:
                 if await self._pause(self._verify_delay, stop):
                     return
                 try:
                     verify = self._read()
-                except _LeaseReadError:
-                    verify = None
-                if verify is not None and verify.holder != self._holder:
+                except _LeaseReadError as exc:
+                    now = self._utcnow()
+                    if confirmed_until is None or confirmation_expired(now):
+                        log.warning(
+                            "cannot verify file lease past confirmed validity; surrendering",
+                            holder=self._holder,
+                            error=str(exc),
+                        )
+                        return
                     log.warning(
-                        "file lease taken over while unreadable/absent; surrendering",
+                        "renewing file lease without verification within confirmed validity",
                         holder=self._holder,
-                        new_holder=verify.holder,
+                        error=str(exc),
                     )
-                    return
-                now = self._utcnow()
+                    unverified = True
+                else:
+                    if verify is not None and verify.holder != self._holder:
+                        log.warning(
+                            "file lease taken over while unreadable/absent; surrendering",
+                            holder=self._holder,
+                            new_holder=verify.holder,
+                        )
+                        return
+                    now = last_confirmed = self._utcnow()
+                    if verify is not None:
+                        confirmed_until = verify.expires_at
             try:
                 self._write(now, self._epoch)
                 last_ok = now
+                if not unverified:
+                    confirmed_until = now + timedelta(seconds=self._ttl)
             except OSError as exc:
                 # Can't reach shared storage. Tolerate transient failures, but
                 # if we've been unable to renew for a full ttl the lease has

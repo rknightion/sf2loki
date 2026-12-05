@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from structlog.testing import capture_logs
 
 from sf2loki.config import FileLeaseConfig
 from sf2loki.coordinate.base import StateFenceError
@@ -365,6 +366,134 @@ async def test_hold_transient_read_error_does_not_trigger_takeover_by_self(
 
     assert write_calls == []  # never blindly wrote while the read error was unresolved
     assert _read_holder(path) == "A"
+
+
+@pytest.mark.parametrize("expiry_phase", ["pre-renew", "verify", "before-hold"])
+async def test_hold_does_not_overwrite_takeover_when_reads_fail_at_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expiry_phase: str
+) -> None:
+    path = tmp_path / "l.lease"
+    clock = FakeClock()
+    stop = asyncio.Event()
+    cfg = _cfg(path)
+    incumbent = FileLeaseCoordinator(cfg, holder="B", utcnow=clock.utcnow, sleep=ScriptedSleep())
+    standby = FileLeaseCoordinator(cfg, holder="A", utcnow=clock.utcnow, sleep=ScriptedSleep())
+    assert await incumbent._acquire(stop)
+    original_epoch = incumbent.epoch
+    if expiry_phase == "before-hold":
+        clock.advance(30)  # e.g. on_acquire consumed the initial ttl
+    takeover_pause = 2 if expiry_phase == "verify" else 1
+    pauses: list[float] = []
+    writes: list[int] = []
+    read_attempts: list[datetime] = []
+    real_write = incumbent._write
+
+    def record_write(now: datetime, epoch: int) -> None:
+        writes.append(epoch)
+        real_write(now, epoch)
+
+    def unreadable() -> None:
+        read_attempts.append(clock.now)
+        raise _LeaseReadError("transient storage error")
+
+    async def hold_sleep(seconds: float) -> None:
+        pauses.append(seconds)
+        if len(pauses) == 1:
+            clock.advance({"pre-renew": 31, "verify": 29, "before-hold": 10}[expiry_phase])
+        elif len(pauses) == 2:
+            clock.advance(1)  # the lease expires during the verify pause
+        else:
+            stop.set()  # bound the test even when the incumbent fails to surrender
+        if len(pauses) == takeover_pause:
+            assert await standby._acquire(stop)
+
+    monkeypatch.setattr(incumbent, "_sleep", hold_sleep)
+    monkeypatch.setattr(incumbent, "_read", unreadable)
+    monkeypatch.setattr(incumbent, "_write", record_write)
+
+    await incumbent._hold(stop)
+
+    lease = standby._read()
+    assert lease is not None
+    assert (lease.holder, lease.epoch) == ("A", original_epoch + 1)
+    assert writes == []
+    assert not stop.is_set()
+    assert len(pauses) == len(read_attempts) == takeover_pause
+
+
+async def test_hold_tolerates_read_blip_without_extending_confirmed_validity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "l.lease"
+    clock = FakeClock()
+    stop = asyncio.Event()
+    coord = FileLeaseCoordinator(_cfg(path), holder="B", utcnow=clock.utcnow, sleep=ScriptedSleep())
+    assert await coord._acquire(stop)
+    real_read = coord._read
+
+    def flaky_read() -> object:
+        if clock.now >= _BASE + timedelta(seconds=31):
+            raise _LeaseReadError("transient storage error")
+        return real_read()
+
+    sleep = ScriptedSleep(
+        [
+            lambda: clock.advance(10),  # verified renewal through t=40
+            lambda: clock.advance(21),  # pre-renew fails at t=31
+            lambda: clock.advance(1),  # verify also fails at t=32, still within t=40
+            lambda: clock.advance(8),  # failing reads at t=40 must not keep renewing
+            None,
+            stop.set,
+        ]
+    )
+    monkeypatch.setattr(coord, "_sleep", sleep)
+    monkeypatch.setattr(coord, "_read", flaky_read)
+
+    with capture_logs() as logs:
+        await coord._hold(stop)
+
+    lease = real_read()
+    assert lease is not None
+    assert (lease.holder, lease.epoch, lease.expires_at) == (
+        "B",
+        coord.epoch,
+        _BASE + timedelta(seconds=62),
+    )
+    assert not stop.is_set()
+    assert [
+        entry["log_level"]
+        for entry in logs
+        if entry["event"] == "renewing file lease without verification within confirmed validity"
+    ] == ["warning"]
+
+
+async def test_hold_absent_read_does_not_grant_new_validity_if_verify_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "l.lease"
+    clock = FakeClock()
+    stop = asyncio.Event()
+    coord = FileLeaseCoordinator(_cfg(path), holder="B", utcnow=clock.utcnow, sleep=ScriptedSleep())
+    assert await coord._acquire(stop)
+
+    def expire_and_remove_lease() -> None:
+        clock.advance(31)
+        path.unlink()
+
+    def fail_verify_read() -> None:
+        def unreadable() -> None:
+            raise _LeaseReadError("transient storage error")
+
+        monkeypatch.setattr(coord, "_read", unreadable)
+
+    sleep = ScriptedSleep([expire_and_remove_lease, fail_verify_read, stop.set])
+    monkeypatch.setattr(coord, "_sleep", sleep)
+
+    await coord._hold(stop)
+
+    assert not path.exists()
+    assert not stop.is_set()
+    assert sleep.calls == 2  # absence is a successful read, so still verify
 
 
 async def test_hold_preserves_epoch_across_renewal(tmp_path: Path) -> None:

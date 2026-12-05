@@ -22,7 +22,7 @@ import signal
 import socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -99,8 +99,9 @@ class _LaneState:
     Splitting sources into lanes (streaming vs bulk) gives each lane an
     independent queue + consumer, so a saturated bulk lane's backpressure and
     slow Loki pushes cannot block the streaming lane's producers or its pushes.
-    Per-key FIFO (and thus commit monotonicity) is preserved because each
-    source's checkpoint keys are disjoint and stay within one lane.
+    Each checkpoint key stays in one lane, whose consumer flushes in FIFO
+    order. If a flush is abandoned, later flushes cannot advance those keys
+    past the gap, even if delivery resumes before the lane finishes draining.
     """
 
     name: str
@@ -112,6 +113,7 @@ class _LaneState:
     # (None while healthy). Per-lane so a healthy streaming lane cannot clear a
     # failing bulk lane's outage mark and mask /readyz degradation (issue #53).
     failing_since: float | None = None
+    abandoned_keys: set[str] = field(default_factory=set)
 
 
 def build_static_labels(
@@ -259,9 +261,8 @@ class Pipeline:
         # admission decisions are deterministic from the start.
         if self._governor is not None:
             await self._governor.start()
-        # Fresh lane state per run (queues are fresh too); clears any stale
-        # outage mark / depth left by a previous acquisition so a re-acquired
-        # leader doesn't report degraded.
+        # Fresh queues, outage marks and checkpoint barriers per acquisition.
+        # On the next run, sources load their last safe checkpoint, if any.
         self._lanes = []
         self._lane_depths = {}
         grouped: dict[str, list[Source]] = {}
@@ -425,10 +426,9 @@ class Pipeline:
         all_entries = Batch(entries=list(entries))
         real = [e for e in entries if not e.checkpoint_only]
         if not real:
-            # Nothing to push: FIFO ordering guarantees any real entry for the
-            # same key was already pushed in an earlier flush, so committing
-            # these tokens directly preserves the commit-after-push invariant.
-            await self._commit(all_entries)
+            # Nothing to push. FIFO puts earlier events for each key in prior
+            # flushes; _commit excludes keys whose earlier flush was abandoned.
+            await self._commit(lane, all_entries)
             return
         batch = Batch(entries=real)
         # Egress governor: rate caps + daily byte budget. Admission is per-batch,
@@ -440,15 +440,10 @@ class Pipeline:
             bytes_ = sum(e.line_nbytes() for e in real)
             admitted = await self._governor.admit(lines, bytes_, stop)
             if not admitted:
-                # Drop-mode budget exhaustion: discard this batch (counted) but
-                # advance checkpoints — the permanent-drop shape, never wedged.
+                # Deliberate drop: advance only keys without an earlier gap.
                 self._metrics.loki_entries_dropped.labels(reason="budget").inc(len(real))
-                log.warning(
-                    "dropping over-budget batch and advancing checkpoint",
-                    entries=len(real),
-                    bytes=bytes_,
-                )
-                await self._commit(all_entries)
+                log.warning("dropping over-budget batch", entries=len(real), bytes=bytes_)
+                await self._commit(lane, all_entries)
                 return
         backoff = _RETRY_BACKOFF_BASE
         while True:
@@ -459,31 +454,38 @@ class Pipeline:
                 self._metrics.loki_push.labels(outcome="retried").inc()
                 if lane.failing_since is None:
                     lane.failing_since = time.monotonic()
-                if stop.is_set():
-                    # Shutting down: abandon this batch uncommitted rather than
-                    # hammering a failing sink past the grace period — it will
-                    # be retried in full after restart (checkpoint never advanced).
-                    return
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=backoff)
-                    return  # stop fired during backoff
-                backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
-                continue
+                if not stop.is_set():
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=backoff)
+                    except TimeoutError:
+                        backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
+                        continue
+                # Stop was already set or fired during backoff. Leave every
+                # token in this flush uncommitted, including checkpoint-only
+                # tokens, and hold those keys for replay on the next run.
+                keys = {entry.checkpoint.key for entry in entries}
+                lane.abandoned_keys.update(keys)
+                self._metrics.pipeline_entries_abandoned.labels(reason="shutdown").inc(lines)
+                log.warning(
+                    "abandoning batch during shutdown; holding checkpoints until next run",
+                    lane=lane.name,
+                    checkpoint_keys=sorted(keys),
+                    entries=lines,
+                )
+                return
             except PermanentSinkError as exc:
-                # Poison batch: drop it, count the gap loudly, and advance past
-                # it. Count every dropped entry (a permanent error on a
-                # multi-entry batch drops all of them), not just one.
-                # Not a stuck sink (it answered, the batch advanced) — clear the
+                # Count every dropped entry and advance keys without an earlier
+                # gap. A permanent error is not a stuck sink: clear the
                 # continuous-failure mark so readiness doesn't degrade for it.
                 lane.failing_since = None
                 self._metrics.loki_entries_dropped.labels(reason=exc.reason).inc(len(batch.entries))
                 log.error(
-                    "dropping undeliverable batch and advancing checkpoint",
+                    "dropping undeliverable batch",
                     entries=len(batch.entries),
                     reason=exc.reason,
                     error=str(exc),
                 )
-                await self._commit(all_entries)
+                await self._commit(lane, all_entries)
                 return
             else:
                 lane.failing_since = None
@@ -493,14 +495,18 @@ class Pipeline:
                 log.debug("pushed batch to loki", entries=len(batch.entries))
                 if self._governor is not None:
                     await self._governor.record(lines, bytes_)
-                await self._commit(all_entries)
+                await self._commit(lane, all_entries)
                 return
 
-    async def _commit(self, batch: Batch) -> None:
-        # The last token per key wins (sources emit in monotonic order).
+    async def _commit(self, lane: _LaneState, batch: Batch) -> None:
+        # The last token per key wins, unless doing so would skip an abandoned batch.
         last: dict[str, str] = {}
         for entry in batch.entries:
-            last[entry.checkpoint.key] = entry.checkpoint.value
+            key = entry.checkpoint.key
+            if key not in lane.abandoned_keys:
+                last[key] = entry.checkpoint.value
+        if not last:
+            return
         # One multi-key write per flush (one serialize + one fsync / one object
         # PUT) instead of one full-document rewrite per key. commit_many is a
         # duck-typed optimisation on the real stores; fall back to per-key commit

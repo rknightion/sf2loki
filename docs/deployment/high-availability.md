@@ -88,7 +88,10 @@ shared** so the standby resumes exactly where the leader left off:
 - `k8s_lease` — use `state.store: s3` or `gcs` (no shared volume available/needed on
   Kubernetes).
 
-See [State & Checkpoints](state.md) for backend detail.
+See [State & Checkpoints](state.md) for backend detail. Do not repair checkpoints
+while a leader or standby is running. Follow the
+[HA checkpoint repair runbook](state.md#repairing-checkpoints-in-an-ha-pair) to take
+all replicas offline before using `sf2loki state`.
 
 ## Fencing
 

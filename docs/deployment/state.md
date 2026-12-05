@@ -17,22 +17,45 @@ checkpoint is stuck.
 ## Command surface
 
 ```bash
-sf2loki state show   [--key GLOB] --config config.yaml   # pretty-print checkpoints
-sf2loki state set    KEY VALUE     --config config.yaml   # CAS-safe write of one key
-sf2loki state delete  KEY          --config config.yaml   # remove a key
+sf2loki --config config.yaml state show [--key GLOB]  # pretty-print checkpoints
+sf2loki --config config.yaml state set KEY VALUE      # write one key
+sf2loki --config config.yaml state delete KEY         # remove a key
 ```
 
 All three operate through the same `build_store` factory the daemon itself uses, so
-they work identically against every backend. `--key` on `show` is an `fnmatch` glob
+they work with every backend. `--key` on `show` is an `fnmatch` glob
 (default `*`, every key); values are never redacted — checkpoint state is not secret.
 
 ## Backend behavior
 
 | Backend | Concurrency control | Failure mode |
 | --- | --- | --- |
-| `file` | Exclusive `flock` held for the daemon's lifetime | `state show/set/delete` refuses to run while the daemon holds the lock, failing fast with an actionable error ("stop the daemon or pass `--force`") rather than reading stale data or racing a write. Pass `--force` only when you're certain the daemon isn't actually running against that state file. |
+| `file` | Exclusive `flock` with `coordinate.type: noop` only | In standalone mode, `state show/set/delete` refuses while another process holds the lock. In HA, the daemon does not take the flock, so the CLI refuses based on the configured coordinator instead. |
 | `s3` | Conditional write (`If-Match` ETag, or `If-None-Match: *` for the first write) | No lock file to hold — a concurrent writer (the live daemon, or a second operator) racing the CLI gets a clear "another writer raced; retry" error instead of silently losing data. |
 | `gcs` | Conditional write via generation precondition (`ifGenerationMatch`) | Same fail-fast shape as `s3`, using GCS's generation number instead of an ETag. |
+
+## Repairing checkpoints in an HA pair
+
+With `file_lease` or `k8s_lease`, all three state commands refuse by default, regardless
+of the store backend. An expired or missing lease does not prove that no replica can
+write. Even an object store's conditional writes cannot stop a running leader from
+replacing a successful repair on its next commit.
+
+1. Stop the leader **and all standbys** that share the store. Stopping only the leader
+   lets a standby take over. Prevent automatic restarts during the repair.
+2. Use the deployment config and pass `--force` to `state show`, `state set` or
+   `state delete` as needed. Inspect the result before restarting any replica.
+3. Restart the replicas and verify that ingestion resumes from the intended checkpoint.
+
+`--force` bypasses both the state-file lock and the HA refusal. It does not disable
+object-store conditional writes. Use it only after confirming all replicas are stopped.
+
+For the file backend, run `state set` and `state delete` as the same user as the service.
+These commands replace the checkpoint file, so repairing it as root can leave a file the
+service cannot read even when the directory is writable. If that happens, restore the
+checkpoint file's ownership to the service user (uid `10001` in the container) and check
+its read permissions. Run [`doctor`](../reference/cli.md#sf2loki-doctor) as the service user
+to verify access before restarting.
 
 ## Identifying the stuck key from `watermark_ts`
 

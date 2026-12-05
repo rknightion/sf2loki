@@ -53,10 +53,16 @@ sf2loki --check --config config.yaml
 Live end-to-end preflight: authenticates for real, checks the integration user's permissions,
 probes Pub/Sub topic reachability, reports which configured EventLogFile types the org has
 produced files for, and pushes exactly **one** test line to Loki (labelled
-`source=sf2loki-doctor`) to confirm the write path — that push is the only write `doctor` ever
-performs. Prints a PASS/WARN/FAIL table and exits `1` if anything FAILed, `0` otherwise (WARNs are
-fine). Checks run in dependency order; a check whose dependency FAILed reports SKIP instead of
-failing confusingly.
+`source=sf2loki-doctor`) to confirm the write path. Prints a PASS/WARN/FAIL table and exits `1`
+if anything FAILed, `0` otherwise (WARNs are fine). Checks run in dependency order; a check whose
+dependency FAILed reports SKIP instead of failing confusingly.
+
+Run `doctor` as the service user with the same mounts. For file-backed state and file leases,
+it uses scratch files to test the directories and checks that the service can open the
+configured files that already exist. It opens state and lease files read-only and checks
+read/write access to the state lock sidecar only when running without an HA coordinator.
+It does not change checkpoints, take the state lock, or renew the lease. Missing files are
+normal on first boot.
 
 | Flag | Description |
 |---|---|
@@ -111,8 +117,9 @@ sf2loki config example > config.yaml
 Inspects and repairs checkpoints in the configured state store. See the
 [state runbook](../deployment/state.md) for stuck-watermark recovery walkthroughs.
 
-All three subcommands share `--force`, which bypasses the file store's exclusive lock — unsafe if
-the daemon is still running against the same state file.
+All three subcommands refuse by default when the config selects an HA coordinator.
+`--force` bypasses that refusal and the file store's exclusive lock. Stop the leader
+and all standbys before using it.
 
 ### `state show`
 
@@ -121,10 +128,10 @@ Pretty-prints checkpoints from the configured store. Nothing is redacted.
 | Flag | Default | Description |
 |---|---|---|
 | `--key GLOB` | `*` | `fnmatch` glob to filter checkpoint keys. |
-| `--force` | off | Bypass the exclusive lock. |
+| `--force` | off | Bypass the exclusive state-file lock and the HA refusal. |
 
 ```bash
-sf2loki state show --config config.yaml --key 'pubsub:*'
+sf2loki --config config.yaml state show --key 'pubsub:*'
 ```
 
 ### `state set`
@@ -132,7 +139,7 @@ sf2loki state show --config config.yaml --key 'pubsub:*'
 CAS-safe write of a single checkpoint key.
 
 ```bash
-sf2loki state set --config config.yaml 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
+sf2loki --config config.yaml state set 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
 ```
 
 ### `state delete`
@@ -140,5 +147,5 @@ sf2loki state set --config config.yaml 'pubsub:/event/LoginEventStream' '{"repla
 Removes a checkpoint key so its source restarts from its preset/lookback.
 
 ```bash
-sf2loki state delete --config config.yaml 'pubsub:/event/LoginEventStream'
+sf2loki --config config.yaml state delete 'pubsub:/event/LoginEventStream'
 ```

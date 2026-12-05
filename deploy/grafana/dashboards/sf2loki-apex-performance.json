@@ -355,8 +355,8 @@
         "kind": "Panel",
         "spec": {
           "id": 404,
-          "title": "Callout run time p95",
-          "description": "",
+          "title": "Callout duration p95",
+          "description": "Salesforce ApexCallout TIME measures request duration in milliseconds.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -372,7 +372,7 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "quantile_over_time(0.95, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json rt=\"RUN_TIME\" | rt!=\"\" | unwrap rt [$__range]) by (event_type)",
+                        "expr": "quantile_over_time(0.95, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json duration_ms=\"TIME\" | duration_ms!=\"\" | unwrap duration_ms [$__range]) by (event_type)",
                         "legendFormat": "",
                         "queryType": "instant",
                         "datasource": {
@@ -513,8 +513,8 @@
         "kind": "Panel",
         "spec": {
           "id": 406,
-          "title": "Apex callout run time percentiles",
-          "description": "",
+          "title": "Apex callout duration percentiles",
+          "description": "Salesforce ApexCallout TIME measures request duration in milliseconds.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -530,7 +530,7 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "quantile_over_time(0.50, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json rt=\"RUN_TIME\" | rt!=\"\" | unwrap rt [$__auto]) by (event_type)",
+                        "expr": "quantile_over_time(0.50, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json duration_ms=\"TIME\" | duration_ms!=\"\" | unwrap duration_ms [$__auto]) by (event_type)",
                         "legendFormat": "p50",
                         "queryType": "range",
                         "datasource": {
@@ -551,7 +551,7 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "quantile_over_time(0.95, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json rt=\"RUN_TIME\" | rt!=\"\" | unwrap rt [$__auto]) by (event_type)",
+                        "expr": "quantile_over_time(0.95, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json duration_ms=\"TIME\" | duration_ms!=\"\" | unwrap duration_ms [$__auto]) by (event_type)",
                         "legendFormat": "p95",
                         "queryType": "range",
                         "datasource": {
@@ -572,7 +572,7 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "quantile_over_time(0.99, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json rt=\"RUN_TIME\" | rt!=\"\" | unwrap rt [$__auto]) by (event_type)",
+                        "expr": "quantile_over_time(0.99, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json duration_ms=\"TIME\" | duration_ms!=\"\" | unwrap duration_ms [$__auto]) by (event_type)",
                         "legendFormat": "p99",
                         "queryType": "range",
                         "datasource": {

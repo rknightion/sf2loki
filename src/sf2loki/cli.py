@@ -14,6 +14,13 @@ import uvloop
 from sf2loki import __version__, configdoc
 from sf2loki.app import App
 from sf2loki.config import ConfigError, load
+from sf2loki.sinks.loki.labels import (
+    ALLOWED_LABELS,
+    RESERVED_STATIC_LABELS,
+    LabelGuardError,
+    guard_static_labels,
+)
+from sf2loki.sources.overlap import OverlapError
 
 
 def _version() -> str:
@@ -41,6 +48,11 @@ _CONFIGDOC_RENDERERS = {
 # exit 1 for a check FAIL on an otherwise-valid config — a live-preflight
 # health verdict, distinct from a config error (see doctor._CONFIG_ERROR_EXIT_CODE).
 _CONFIG_ERROR_EXIT_CODE = 2
+
+# Do not echo arbitrary strings supplied as label keys in config.
+_STATIC_LABEL_ERROR = "sf2loki: invalid sink.loki.labels; supported static keys: " + ", ".join(
+    sorted(ALLOWED_LABELS - RESERVED_STATIC_LABELS)
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -147,6 +159,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "docs/deployment/state.md for stuck-watermark recovery).",
     )
     state_subparsers = state_parser.add_subparsers(dest="state_command", required=True)
+    state_force_help = (
+        "Bypass the exclusive state-file lock and the HA refusal. "
+        "Use only after stopping all daemons that share the state store."
+    )
 
     state_show_parser = state_subparsers.add_parser(
         "show", help="Pretty-print checkpoints from the configured store (nothing is redacted)."
@@ -157,36 +173,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="*",
         help="fnmatch glob to filter checkpoint keys (default: show all).",
     )
-    state_show_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_show_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     state_set_parser = state_subparsers.add_parser(
         "set", help="CAS-safe write of a single checkpoint key."
     )
     state_set_parser.add_argument("key")
     state_set_parser.add_argument("value")
-    state_set_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_set_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     state_delete_parser = state_subparsers.add_parser(
         "delete",
         help="Remove a checkpoint key so its source restarts from its preset/lookback.",
     )
     state_delete_parser.add_argument("key")
-    state_delete_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_delete_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     args = parser.parse_args(argv)
 
@@ -218,6 +219,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg = as_single_org_view(cfg, org)
         except (ConfigError, ValueError) as exc:
             print(f"sf2loki: {exc}", file=sys.stderr)
+            return _CONFIG_ERROR_EXIT_CODE
+        # Use the sink's own guard before starting backfill or creating clients.
+        try:
+            guard_static_labels(cfg.sink.loki.labels)
+        except LabelGuardError:
+            print(_STATIC_LABEL_ERROR, file=sys.stderr)
             return _CONFIG_ERROR_EXIT_CODE
         if note:
             print(f"sf2loki: {note}", file=sys.stderr)
@@ -263,9 +270,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = load(args.config)
         app = App.build(cfg)
     except ConfigError as exc:
-        # Operator-facing config problems get a clean message, not a traceback
-        # (same failure surface --check reports; unified config-error exit code).
+        # Operator-facing config problems get a clean message, not a traceback.
         print(f"sf2loki: {exc}", file=sys.stderr)
+        return _CONFIG_ERROR_EXIT_CODE
+    except LabelGuardError:
+        print(_STATIC_LABEL_ERROR, file=sys.stderr)
+        return _CONFIG_ERROR_EXIT_CODE
+    except OverlapError:
+        # The guard's raw details include config-supplied source identifiers.
+        print(
+            "sf2loki: source overlap would ingest duplicate events; enable each event "
+            "category on only one source, or set sources.allow_overlap: true if intentional",
+            file=sys.stderr,
+        )
         return _CONFIG_ERROR_EXIT_CODE
     uvloop.run(app.run())
     return 0

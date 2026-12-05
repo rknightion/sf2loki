@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -118,6 +118,12 @@ class _FakeS3ClientError(Exception):
 class _FakeStreamingBody:
     def __init__(self, data: bytes) -> None:
         self._data = data
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        pass
 
     async def read(self) -> bytes:
         return self._data
@@ -746,6 +752,38 @@ async def test_run_state_show_works_against_s3_store(
     assert rc == 0
     assert "pubsub:/event/A" in out
     assert "pubsub:/event/B" in out
+
+
+@pytest.mark.parametrize("via_cli", [False, True], ids=["handler", "cli"])
+def test_state_show_reports_corrupt_object_as_operation_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    via_cli: bool,
+) -> None:
+    import asyncio
+
+    from sf2loki import cli, statecmd
+
+    backend = _FakeS3Backend()
+    backend._objects["sf2loki/state.json"] = (b'{"k1": "not-for-output"', "etag-x")
+    store = _s3_store(backend)
+    monkeypatch.setattr(statecmd, "build_store", lambda cfg, **kw: store)
+    cfg_path = _s3_config_yaml(tmp_path)
+
+    if via_cli:
+        rc = cli.main(["--config", str(cfg_path), "state", "show"])
+    else:
+        rc = asyncio.run(statecmd.run_state_show(cfg_path))
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "s3://b/sf2loki/state.json" in captured.err
+    assert "restore a known-good copy" in captured.err
+    assert "not-for-output" not in captured.err
+    assert "Traceback" not in captured.err
 
 
 def _gcs_config_yaml(tmp_path: Path) -> Path:

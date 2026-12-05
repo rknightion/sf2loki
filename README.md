@@ -322,7 +322,7 @@ permissions                     PASS    EventLogFile describe OK (View Event Log
 pubsub:/event/LoginEventStream  PASS    topic reachable
 entitlement                     WARN    org produces 42 Hourly EventType(s) total; no Hourly files found for ReportExport — check Event Monitoring entitlement or the type name
 loki                            PASS    pushed 1 test line in 87ms (the only write this command performs)
-state                           PASS    state directory /var/lib/sf2loki is writable and lockable
+state                           PASS    state directory /var/lib/sf2loki is writable and lockable; /var/lib/sf2loki/state.json does not exist yet; /var/lib/sf2loki/state.json.lock does not exist yet
 limits                          PASS    DailyApiRequests 14312/15000 remaining
 
 7 passed, 1 warnings, 0 failed, 0 skipped
@@ -331,9 +331,10 @@ limits                          PASS    DailyApiRequests 14312/15000 remaining
 It authenticates for real, checks the integration user's permissions, probes Pub/Sub topic
 reachability, reports which configured EventLogFile types the org has actually produced files for,
 and pushes exactly **one** test log line to Loki (labelled `source=sf2loki-doctor`) to confirm the
-write path end-to-end — that Loki push is the only write `doctor` ever performs. Exits `0` if
-nothing FAILed (WARNs are fine — e.g. a configured EventType the org hasn't produced yet), `1` if
-anything FAILed. Add `--json` for machine-readable output in CI.
+write path end-to-end. It also checks [access to state and lease files](docs/reference/cli.md#sf2loki-doctor)
+without changing them. Exits `0` if nothing FAILed (WARNs are fine, for example when the org
+hasn't produced a configured EventType), `1` if anything FAILed. Add `--json` for machine-readable
+output in CI.
 
 Checks run in order, and later checks that depend on an earlier one SKIP automatically instead of
 failing confusingly — e.g. if `auth` FAILs, `permissions`/`pubsub`/`entitlement`/`limits` all report
