@@ -29,6 +29,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
+from sf2loki.obs.health import StatusEgress
 from sf2loki.obs.logging import get_logger
 
 if TYPE_CHECKING:
@@ -272,6 +273,16 @@ class EgressGovernor:
                 used=self._used,
                 pct=round(100 * self._used / self._budget, 1),
             )
+
+    def snapshot(self) -> StatusEgress:
+        """Return cached budget status without checking the clock or rolling the day."""
+        return StatusEgress(
+            budget_bytes=self._budget,
+            used_bytes=self._used,
+            paused=self._pause_waiters > 0,
+            action=self._action,
+            day=self._date,
+        )
 
     def degraded_reason(self) -> str | None:
         """Readiness reason while paused by the budget (pause mode only), else None."""

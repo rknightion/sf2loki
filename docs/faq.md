@@ -138,11 +138,10 @@ of last resort once logs and permissions are ruled out. See [State & Checkpoints
 No - secrets are injected from `*_file` paths or `${ENV}` interpolation only, never written to
 logs, error messages, or generated config artifacts. See [Security: credentials and tokens](security.md#credentials-and-tokens).
 
-### Are `/healthz` and `/readyz` safe to expose without authentication?
+### Should I expose the probe listener to the internet?
 
-Yes, by design - they carry only process liveness/readiness state, no Salesforce or Loki data. The
-shipped `docker-compose.yml` still binds them to loopback by default; don't expose them to the
-public internet without a reason to. See [Security: health endpoints](security.md#health-endpoints).
+No. Keep `/healthz`, `/readyz` and `/statusz` on a trusted network. See
+[Security: health endpoints](security.md#health-endpoints).
 
 ### What are my obligations if I modify sf2loki and run it as a service for others?
 

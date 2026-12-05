@@ -253,7 +253,14 @@ async def test_budget_drop_returns_false_no_sleep() -> None:
     stop = asyncio.Event()
     # Next batch would exceed -> refused, immediately.
     assert await asyncio.wait_for(gov.admit(1, 10, stop), timeout=1) is False
-    # Drop mode never pauses.
+    # Drop mode never pauses, and refusing a batch does not add to usage.
+    assert gov.snapshot().model_dump(mode="json") == {
+        "budget_bytes": 100,
+        "used_bytes": 100,
+        "paused": False,
+        "action": "drop",
+        "day": "2026-07-01",
+    }
     assert metrics.registry.get_sample_value("sf2loki_egress_paused") in (None, 0)
     assert gov.degraded_reason() is None
 
@@ -341,14 +348,30 @@ async def test_budget_pause_both_waiters_resume_at_same_rollover() -> None:
         await asyncio.wait_for(first.waiting.wait(), timeout=1)
         await asyncio.wait_for(second.waiting.wait(), timeout=1)
         utc.dt = _DAY2.replace(hour=0)
+        # Reading status at midnight must not roll the governor's cached state forward.
+        assert gov.snapshot().model_dump(mode="json") == {
+            "budget_bytes": 100,
+            "used_bytes": 100,
+            "paused": True,
+            "action": "pause",
+            "day": "2026-07-01",
+        }
         first.expire()
         assert await asyncio.wait_for(first_admit, timeout=1) is True
         assert metrics.registry.get_sample_value("sf2loki_egress_budget_used_bytes") == 0
         # Model the first lane's successful push before the second sees midnight.
         await gov.record(1, 10)
+        assert gov.snapshot().paused is True
         second.expire()
         assert await asyncio.wait_for(second_admit, timeout=1) is True
 
+    assert gov.snapshot().model_dump(mode="json") == {
+        "budget_bytes": 100,
+        "used_bytes": 10,
+        "paused": False,
+        "action": "pause",
+        "day": "2026-07-02",
+    }
     assert metrics.registry.get_sample_value("sf2loki_egress_budget_used_bytes") == 10
     assert gov.degraded_reason() is None
     assert metrics.registry.get_sample_value("sf2loki_egress_paused") == 0

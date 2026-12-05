@@ -432,6 +432,7 @@ service:  # Application-level service settings.
   log_level: info  # Application log level: debug | info | warning | error | critical (case-insensitive).
   log_format: json  # Application log output format.
   health_addr: ":8080"  # Address to bind the health-check HTTP server.
+  status_endpoint: true  # Serve the runtime summary at /statusz on the existing health listener. Set false to disable it without changing the health probes.
   shutdown_grace: 25s  # Grace period allowed for in-flight work to finish on shutdown.
   unready_after_sink_failing: 15m  # /readyz reports 503 when Loki pushes have been failing continuously for this long (data is retried and safe, but the instance is degraded and an orchestrator should surface it). 0 disables the readiness degradation.
   # When ``enabled`` is false, metrics are still recorded in-process (cheap,

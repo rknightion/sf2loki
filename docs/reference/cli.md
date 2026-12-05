@@ -39,6 +39,9 @@ run until a shutdown signal.
 sf2loki --config config.yaml
 ```
 
+For live diagnostics without OTLP, read [the status endpoint](../troubleshooting.md#dashboards-are-dark-but-the-daemon-is-running)
+on the daemon's existing probe listener.
+
 ## `sf2loki --check`
 
 Validates configuration and wiring **offline** — secrets resolve, Loki labels are legal, sources

@@ -1482,6 +1482,11 @@ class ServiceConfig(StrictModel):
     health_addr: str = Field(
         default=":8080", description="Address to bind the health-check HTTP server."
     )
+    status_endpoint: bool = Field(
+        default=True,
+        description="Serve the runtime summary at /statusz on the existing health listener. "
+        "Set false to disable it without changing the health probes.",
+    )
     shutdown_grace: Duration = Field(
         default=timedelta(seconds=25),
         description="Grace period allowed for in-flight work to finish on shutdown.",

@@ -51,10 +51,12 @@ process above:
 
 ### Health endpoints
 
-`/healthz` and `/readyz` are **unauthenticated by design** — they carry no Salesforce or Loki
-data, only process liveness/readiness state, so they don't need auth to be safely exposed inside a
-cluster or behind a load balancer. The shipped `docker-compose.yml` binds them to loopback by
-default. Don't expose them to the public internet without a reason to.
+`/healthz`, `/readyz` and `/statusz` share an unauthenticated listener. The status endpoint
+is enabled by default. It reports operational counts but no credentials, endpoint addresses,
+org names, checkpoint keys or checkpoint values. Keep the listener on a trusted network and
+out of public ingress. The shipped `docker-compose.yml` publishes the port on loopback. Set
+`service.status_endpoint: false` if callers of the probe port should not see runtime status;
+liveness and readiness are unchanged.
 
 ### PII in ingested data
 

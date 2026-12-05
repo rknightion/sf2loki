@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import httpx
 import pytest
 
+from sf2loki import __version__
 from sf2loki.obs.health import Health, decide
 
 # --- unit tests for decide() ---
@@ -34,7 +37,118 @@ def test_decide_root_path() -> None:
     assert status == 404
 
 
+def test_decide_statusz_is_opt_in_and_independent_of_readiness() -> None:
+    assert decide("/statusz", ready=True) == (404, "not found")
+    assert decide("/statusz", ready=False, status_body="{}") == (200, "{}")
+    assert decide("/unknown", ready=True, status_body="{}") == (404, "not found")
+
+
 # --- integration tests ---
+
+
+@pytest.mark.asyncio
+async def test_health_server_statusz_serves_fresh_snapshot_only_when_installed() -> None:
+    from sf2loki.obs.health import (
+        StatusCheckpoint,
+        StatusEgress,
+        StatusLane,
+        StatusLanes,
+        StatusSnapshot,
+    )
+
+    snapshot = StatusSnapshot(
+        uptime_seconds=100,
+        leader=False,
+        ready=False,
+        orgs=(True, False),
+        lanes=StatusLanes(
+            bulk=StatusLane(
+                queue_depth=8, queued_bytes=512, n_producers=2, failing_since_seconds=12
+            )
+        ),
+        checkpoints=(
+            StatusCheckpoint(committed_ts=1751500000.0),
+            StatusCheckpoint(committed_ts=None),
+        ),
+        egress=StatusEgress(
+            budget_bytes=2048, used_bytes=1024, paused=False, action="pause", day=date(2026, 1, 2)
+        ),
+    )
+    h = Health()
+    await h.start("127.0.0.1:0")
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{h.port}", trust_env=False
+        ) as client:
+            assert (await client.get("/statusz")).status_code == 404
+            h.set_status_provider(lambda: snapshot)
+            response = await client.get("/statusz")
+            assert response.status_code == 200
+            assert response.headers["content-type"] == "application/json"
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == {
+                "version": __version__,
+                "uptime_seconds": 100,
+                "leader": False,
+                "ready": False,
+                "orgs": [True, False],
+                "lanes": {
+                    "streaming": None,
+                    "bulk": {
+                        "queue_depth": 8,
+                        "queued_bytes": 512,
+                        "n_producers": 2,
+                        "failing_since_seconds": 12,
+                    },
+                },
+                "checkpoints": [{"committed_ts": 1751500000.0}, {"committed_ts": None}],
+                "egress": {
+                    "budget_bytes": 2048,
+                    "used_bytes": 1024,
+                    "paused": False,
+                    "action": "pause",
+                    "day": "2026-01-02",
+                },
+            }
+
+            snapshot = snapshot.model_copy(update={"leader": True})
+            assert (await client.get("/statusz")).json()["leader"] is True
+    finally:
+        await h.stop()
+
+
+@pytest.mark.asyncio
+async def test_health_server_statusz_rejects_unapproved_data_without_affecting_probes() -> None:
+    from sf2loki.obs.health import StatusCheckpoint, StatusLanes, StatusSnapshot
+
+    # model_copy bypasses validation; a malformed nested snapshot must fail closed.
+    unapproved = "sample-checkpoint-value"
+    checkpoint = StatusCheckpoint(committed_ts=None).model_copy(update={"committed_ts": unapproved})
+    snapshot = StatusSnapshot.model_construct(
+        uptime_seconds=1,
+        leader=True,
+        ready=True,
+        orgs=(True,),
+        lanes=StatusLanes(),
+        checkpoints=(checkpoint,),
+        egress=None,
+    )
+    h = Health()
+    h.set_ready()
+    h.set_status_provider(lambda: snapshot)
+    await h.start("127.0.0.1:0")
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{h.port}", trust_env=False
+        ) as client:
+            response = await client.get("/statusz")
+            assert response.status_code == 503
+            assert unapproved not in response.text
+            assert (await client.post("/statusz")).status_code == 404
+            assert (await client.get("/healthz")).text == "ok"
+            assert (await client.get("/readyz")).text == "ready"
+    finally:
+        await h.stop()
 
 
 @pytest.mark.asyncio
