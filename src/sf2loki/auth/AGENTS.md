@@ -12,8 +12,10 @@ External Client App setup, licences and security toggles.
   nevertheless **requires** the `refresh_token` (offline_access) scope on the connected app, or the
   grant fails with `invalid_request: "refresh_token scope is required..."`. A Salesforce quirk, not
   a sign this flow uses refresh tokens.
-- A caller that hits a downstream 401 calls `TokenProvider.invalidate()` so the next `token()`
-  re-authenticates. Retrying with the cached token just replays a token Salesforce already rejected.
+- Pass the access token used by the rejected request to `TokenProvider.invalidate()`. A late 401
+  must not clear a different token another caller has already minted. If the replacement is also
+  rejected, the original request can still use up its retry; the next request that sees a 401 on
+  that token clears it. Call `invalidate()` without an argument only when no failed token is known.
 - `client_credentials` takes its identity from the External Client App's **Run As** user, not from
   `salesforce.username` (which is the JWT `sub` claim and is required only for `jwt_bearer`).
 - Setting `salesforce.org_id` skips the `/services/oauth2/userinfo` round-trip entirely and keeps

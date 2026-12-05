@@ -34,7 +34,7 @@ class FakeTokenProvider:
     async def org_id(self) -> str:
         return "00Dxx"
 
-    def invalidate(self) -> None:
+    def invalidate(self, failed: AccessToken | None = None) -> None:
         self._invalidated = True
 
 

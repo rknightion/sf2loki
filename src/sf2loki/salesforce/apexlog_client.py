@@ -190,7 +190,7 @@ class ApexLogClient:
                 ) from exc
 
             if resp.status_code == 401 and attempt == 0:
-                self._tokens.invalidate()
+                self._tokens.invalidate(tok)
                 tok = await self._tokens.token()
                 continue
 

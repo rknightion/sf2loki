@@ -42,7 +42,7 @@ class LimitsClient:
         response = await self._client.get(url, headers=headers)
 
         if response.status_code == 401:
-            self._tokens.invalidate()
+            self._tokens.invalidate(tok)
             tok = await self._tokens.token()
             headers = {"Authorization": f"Bearer {tok.value}"}
             response = await self._client.get(url, headers=headers)
