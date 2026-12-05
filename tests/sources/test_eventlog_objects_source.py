@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -968,6 +969,58 @@ def make_big_object_cfg(
             )
         ],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["LoginEvent", "ApiEvent"])
+@respx.mock
+async def test_big_object_placeholder_id_is_not_the_row_key(tmp_path: Path, name: str) -> None:
+    """Equal placeholder IDs do not collapse rows, including on same-time restart."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    path = tmp_path / "state.json"
+    store = FileCheckpointStore(path)
+    key = f"eventlog_objects:{name}"
+    timestamp = "2026-06-30T10:00:00.000+0000"
+    placeholder = "000000000000000AAA"
+    await store.commit(key, json.dumps({"last_ts": timestamp, "ids": [placeholder]}))
+    records = [
+        {
+            "Id": placeholder,
+            "EventDate": timestamp,
+            "EventIdentifier": f"{i:08x}-0000-4000-8000-000000000000",
+        }
+        for i in range(3)
+    ]
+    respx.get(_query_url()).mock(
+        return_value=httpx.Response(200, json={"records": records, "done": True})
+    )
+
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        cfg = make_big_object_cfg(name=name)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        entries = [e async for e in source.events(store, asyncio.Event())]
+        identifiers = {r["EventIdentifier"] for r in records}
+        assert {json.loads(e.line)["EventIdentifier"] for e in entries} == identifiers
+        assert len(entries) == len(identifiers)
+
+        # Crash part way through the batch: only the first entry was committed.
+        await store.commit(key, entries[0].checkpoint.value)
+        store.close()
+        store = FileCheckpointStore(path)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        resumed = [e async for e in source.events(store, asyncio.Event())]
+        known = json.loads(entries[0].line)["EventIdentifier"]
+        assert {json.loads(e.line)["EventIdentifier"] for e in resumed} == identifiers - {known}
+        assert len(resumed) == len(identifiers) - 1
+
+        await store.commit(key, resumed[-1].checkpoint.value)
+        store.close()
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        reopened = FileCheckpointStore(path)
+        assert [e async for e in source.events(reopened, asyncio.Event())] == []
+        reopened.close()
 
 
 @pytest.mark.asyncio
