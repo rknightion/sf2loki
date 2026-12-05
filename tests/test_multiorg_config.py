@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from sf2loki.config import (
@@ -14,6 +15,7 @@ from sf2loki.config import (
     OrgConfig,
     SourcesConfig,
     as_single_org_view,
+    load,
     resolve_secrets,
     select_org,
 )
@@ -92,12 +94,76 @@ def test_default_top_level_sources_allowed_with_orgs() -> None:
 
 
 def test_load_surfaces_topology_error_as_config_error(tmp_path: Path) -> None:
-    from sf2loki.config import load
-
     p = tmp_path / "bad.yaml"
     p.write_text("sink:\n  loki:\n    url: http://x\n")  # neither salesforce nor orgs
     with pytest.raises(ConfigError, match="no Salesforce org configured"):
         load(p)
+
+
+# --- deployment-wide Loki labels -------------------------------------------
+
+
+def _multi_org_label_file(tmp_path: Path, labels: dict[str, str]) -> Path:
+    path = tmp_path / "multiorg.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "orgs": [{"name": "sample-org", "salesforce": _sf()}],
+                "sink": {"loki": {"url": "http://loki.example.invalid/push", "labels": labels}},
+            }
+        )
+    )
+    return path
+
+
+@pytest.mark.parametrize("key", ["environment", "org", "sf_org_id", "source", "event_type"])
+def test_load_rejects_multi_org_static_identity_label(tmp_path: Path, key: str) -> None:
+    path = _multi_org_label_file(tmp_path, {key: "test-override"})
+    with pytest.raises(ConfigError, match=rf"sink\.loki\.labels[^\n]*: {key}\b"):
+        load(path)
+
+
+def test_load_reports_every_multi_org_static_identity_override(tmp_path: Path) -> None:
+    path = _multi_org_label_file(
+        tmp_path, dict.fromkeys(["org", "sf_org_id", "environment"], "test-override")
+    )
+    with pytest.raises(ConfigError) as caught:
+        load(path)
+    message = str(caught.value)
+    assert "environment, org, sf_org_id" in message
+    assert "orgs[].name" in message
+    assert "orgs[].salesforce.environment" in message
+    assert "orgs[].salesforce.org_id" in message
+    assert "token" in message
+
+
+def test_load_rejects_multi_org_environment_override_from_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _multi_org_label_file(tmp_path, {"service_name": "test-service"})
+    monkeypatch.setenv("SF2LOKI_SINK__LOKI__LABELS__ENVIRONMENT", "test-override")
+    with pytest.raises(ConfigError, match=r"sink\.loki\.labels[^\n]*: environment\b"):
+        load(path)
+
+
+@pytest.mark.parametrize("also_reserved", [False, True], ids=["unknown-only", "mixed"])
+def test_load_rejects_unknown_multi_org_static_label(
+    tmp_path: Path, *, also_reserved: bool
+) -> None:
+    labels = {"test_label": "test-value"}
+    if also_reserved:
+        labels.update(org="test-override", environment="test-override")
+    path = _multi_org_label_file(tmp_path, labels)
+    with pytest.raises(ConfigError, match=r"Disallowed label keys: test_label\b") as caught:
+        load(path)
+    if also_reserved:
+        assert "environment, org" in str(caught.value)
+
+
+def test_load_accepts_multi_org_deployment_labels(tmp_path: Path) -> None:
+    labels = {"job": "test-job", "service_name": "test-service"}
+    cfg = load(_multi_org_label_file(tmp_path, labels))
+    assert cfg.sink.loki.labels == labels
 
 
 # --- per-org secret resolution ----------------------------------------------

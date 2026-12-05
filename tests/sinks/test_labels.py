@@ -6,6 +6,7 @@ import pytest
 
 from sf2loki.sinks.loki.labels import (
     ALLOWED_LABELS,
+    MULTI_ORG_RESERVED_STATIC_LABELS,
     RESERVED_STATIC_LABELS,
     LabelGuardError,
     guard_labels,
@@ -74,6 +75,17 @@ class TestGuardStaticLabels:
 
     def test_empty_ok(self) -> None:
         guard_static_labels({})
+
+    @pytest.mark.parametrize("key", ["source", "event_type", "org", "sf_org_id", "environment"])
+    def test_multi_org_rejects_each_reserved_key(self, key: str) -> None:
+        with pytest.raises(LabelGuardError, match=rf": {key}\b"):
+            guard_static_labels({key: "test-override"}, reserved=MULTI_ORG_RESERVED_STATIC_LABELS)
+
+    def test_multi_org_accepts_shared_labels(self) -> None:
+        guard_static_labels(
+            {"job": "test-job", "service_name": "test-service"},
+            reserved=MULTI_ORG_RESERVED_STATIC_LABELS,
+        )
 
 
 class TestRenderLabels:

@@ -376,6 +376,17 @@ names must be unique (letters, digits, `_`, `-`). Every entry gets an `org` stre
 `sf_org_id` and `environment` labels (they can differ per org); the overlap guard runs per org, so the
 same category on two *different* orgs is fine. Single-org configs are unchanged and bit-identical.
 
+Before upgrading an existing `orgs:` deployment or switching from `salesforce:` to `orgs:`, remove
+`org`, `environment` and `sf_org_id` from `sink.loki.labels`, including values supplied by
+`SF2LOKI_SINK__LOKI__LABELS` or its nested environment variables. The config now rejects them
+rather than assigning the same identity to every org. Use `orgs[].name` for `org` (this also names
+the checkpoint prefix). Set `orgs[].salesforce.environment` to
+`production` or `sandbox` as appropriate. `sf_org_id` comes from `orgs[].salesforce.org_id` when
+set, or from Salesforce userinfo using that org's token. Use `job` or `service_name` for shared
+labels. A custom single-org `environment` label such as `prod-eu` is not a per-org Salesforce
+environment. Update queries that relied on such an override; the fix does not relabel existing Loki
+streams.
+
 Operational notes:
 
 - **Per-org API limits/allocations apply automatically** — each org has its own `TokenProvider` and
