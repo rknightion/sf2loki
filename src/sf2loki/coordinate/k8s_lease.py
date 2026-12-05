@@ -384,12 +384,6 @@ class K8sLeaseCoordinator:
             # Classify adapter failures here so an API fault follows the lease surrender policy.
             except Exception as exc:  # noqa: BLE001
                 status = _status(exc)
-                if status == _CONFLICT:
-                    log.warning(
-                        "k8s lease renewal lost the CAS; surrendering",
-                        holder=self._holder,
-                    )
-                    return
                 if status == _NOT_FOUND:
                     # The Lease was deleted out from under us (e.g. kubectl delete).
                     # Surrender immediately so a standby can recreate and lead —
