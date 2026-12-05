@@ -458,13 +458,18 @@ class TestSplitting:
         metrics = Metrics()
         async with httpx.AsyncClient() as client:
             s = LokiSink(cfg, client, metrics=metrics)
-            await s.push(_batch(3))  # entries 0,1,2 — only 1 is poison
+            batch = _batch(3)
+            batch.entries[1].labels.update(source="eventlogfile", event_type="ApexExecution")
+            await s.push(batch)
 
         assert sorted(delivered) == ["line-0", "line-2"]  # siblings delivered, not discarded
+        name = "sf2loki_loki_entries_dropped_total"
         dropped = metrics.registry.get_sample_value(
-            "sf2loki_loki_entries_dropped_total", {"reason": "oversized_413"}
+            name,
+            {"reason": "oversized_413", "source": "eventlogfile", "event_type": "ApexExecution"},
         )
         assert dropped == 1.0  # exactly the one poison entry counted
+        assert metrics.registry.sum_samples(name) == 1.0
 
     @respx.mock
     async def test_400_multi_entry_splits_and_isolates_poison(
@@ -491,13 +496,23 @@ class TestSplitting:
         metrics = Metrics()
         async with httpx.AsyncClient() as client:
             s = LokiSink(cfg, client, metrics=metrics)
-            await s.push(_batch(3))  # entries 0,1,2 — only 1 is poison
+            batch = _batch(3)
+            batch.entries[1].labels.update(event_type="ApiEventStream", org="example-org")
+            await s.push(batch)
 
         assert sorted(delivered) == ["line-0", "line-2"]
+        name = "sf2loki_loki_entries_dropped_total"
         dropped = metrics.registry.get_sample_value(
-            "sf2loki_loki_entries_dropped_total", {"reason": "bad_request"}
+            name,
+            {
+                "reason": "bad_request",
+                "source": "pubsub",
+                "event_type": "ApiEventStream",
+                "org": "example-org",
+            },
         )
         assert dropped == 1.0
+        assert metrics.registry.sum_samples(name) == 1.0
 
     @respx.mock
     async def test_400_single_entry_raises_permanent_with_reason(self) -> None:

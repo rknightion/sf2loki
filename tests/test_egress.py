@@ -509,15 +509,20 @@ async def test_pipeline_drop_counts_and_commits_checkpoint() -> None:
         metrics,
         utcnow=FixedUTC(_DAY1),
     )
-    pipe = _pipeline(FakeSource([_entry("pubsub:/event/X", "v1")]), sink, state, gov, metrics)
+    entry = _entry("pubsub:/event/X", "v1")
+    entry.labels["org"] = "example-org"
+    source = FakeSource([entry, _keepalive("pubsub:/event/X", "v2")])
+    pipe = _pipeline(source, sink, state, gov, metrics)
     await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
     # Over-budget batch dropped: never pushed, but the checkpoint advanced.
     assert sink.pushed == []
-    assert state.committed["pubsub:/event/X"] == "v1"
+    assert state.committed["pubsub:/event/X"] == "v2"
+    name = "sf2loki_loki_entries_dropped_total"
     dropped = metrics.registry.get_sample_value(
-        "sf2loki_loki_entries_dropped_total", {"reason": "budget"}
+        name, {"reason": "budget", "source": "test", "event_type": "Thing", "org": "example-org"}
     )
     assert dropped == 1
+    assert metrics.registry.sum_samples(name) == 1
 
 
 async def test_pipeline_records_usage_on_successful_push() -> None:

@@ -188,9 +188,11 @@ async def test_permanent_error_drops_and_advances() -> None:
 
 
 async def test_permanent_error_counts_all_dropped_entries() -> None:
-    # A permanent error on a multi-entry batch drops every entry; the per-entry
-    # drop counter must reflect N (with the error's reason), not 1.
-    src = FakeSource([_entry("k", "1"), _entry("k", "2"), _entry("k", "3")])
+    # Count actual entries by stream, not batches, and never promote payload or SF IDs.
+    entries = [_entry("k", "1"), _entry("k", "2"), _entry("other", "3")]
+    entries[2].labels.update(event_type="Other", org="example-org", sf_org_id="synthetic-sf-id")
+    entries[2].structured_metadata = {"org": "payload-org", "record_id": "synthetic-record"}
+    src = FakeSource([*entries, _keepalive("other", "4")])
     sink = FakeSink(permanent=True)
     state = FakeState()
     metrics = Metrics()
@@ -200,10 +202,22 @@ async def test_permanent_error_counts_all_dropped_entries() -> None:
 
     await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
 
-    dropped = metrics.registry.get_sample_value(
-        "sf2loki_loki_entries_dropped_total", {"reason": "permanent"}
+    name = "sf2loki_loki_entries_dropped_total"
+    assert (
+        metrics.registry.get_sample_value(
+            name, {"reason": "permanent", "source": "test", "event_type": "Thing"}
+        )
+        == 2.0
     )
-    assert dropped == 3.0
+    assert (
+        metrics.registry.get_sample_value(
+            name,
+            {"reason": "permanent", "source": "test", "event_type": "Other", "org": "example-org"},
+        )
+        == 1.0
+    )
+    assert metrics.registry.get_sample_value(name, {"reason": "permanent"}) is None
+    assert metrics.registry.sum_samples(name) == 3.0
     # loki_push{outcome} counts batch outcomes only — no "dropped" outcome anymore.
     assert (
         metrics.registry.get_sample_value("sf2loki_loki_push_total", {"outcome": "dropped"}) is None
@@ -637,7 +651,8 @@ async def test_shutdown_abandonment_blocks_later_batch_checkpoint(later_outcome:
         assert sink.pushed == []
         assert (
             metrics.registry.get_sample_value(
-                "sf2loki_loki_entries_dropped_total", {"reason": later_outcome}
+                "sf2loki_loki_entries_dropped_total",
+                {"reason": later_outcome, "source": "test", "event_type": "Thing"},
             )
             == 2
         )
