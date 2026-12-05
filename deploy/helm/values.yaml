@@ -176,6 +176,9 @@ securityContext:
     drop:
       - ALL
 
+# Set to true only to opt out of the render checks for root or privilege escalation.
+unsafeAllowPrivilegedSecurityContext: false
+
 # State-dir mount path. The `file` checkpoint store writes the watermark here; it's a
 # harmless emptyDir with an s3/gcs store (but REQUIRED because readOnlyRootFilesystem
 # forbids any unlisted writable path). NOTE: an emptyDir is per-pod and NOT shared, so

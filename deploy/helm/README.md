@@ -154,6 +154,26 @@ match (e.g. `server.key` -> `/etc/sf2loki/secrets/server.key`). Pick exactly one
 3. **`externalSecrets.enabled: true`** — see [External Secrets](#external-secrets) below; the
    chart builds the Secret for you from a cloud secrets manager.
 
+## Security contexts
+
+Use `podSecurityContext` and `securityContext` to override the chart's hardening defaults:
+
+| Value | Shipped defaults |
+| --- | --- |
+| `podSecurityContext` | `runAsNonRoot: true`; `runAsUser`, `runAsGroup` and `fsGroup`: `10001`; `seccompProfile.type: RuntimeDefault` |
+| `securityContext` | `readOnlyRootFilesystem: true`; `allowPrivilegeEscalation: false`; `capabilities.drop: [ALL]` |
+
+The chart refuses to render if you set `securityContext.privileged` or
+`securityContext.allowPrivilegeEscalation` to `true`, `podSecurityContext.runAsNonRoot`
+to `false`, or `podSecurityContext.runAsUser` to `0`. The opt-out is
+`unsafeAllowPrivilegedSecurityContext` (default `false`). Set it to boolean `true` only if
+you deliberately need one of those settings. This render check does not replace cluster
+admission policy.
+
+Other overrides, such as a different non-zero UID or `readOnlyRootFilesystem: false`,
+do not need the opt-out. Keep the `/tmp` and state directory `emptyDir` mounts even if
+the root filesystem is writable. The file checkpoint store writes to the state directory.
+
 ## NetworkPolicy
 
 Opt-in (`networkPolicy.enabled`, default off) — most clusters already run a default-deny
