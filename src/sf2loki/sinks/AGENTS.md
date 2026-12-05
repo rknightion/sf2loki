@@ -36,4 +36,6 @@ the 400/413 split recursion. Change the default only alongside the Loki server's
 
 `labels.py:RESERVED_STATIC_LABELS` (`source`, `event_type`) are rejected in operator-supplied
 `sink.loki.labels`: merged as static they would override every entry's own value and collapse all
-stream separation.
+stream separation. Config loading applies `MULTI_ORG_RESERVED_STATIC_LABELS` when `orgs` is
+non-empty: `OrgSource` owns `org`, `environment` and `sf_org_id` in that mode. The Loki stream
+label allowlist and the single-org static guard remain unchanged.

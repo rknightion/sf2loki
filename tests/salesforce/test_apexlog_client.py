@@ -78,6 +78,7 @@ async def test_list_logs_maps_fields_and_no_user_filter() -> None:
     sent_q = route.calls[0].request.url.params["q"]
     assert "FROM ApexLog" in sent_q
     assert "LogUser.Username" not in sent_q  # empty users -> no filter
+    assert "WHERE StartTime >= 2026-07-02T00:00:00.000Z ORDER BY StartTime ASC, Id ASC" in sent_q
 
 
 @pytest.mark.asyncio
@@ -92,6 +93,44 @@ async def test_list_logs_adds_username_filter() -> None:
 
     q = route.calls[0].request.url.params["q"]
     assert "LogUser.Username IN ('a@x.com','b@x.com')" in q
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", ["07L0000000000000", "07L00000000000000", "07L00000000000_"])
+@respx.mock
+async def test_list_logs_rejects_invalid_cursor_before_request(cursor: str) -> None:
+    route = respx.get(TOOLING_QUERY).mock(
+        return_value=httpx.Response(200, json={"records": [], "done": True})
+    )
+    async with httpx.AsyncClient() as client:
+        c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
+        with pytest.raises(ApexLogError, match="invalid Id cursor"):
+            await c.list_logs(
+                since="2026-07-02T00:00:00Z", users=[], page_size=200, since_id=cursor
+            )
+
+    assert not route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", ["07L00000000000A", "07L00000000000AEAQ"])
+@respx.mock
+async def test_list_logs_preserves_valid_cursor_and_order(cursor: str) -> None:
+    route = respx.get(TOOLING_QUERY).mock(
+        return_value=httpx.Response(200, json={"records": [], "done": True})
+    )
+    async with httpx.AsyncClient() as client:
+        c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
+        await c.list_logs(
+            since="2026-07-02T00:00:00.000+0000", users=[], page_size=200, since_id=cursor
+        )
+
+    q = route.calls[0].request.url.params["q"]
+    assert (
+        f"WHERE (StartTime > 2026-07-02T00:00:00.000Z OR "
+        f"(StartTime = 2026-07-02T00:00:00.000Z AND Id > '{cursor}')) "
+        "ORDER BY StartTime ASC, Id ASC LIMIT 200"
+    ) in q
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ import json
 import signal
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -16,13 +17,19 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 import respx
+import yaml
 from structlog.testing import capture_logs
 
 from sf2loki import app as app_module
 from sf2loki.app import App, _drain_with_grace
+from sf2loki.auth.jwt_auth import TokenProvider
+from sf2loki.cli import main
 from sf2loki.config import Config
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.limits_poller import LimitsPoller
+from sf2loki.salesforce.eventlogfile_client import EventLogFileClient, EventLogFileMeta
+from sf2loki.salesforce.metadata_client import MetadataClient
+from sf2loki.salesforce.pubsub_client import DecodedEvent, PubSubClient
 from sf2loki.sinks.loki.labels import LabelGuardError
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.sources.eventlogfile_source import EventLogFileSource
@@ -167,6 +174,191 @@ def test_build_rejects_overlapping_category() -> None:
     )
     with pytest.raises(OverlapError):
         App.build(cfg)
+
+
+_DUAL_WILDCARD = {
+    "pubsub": {"enabled": True, "topics": ["*"], "rediscovery_interval": 0},
+    "eventlogfile": {"enabled": True, "event_types": ["*"]},
+}
+
+
+@pytest.mark.parametrize("exclude", [[], ["Login"]], ids=["unfiltered", "elf-exclusion"])
+async def test_build_rejects_dual_wildcard(exclude: list[str], tmp_path: Path) -> None:
+    cfg = _cfg(
+        state={"file": {"path": tmp_path / "state.json"}},
+        sources={
+            "pubsub": {"enabled": True, "topics": ["*"]},
+            "eventlogfile": {"enabled": True, "event_types": ["*"], "exclude": exclude},
+            "allow_overlap": False,
+        },
+    )
+    with pytest.raises(OverlapError) as exc:
+        appn = App.build(cfg)
+        await appn._shutdown()
+    for remedy in (
+        "sources.pubsub.topics",
+        "sources.eventlogfile.event_types",
+        "sources.allow_overlap: true",
+    ):
+        assert remedy in str(exc.value)
+
+
+@pytest.mark.parametrize("command", [["--check"], ["doctor", "--json"]], ids=["check", "doctor"])
+def test_dual_wildcard_diagnostics_report_each_org(
+    command: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_network(*args: object, **kwargs: object) -> None:
+        pytest.fail("wildcard diagnostics must not probe remote services")
+
+    monkeypatch.setattr(TokenProvider, "token", unexpected_network)
+    monkeypatch.setattr(httpx.AsyncClient, "send", unexpected_network)
+    salesforce = {"client_id": "synthetic", "username": "svc@example.test", "private_key": "DUMMY"}
+    path = tmp_path / "overlap.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "orgs": [
+                    {
+                        "name": "fixture-conflict-a",
+                        "salesforce": salesforce,
+                        "sources": _DUAL_WILDCARD,
+                    },
+                    {"name": "fixture-clear", "salesforce": salesforce},
+                    {
+                        "name": "fixture-conflict-b",
+                        "salesforce": salesforce,
+                        "sources": _DUAL_WILDCARD,
+                    },
+                ],
+                "sink": {"loki": {"url": "http://loki.example.test/loki/api/v1/push"}},
+                "state": {"file": {"path": str(tmp_path / "state.json")}},
+            }
+        )
+    )
+
+    assert main(["--config", str(path), *command]) == 2
+    output = capsys.readouterr()
+    if command[0] == "doctor":
+        report = json.loads(output.out)
+        rows = {row["name"]: row for row in report["checks"]}
+        assert rows["config"]["status"] == "FAIL"
+        detail = rows["config"]["detail"]
+    else:
+        detail = output.err
+        assert "config check FAILED" in detail
+    assert "orgs 'fixture-conflict-a', 'fixture-conflict-b':" in detail
+    assert "No dual-wildcard conflict in 'fixture-clear'" in detail
+    assert "sources.allow_overlap: true" in detail
+
+
+@pytest.mark.parametrize(
+    ("topics", "event_types", "expected_topics", "expected_types"),
+    [
+        (["*"], ["Login"], ["/event/ReportEventStream"], ["Login"]),
+        (["/event/LoginEventStream"], ["*"], ["/event/LoginEventStream"], ["Report"]),
+    ],
+    ids=["pubsub-only-wildcard", "elf-only-wildcard"],
+)
+async def test_single_wildcard_filters_explicitly_owned_categories(
+    topics: list[str],
+    event_types: list[str],
+    expected_topics: list[str],
+    expected_types: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    async def discover_topics(_client: MetadataClient) -> list[str]:
+        return ["/event/LoginEventStream", "/event/ReportEventStream"]
+
+    async def discover_types(_client: EventLogFileClient, _interval: str) -> list[str]:
+        return ["Login", "Report"]
+
+    monkeypatch.setattr(MetadataClient, "list_event_stream_topics", discover_topics)
+    monkeypatch.setattr(EventLogFileClient, "list_event_types", discover_types)
+    cfg = _cfg(
+        state={"file": {"path": tmp_path / "state.json"}},
+        sources={
+            "pubsub": {"enabled": True, "topics": topics},
+            "eventlogfile": {"enabled": True, "event_types": event_types},
+        },
+    )
+    appn = App.build(cfg)
+    try:
+        pubsub, elf = appn._pipeline._sources
+        assert isinstance(pubsub, PubSubSource) and isinstance(elf, EventLogFileSource)
+        assert await pubsub._resolve_topics() == expected_topics
+        assert [item.name for item in await elf._resolve_event_types()] == expected_types
+    finally:
+        await appn._shutdown()
+
+
+async def test_allowed_dual_wildcard_produces_entries_from_both_channels(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    topic = "/event/LoginEventStream"
+    now = datetime.now(UTC)
+
+    async def discover_topics(_client: MetadataClient) -> list[str]:
+        return [topic]
+
+    async def subscribe(
+        _client: PubSubClient, name: str, **kwargs: object
+    ) -> AsyncIterator[DecodedEvent]:
+        yield DecodedEvent(
+            name, b"synthetic", "synthetic", {"EventDate": int(now.timestamp() * 1000)}
+        )
+
+    async def discover_types(_client: EventLogFileClient, _interval: str) -> list[str]:
+        return ["Login"]
+
+    async def list_files(
+        _client: EventLogFileClient,
+        event_type: str,
+        interval: str,
+        _since: str,
+        _size: int,
+    ) -> list[EventLogFileMeta]:
+        date = now.strftime("%Y-%m-%dT%H:%M:%S.000+0000")
+        return [EventLogFileMeta("fixture-file", event_type, interval, date, date, 0, 100)]
+
+    async def download(
+        _client: EventLogFileClient, _meta: EventLogFileMeta
+    ) -> AsyncIterator[dict[str, str]]:
+        yield {"TIMESTAMP": now.strftime("%Y%m%d%H%M%S.000"), "EVENT_TYPE": "Login"}
+
+    monkeypatch.setattr(MetadataClient, "list_event_stream_topics", discover_topics)
+    monkeypatch.setattr(PubSubClient, "subscribe", subscribe)
+    monkeypatch.setattr(EventLogFileClient, "list_event_types", discover_types)
+    monkeypatch.setattr(EventLogFileClient, "list_files", list_files)
+    monkeypatch.setattr(EventLogFileClient, "download", download)
+
+    appn = App.build(
+        _cfg(
+            state={"file": {"path": tmp_path / "state.json"}},
+            sources={
+                **_DUAL_WILDCARD,
+                "eventlogfile": {**_DUAL_WILDCARD["eventlogfile"], "settle_window": 0},
+                "allow_overlap": True,
+            },
+        )
+    )
+    try:
+        pubsub, elf = appn._pipeline._sources
+        assert isinstance(pubsub, PubSubSource) and isinstance(elf, EventLogFileSource)
+        # Neither discovery filter has explicit categories to use in this shape.
+        assert pubsub._owned_categories == elf._exclude_categories == frozenset()
+        entries = []
+        for source in (pubsub, elf):
+            async with aclosing(source.events(appn._pipeline._state, asyncio.Event())) as events:
+                entries.append(await asyncio.wait_for(anext(events), timeout=3))
+        assert [entry.labels["source"] for entry in entries] == ["pubsub", "eventlogfile"]
+        assert [entry.labels["event_type"] for entry in entries] == ["LoginEventStream", "Login"]
+    finally:
+        await appn._shutdown()
 
 
 @pytest.mark.parametrize(

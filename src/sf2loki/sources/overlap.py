@@ -39,7 +39,20 @@ _CHANNEL_SUFFIXES: tuple[str, ...] = ("EventStream", "EventStore", "Event")
 
 
 class OverlapError(Exception):
-    """Raised when one event category is enabled on more than one source."""
+    """Raised when source selections overlap or cannot be proven disjoint."""
+
+
+def check_wildcard_overlap(
+    *, pubsub_wildcard: bool, elf_discover: bool, allow_overlap: bool
+) -> None:
+    """Reject two active discovery wildcards unless duplication is allowed."""
+    if pubsub_wildcard and elf_discover and not allow_overlap:
+        raise OverlapError(
+            "Dual wildcard overlap: sources.pubsub.topics and sources.eventlogfile.event_types "
+            'both include "*". Replace either wildcard with explicit entries, disable one source, '
+            "or set sources.allow_overlap: true to accept duplicate ingestion. Discovery "
+            "exclusions cannot establish that the two sources are disjoint."
+        )
 
 
 def _basename(topic: str) -> str:

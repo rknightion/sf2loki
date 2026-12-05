@@ -290,7 +290,7 @@ config:
     # private_key: /etc/sf2loki/secrets/private-key  # jwt_bearer private key, inline (alternative to private_key_file).
     api_version: "60.0"  # Salesforce REST/SOAP API version to target.
     org_id: null  # Set this to keep the app on the `api` scope alone; left null it is auto-resolved via /services/oauth2/userinfo (which then needs the `openid` scope).
-    token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence.
+    token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence. Minimum: 2m.
     # Polls ``/services/data/vXX.0/limits`` and emits a max/remaining gauge per
     # limit (DailyApiRequests, DataStorageMB, DailyStreamingApiEvents, ...).
     # Cheap (one REST call per interval) and useful product telemetry.
@@ -316,7 +316,7 @@ config:
 #         # private_key: /etc/sf2loki/secrets/private-key  # jwt_bearer private key, inline (alternative to private_key_file).
 #         api_version: "60.0"  # Salesforce REST/SOAP API version to target.
 #         org_id: null  # Set this to keep the app on the `api` scope alone; left null it is auto-resolved via /services/oauth2/userinfo (which then needs the `openid` scope).
-#         token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence.
+#         token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence. Minimum: 2m.
 #         # Polls ``/services/data/vXX.0/limits`` and emits a max/remaining gauge per
 #         # limit (DailyApiRequests, DataStorageMB, DailyStreamingApiEvents, ...).
 #         # Cheap (one REST call per interval) and useful product telemetry.
@@ -627,7 +627,7 @@ config:
         max_bytes_per_second: 0  # Token-bucket cap on pushed (pre-compression) bytes/second; 0 disables.
         daily_byte_budget: 0  # Maximum pre-compression bytes pushed per UTC day; 0 disables. The used counter persists in the state store, so restarts don't reset it. WARN at 80%, ERROR + budget_action at 100%.
         budget_action: pause  # What to do when the daily budget is exhausted: pause (hold pushes + checkpoints until the next UTC day; data delayed, never lost, readiness reports degraded) | drop (keep running, discard over-budget entries).
-      labels: {environment: prod}  # Static stream labels merged onto every push (job + sf_org_id are added automatically).
+      labels: {service_name: salesforce}  # Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged.
       structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey]  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
   state:  # Checkpoint/state store settings.
     store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra).

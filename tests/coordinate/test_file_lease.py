@@ -183,6 +183,18 @@ async def test_acquire_returns_false_when_stop_fires_during_standby(tmp_path: Pa
     assert _read_holder(path) == "A"  # never contested a live lease
 
 
+async def test_acquire_can_replace_non_utf8_lease(tmp_path: Path) -> None:
+    path = tmp_path / "l.lease"
+    path.write_bytes(b"\xff")
+    stop = asyncio.Event()
+    coord = FileLeaseCoordinator(
+        _cfg(path), holder="B", utcnow=FakeClock().utcnow, sleep=ScriptedSleep([None, stop.set])
+    )
+
+    assert await coord._acquire(stop) is True
+    assert _read_holder(path) == "B"
+
+
 async def test_verification_read_race_loser_backs_off(tmp_path: Path) -> None:
     """Two writers rename over an expired lease; the loser (foreign holder on the
     verification re-read) backs off and does not clobber the winner."""
@@ -613,6 +625,44 @@ async def test_run_alternates_acquire_and_lose(tmp_path: Path) -> None:
 
     assert calls == ["acquire", "lose"]
     assert coord.is_leader is False
+
+
+async def test_run_surrenders_if_first_renewal_fails_at_acquired_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "l.lease"
+    clock = FakeClock()
+    stop = asyncio.Event()
+    ttl, renew = 30, 10
+    expiry = clock.now + timedelta(seconds=ttl)
+    sleep = ScriptedSleep([None, lambda: clock.advance(renew), stop.set])
+    coord = FileLeaseCoordinator(
+        _cfg(path, ttl=ttl, renew=renew), holder="B", utcnow=clock.utcnow, sleep=sleep
+    )
+    real_write = coord._write
+    failed_at: list[datetime] = []
+    demoted_before_stop: list[bool] = []
+
+    def fail_renewal(now: datetime, epoch: int) -> None:
+        if now >= expiry:
+            failed_at.append(now)
+            raise OSError("storage write unavailable")
+        real_write(now, epoch)
+
+    async def on_acquire() -> None:
+        clock.advance(ttl - renew)  # startup consumes most of the original lease
+
+    async def on_lose() -> None:
+        with pytest.raises(StateFenceError):
+            coord.check_fence()
+        demoted_before_stop.append(not stop.is_set())
+        stop.set()
+
+    monkeypatch.setattr(coord, "_write", fail_renewal)
+    await coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
+
+    assert failed_at == [expiry]
+    assert demoted_before_stop == [True]
 
 
 # --------------------------------------------------------------------------

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 
 import httpx
 import jwt
@@ -513,6 +513,63 @@ async def test_token_ttl_from_config_drives_expiry(private_key_pem: str) -> None
     after = datetime.now(UTC)
 
     assert before + timedelta(minutes=14) < token.expires_at <= after + timedelta(minutes=15)
+
+
+@pytest.mark.parametrize(
+    ("ttl_seconds", "refresh_after_seconds"),
+    [
+        pytest.param(30, 22.5, id="positive-ttl-without-config-validation"),
+        pytest.param(120, 90, id="config-floor"),
+        pytest.param(900, 840, id="skew-cap"),
+    ],
+)
+@respx.mock
+async def test_token_cache_refreshes_at_effective_skew(
+    sf_config: SalesforceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    ttl_seconds: int,
+    refresh_after_seconds: float,
+) -> None:
+    # model_copy does not validate updates, so even the unsupported 30s TTL
+    # can exercise the provider's defensive behaviour without changing config policy.
+    ttl = timedelta(seconds=ttl_seconds)
+    cfg = sf_config.model_copy(update={"token_ttl": ttl})
+    minted_at = now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(tz: tzinfo | None = None) -> datetime:
+            return now.replace(tzinfo=None) if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(jwt_auth, "datetime", Clock)
+    route = respx.post(TOKEN_ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(200, json=_token_response("first")),
+            httpx.Response(200, json=_token_response("second")),
+        ]
+    )
+
+    async with httpx.AsyncClient() as client:
+        provider = TokenProvider(cfg, client)
+        first = await provider.token()
+        assert first.value == "first"
+        assert first.expires_at == minted_at + ttl
+        assert provider.has_token()
+        assert await provider.token() == first
+        assert route.call_count == 1
+
+        refresh_at = minted_at + timedelta(seconds=refresh_after_seconds)
+        now = refresh_at - timedelta(microseconds=1)
+        assert await provider.token() == first
+        assert route.call_count == 1
+
+        now = refresh_at
+        assert not provider.has_token()
+        refreshed = await provider.token()
+        assert refreshed.value == "second"
+        assert refreshed.expires_at == refresh_at + ttl
+        assert provider.has_token()
+        assert route.call_count == 2
 
 
 # ---------------------------------------------------------------------------

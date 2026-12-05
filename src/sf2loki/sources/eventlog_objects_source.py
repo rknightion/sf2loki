@@ -54,6 +54,7 @@ from sf2loki.salesforce.soql_client import (
     SoqlClient,
     SoqlError,
     SoqlThrottledError,
+    escape_soql_string,
     to_soql_datetime_literal,
 )
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
@@ -121,11 +122,6 @@ def _event_identifier_of(record: dict[str, object]) -> str:
 
 def _ts_of(record: dict[str, object], field: str) -> str:
     return str(record.get(field) or "")
-
-
-def _escape_soql_string(value: str) -> str:
-    """Escape a value for interpolation into a SOQL string literal."""
-    return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,7 +371,7 @@ class EventLogObjectsSource:
                 where = (
                     f"({obj.timestamp_field} > {ts_lit} OR "
                     f"({obj.timestamp_field} = {ts_lit} AND "
-                    f"Id > '{_escape_soql_string(last_id)}'))"
+                    f"Id > '{escape_soql_string(last_id)}'))"
                 )
             else:
                 where = f"{obj.timestamp_field} >= {ts_lit}"
@@ -730,9 +726,9 @@ class EventLogObjectsSource:
             if page is None:
                 where = f"{obj.timestamp_field} = {literal}"
                 if lower is not None:
-                    where += f" AND EventIdentifier >= '{_escape_soql_string(lower)}'"
+                    where += f" AND EventIdentifier >= '{escape_soql_string(lower)}'"
                 if upper is not None:
-                    where += f" AND EventIdentifier <= '{_escape_soql_string(upper)}'"
+                    where += f" AND EventIdentifier <= '{escape_soql_string(upper)}'"
                 page = await self._query_big_object_page(obj, where)
             if any(
                 r.timestamp != timestamp

@@ -258,6 +258,9 @@ a sawtooth on `sf2loki_pubsub_reconnects` and `sf2loki_auth_refreshes` roughly e
 session-timeout interval is your org's timeout at work, not a fault. To reduce the churn, raise the
 integration user's session timeout (a profile-level Session Settings override works) and set
 `salesforce.token_ttl` to match so proactive re-mints land before Salesforce kills the session.
+The minimum is `2m`. If an earlier override was below `2m`, use an explicit duration such as
+`15m` when it matches your session timeout, or remove the override if the `1h` default is
+appropriate. Check both YAML and `SF2LOKI_SALESFORCE__TOKEN_TTL` in the environment.
 
 ## Configuration
 
@@ -375,6 +378,17 @@ Set **either** top-level `salesforce:` (single-org) **or** `orgs:` (multi-org), 
 names must be unique (letters, digits, `_`, `-`). Every entry gets an `org` stream label plus its own
 `sf_org_id` and `environment` labels (they can differ per org); the overlap guard runs per org, so the
 same category on two *different* orgs is fine. Single-org configs are unchanged and bit-identical.
+
+Before upgrading an existing `orgs:` deployment or switching from `salesforce:` to `orgs:`, remove
+`org`, `environment` and `sf_org_id` from `sink.loki.labels`, including values supplied by
+`SF2LOKI_SINK__LOKI__LABELS` or its nested environment variables. The config now rejects them
+rather than assigning the same identity to every org. Use `orgs[].name` for `org` (this also names
+the checkpoint prefix). Set `orgs[].salesforce.environment` to
+`production` or `sandbox` as appropriate. `sf_org_id` comes from `orgs[].salesforce.org_id` when
+set, or from Salesforce userinfo using that org's token. Use `job` or `service_name` for shared
+labels. A custom single-org `environment` label such as `prod-eu` is not a per-org Salesforce
+environment. Update queries that relied on such an override; the fix does not relabel existing Loki
+streams.
 
 Operational notes:
 
