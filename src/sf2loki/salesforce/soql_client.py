@@ -121,8 +121,8 @@ class SoqlClient:
                 response = await self._client.get(url, params=params, headers=headers)
 
                 if response.status_code == 401:
-                    # Invalidate and retry exactly once with a fresh token.
-                    self._tokens.invalidate()
+                    # Retry once without discarding another caller's replacement token.
+                    self._tokens.invalidate(tok)
                     tok = await self._tokens.token()
                     headers = {"Authorization": f"Bearer {tok.value}"}
                     response = await self._client.get(url, params=params, headers=headers)
