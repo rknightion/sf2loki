@@ -14,7 +14,7 @@ spec:
   trigger:
     interval: 60s
   for: 5m
-  noDataState: Ok
+  noDataState: Alerting
   execErrState: Error
   labels:
     severity: critical
@@ -31,7 +31,7 @@ spec:
         to: 0s
       model:
         refId: A
-        expr: sum(sf2loki_leader{job="sf2loki"})
+        expr: sum(last_over_time(sf2loki_leader{job="sf2loki"}[5m]))
         instant: true
         range: false
         datasource:
