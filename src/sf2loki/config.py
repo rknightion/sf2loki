@@ -965,18 +965,12 @@ class LokiConfig(StrictModel):
     )
     structured_metadata_fields: list[str] = Field(
         default_factory=list,
-        description="Event fields promoted to Loki structured metadata (not stream labels).",
-        examples=[
-            [
-                "replay_id",
-                "schema_id",
-                "event_uuid",
-                "user_id",
-                "username",
-                "source_ip",
-                "session_key",
-            ]
-        ],
+        description=(
+            "Exact, case-sensitive payload field names to copy to Loki structured metadata "
+            "(not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay "
+            "cursor instead of any payload field of the same name."
+        ),
+        examples=[["replay_id", "UserId", "Username", "SourceIp", "SessionKey"]],
     )
 
 

@@ -71,7 +71,9 @@ sink:
     compression: snappy
     batch: {max_entries: 1000, max_bytes: 1048576, flush_interval: 1s, max_line_bytes: 262144}
     labels: {environment: dev}                      # job + sf_org_id added automatically
-    structured_metadata_fields: [replay_id, schema_id, event_uuid, user_id, username, source_ip, session_key]
+    # Exact names: RTEM payload fields first, then EventLogFile CSV columns.
+    # replay_id opts into the Pub/Sub replay cursor, not a stream label.
+    structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey, USER_ID, USER_NAME, SOURCE_IP, SESSION_KEY]
 
 state:
   store: file
