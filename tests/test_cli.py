@@ -458,6 +458,33 @@ state:
     assert "42" in out
 
 
+def test_state_migration_cli_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from io import StringIO
+
+    config = _valid_config(tmp_path)
+    state = tmp_path / "state.json"
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write(f"\nstate:\n  store: file\n  file:\n    path: {state}\n")
+    checkpoints = {"pubsub:/event/Test__e": "AAEC", "org=sample:apexlog": '{"ids":[]}'}
+    state.write_text(json.dumps({**checkpoints, "__fence_epoch__": "12"}))
+    argv = ["--config", str(config), "state"]
+
+    assert main([*argv, "export"]) == 0
+    exported = capsys.readouterr()
+    assert exported.out == json.dumps(checkpoints, indent=2, sort_keys=True) + "\n"
+    assert exported.err == ""
+
+    state.write_text('{"__fence_epoch__": "37"}')
+    monkeypatch.setattr("sys.stdin", StringIO(exported.out))
+    assert main([*argv, "import", "--if-empty"]) == 0
+    imported = capsys.readouterr()
+    assert imported.out == "sf2loki: imported 2 checkpoint(s)\n"
+    assert imported.err == ""
+    assert json.loads(state.read_bytes()) == {**checkpoints, "__fence_epoch__": "37"}
+
+
 def test_state_show_subcommand_key_glob_arg_is_parsed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -594,8 +621,10 @@ coordinate:
         (("show",), {"test-key": "before"}),
         (("set", "test-key", "after"), {"test-key": "after"}),
         (("delete", "test-key"), {}),
+        (("export",), {"test-key": "before"}),
+        (("import",), {"test-key": "after"}),
     ],
-    ids=["show", "set", "delete"],
+    ids=["show", "set", "delete", "export", "import"],
 )
 def test_state_ha_refuses_even_without_a_daemon_flock(
     tmp_path: Path,
@@ -603,8 +632,10 @@ def test_state_ha_refuses_even_without_a_daemon_flock(
     coordinator: str,
     command: tuple[str, ...],
     forced_state: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
+    from io import StringIO
 
     from sf2loki.state.file_store import FileCheckpointStore
 
@@ -617,6 +648,8 @@ def test_state_ha_refuses_even_without_a_daemon_flock(
     assert not lock.exists()
 
     argv = ["--config", str(config), "state", *command]
+    if command == ("import",):
+        monkeypatch.setattr("sys.stdin", StringIO(json.dumps(forced_state)))
     rc = main(argv)
     output = capsys.readouterr()
 
@@ -628,6 +661,8 @@ def test_state_ha_refuses_even_without_a_daemon_flock(
     assert state.read_bytes() == before
     assert not lock.exists()
 
+    if command == ("import",):
+        monkeypatch.setattr("sys.stdin", StringIO(json.dumps(forced_state)))
     assert main([*argv, "--force"]) == 0
     forced = capsys.readouterr()
     assert forced.err == ""
@@ -636,6 +671,11 @@ def test_state_ha_refuses_even_without_a_daemon_flock(
     if command == ("show",):
         assert "test-key\tbefore" in forced.out
         assert state.read_bytes() == before
+    if command == ("export",):
+        assert json.loads(forced.out) == forced_state
+        assert state.read_bytes() == before
+    if command == ("import",):
+        assert forced.out == "sf2loki: imported 1 checkpoint(s)\n"
 
 
 @pytest.mark.parametrize(

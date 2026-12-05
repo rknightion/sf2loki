@@ -93,8 +93,9 @@ shared** so the standby resumes exactly where the leader left off:
   pod-local volume such as `emptyDir` does not work for failover. `sf2loki doctor`
   names this pairing but cannot verify that replicas share the mount.
 
-See [State & Checkpoints](state.md) for backend detail. Do not repair checkpoints
-while a leader or standby is running. Follow the
+See [State & Checkpoints](state.md) for backend detail and
+[migration steps](state.md#migrating-state-backends) when moving to a shared store.
+Do not repair checkpoints while a leader or standby is running. Follow the
 [HA checkpoint repair runbook](state.md#repairing-checkpoints-in-an-ha-pair) to take
 all replicas offline before using `sf2loki state`.
 

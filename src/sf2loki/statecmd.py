@@ -2,10 +2,9 @@
 
 There was previously no supported way to inspect or repair a checkpoint: on
 the file store an operator could hand-edit the JSON (undocumented, risky, and
-racing the flock); on s3/gcs there was nothing at all. This module backs the
-three ``state show`` / ``state set`` / ``state delete`` subcommands wired up
-in ``cli.py``, operating through the same :func:`sf2loki.state.build_store`
-factory the daemon uses so all three backends (file/s3/gcs) work identically.
+racing the flock); on s3/gcs there was nothing at all. The state commands
+inspect, repair or migrate checkpoints through the same
+:func:`sf2loki.state.build_store` factory the daemon uses.
 
 Checkpoint values are not secret — ``state show`` redacts nothing.
 
@@ -42,12 +41,14 @@ import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import IO, Any, Protocol, cast
+
+import yaml
 
 from sf2loki.config import ConfigError, load
 from sf2loki.state import build_store
 from sf2loki.state.file_store import _EPOCH_KEY as _FILE_STORE_EPOCH_KEY
-from sf2loki.state.file_store import StateFileLockError
+from sf2loki.state.file_store import StateFileCorruptError, StateFileLockError
 from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictError
 
 # Mirrors cli.py's _CONFIG_ERROR_EXIT_CODE: a bad/unloadable config, or a
@@ -59,6 +60,14 @@ _OPERATION_ERROR_EXIT_CODE = 1
 # Internal bookkeeping, not a source checkpoint. Only forced repair of a
 # file store can set the epoch; list and delete never expose it.
 _RESERVED_KEYS = frozenset({_FILE_STORE_EPOCH_KEY})
+
+
+class _StateOperationError(Exception):
+    """A state command refusal whose message contains no data from the store or config."""
+
+
+class _ImportDataError(ValueError):
+    """An invalid import whose message contains no data from stdin."""
 
 
 class _CacheCapable(Protocol):
@@ -121,13 +130,18 @@ async def _run(
     force: bool,
     op: Callable[[Any], Awaitable[None]],
     file_only: bool = False,
+    hide_details: bool = False,
 ) -> int:
-    """Load config, build the configured store, run *op*, and map failures to
-    exit codes + operator-facing messages. Shared by show/set/delete."""
+    """Load config, build the store, run *op* and report failures on stderr."""
     try:
         cfg = load(config_path)
-    except ConfigError as exc:
-        print(f"sf2loki: {exc}", file=sys.stderr)
+    except (ConfigError, yaml.YAMLError, UnicodeError) as exc:
+        if not hide_details and not isinstance(exc, ConfigError):
+            raise
+        detail = (
+            "cannot load configuration; check the supplied config" if hide_details else str(exc)
+        )
+        print(f"sf2loki: {detail}", file=sys.stderr)
         return _CONFIG_ERROR_EXIT_CODE
 
     if file_only and cfg.state.store != "file":
@@ -158,8 +172,9 @@ async def _run(
     try:
         await op(store)
     except StateFileLockError as exc:
+        detail = "the state file is locked" if hide_details else str(exc)
         print(
-            f"sf2loki: {exc}\n"
+            f"sf2loki: {detail}\n"
             "Refusing to touch the state file while another sf2loki instance holds "
             "its lock. Stop the running daemon first, or pass --force to bypass the "
             "lock (unsafe if the daemon is actually still running — a write from "
@@ -168,13 +183,32 @@ async def _run(
         )
         return _OPERATION_ERROR_EXIT_CODE
     except StateStoreConflictError as exc:
+        prefix = "sf2loki: " if hide_details else f"sf2loki: {exc}\n"
         print(
-            f"sf2loki: {exc}\nAnother writer raced this state object; retry the command.",
-            file=sys.stderr,
+            f"{prefix}Another writer raced this state object; retry the command.", file=sys.stderr
         )
         return _OPERATION_ERROR_EXIT_CODE
-    except StateObjectCorruptError as exc:
+    except (StateObjectCorruptError, StateFileCorruptError) as exc:
+        if not hide_details and isinstance(exc, StateFileCorruptError):
+            raise
+        detail = (
+            "checkpoint document is corrupt; restore a known-good copy"
+            if hide_details
+            else str(exc)
+        )
+        print(f"sf2loki: {detail}", file=sys.stderr)
+        return _OPERATION_ERROR_EXIT_CODE
+    except _StateOperationError as exc:
         print(f"sf2loki: {exc}", file=sys.stderr)
+        return _OPERATION_ERROR_EXIT_CODE
+    # Cloud SDK and I/O exception strings can contain request or configuration data.
+    except Exception:
+        if not hide_details:
+            raise
+        print(
+            "sf2loki: checkpoint store operation failed; check access and configuration",
+            file=sys.stderr,
+        )
         return _OPERATION_ERROR_EXIT_CODE
     finally:
         await _close_store(store)
@@ -182,10 +216,10 @@ async def _run(
 
 
 async def _whole_document(store: Any) -> dict[str, str]:
-    """Force *store* to load its whole document, then return a copy of it."""
+    """Load the store's full document and copy only operator-visible checkpoints."""
     await store.load("")  # any key: populates the store's cache as a side effect
     cache = cast(_CacheCapable, store)._cache
-    return dict(cache) if cache is not None else {}
+    return {key: value for key, value in (cache or {}).items() if key not in _RESERVED_KEYS}
 
 
 async def run_state_show(
@@ -202,9 +236,7 @@ async def run_state_show(
 
     async def _op(store: Any) -> None:
         doc = await _whole_document(store)
-        matched = {
-            k: v for k, v in doc.items() if k not in _RESERVED_KEYS and fnmatch.fnmatch(k, key_glob)
-        }
+        matched = {k: v for k, v in doc.items() if fnmatch.fnmatch(k, key_glob)}
         if not matched:
             print("(no checkpoints match)")
             return
@@ -214,6 +246,81 @@ async def run_state_show(
         print(f"\n{len(matched)} checkpoint(s){suffix}")
 
     return await _run(config_path, force=force, op=_op)
+
+
+async def run_state_export(config_path: Path | None, *, force: bool = False) -> int:
+    """Write the configured store's checkpoints as one JSON object on stdout."""
+
+    async def _op(store: Any) -> None:
+        doc = await _whole_document(store)
+        if not all(isinstance(value, str) for value in doc.values()):
+            raise _StateOperationError("checkpoint document contains a non-string value")
+        print(json.dumps(doc, indent=2, sort_keys=True))
+
+    return await _run(config_path, force=force, op=_op, hide_details=True)
+
+
+def _unique_import_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise _ImportDataError("checkpoint import contains a duplicate key")
+    return doc
+
+
+async def run_state_import(
+    config_path: Path | None,
+    *,
+    stream: IO[str] | None = None,
+    if_empty: bool = False,
+    force: bool = False,
+) -> int:
+    """Validate stdin in full, then merge checkpoints offline."""
+    try:
+        doc = json.load(
+            sys.stdin if stream is None else stream, object_pairs_hook=_unique_import_members
+        )
+        if not isinstance(doc, dict):
+            raise _ImportDataError("checkpoint import must be a JSON object")
+        for index, (key, value) in enumerate(doc.items(), start=1):
+            if key in _RESERVED_KEYS:
+                raise _ImportDataError(
+                    f"{_FILE_STORE_EPOCH_KEY} is reserved; refusing to import it"
+                )
+            if not isinstance(value, str):
+                raise _ImportDataError(
+                    f"checkpoint import value at member {index} must be a string"
+                )
+    except _ImportDataError as exc:
+        print(f"sf2loki: {exc}", file=sys.stderr)
+        return _CONFIG_ERROR_EXIT_CODE
+    except OSError, ValueError, RecursionError:
+        print("sf2loki: cannot read checkpoint import as JSON", file=sys.stderr)
+        return _CONFIG_ERROR_EXIT_CODE
+
+    async def _op(store: Any) -> None:
+        if if_empty and (existing := await _whole_document(store)):
+            raise _StateOperationError(
+                f"target already contains {len(existing)} checkpoint(s); refusing --if-empty import"
+            )
+        commit_many = getattr(store, "commit_many", None)
+        if callable(commit_many):
+            # A file lock (unless forced) or the cached object version protects
+            # the same snapshot on which the emptiness check was made.
+            await commit_many(doc)
+        else:
+            acknowledged = 0
+            try:
+                for key, value in doc.items():
+                    await store.commit(key, value)
+                    acknowledged += 1
+            except Exception as exc:  # Report progress without leaking key or backend detail.
+                raise _StateOperationError(
+                    f"checkpoint import stopped after {acknowledged} of {len(doc)} writes were "
+                    "acknowledged; the target may be partially imported. Keep all writers stopped."
+                ) from exc
+        print(f"sf2loki: imported {len(doc)} checkpoint(s)")
+
+    return await _run(config_path, force=force, op=_op, hide_details=True)
 
 
 async def run_state_set(
