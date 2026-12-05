@@ -145,10 +145,11 @@ def fixed_apexlog_clock(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.usefixtures("fixed_apexlog_clock")
 async def test_young_failed_body_defers_suffix_until_next_poll(tmp_path) -> None:
     state = FileCheckpointStore(tmp_path / "state.json")
-    first = _meta("07L1", start="2026-07-02T06:59:59.000+0000")
-    second = _meta("07L2", start="2026-07-02T07:00:00.000+0000")  # exactly at the cap
-    third = _meta("07L3", start="2026-07-02T07:00:01.000+0000")
+    first = _meta("07L000000000001", start="2026-07-02T06:59:59.000+0000")
+    second = _meta("07L000000000002", start="2026-07-02T07:00:00.000+0000")  # exactly at the cap
+    third = _meta("07L000000000003", start="2026-07-02T07:00:01.000+0000")
     client = FailingBodyClient([first, second, third])
+    client.failing_id = second.id
     metrics = Metrics()
     src = ApexLogSource(
         ApexLogConfig(enabled=True, lookback=timedelta(hours=3)),
@@ -159,7 +160,7 @@ async def test_young_failed_body_defers_suffix_until_next_poll(tmp_path) -> None
     )
 
     entries = [e async for e in src.events(state, asyncio.Event())]
-    assert [e.line for e in entries] == ["body-of-07L1"]
+    assert [e.line for e in entries] == [f"body-of-{first.id}"]
     token = entries[0].checkpoint
     assert json.loads(token.value) == {"ids": [first.id], "last_ts": first.start_time}
     assert (
@@ -172,7 +173,7 @@ async def test_young_failed_body_defers_suffix_until_next_poll(tmp_path) -> None
 
     client.failing_id = None
     recovered = [e async for e in src.events(state, asyncio.Event())]
-    assert [e.line for e in recovered] == ["body-of-07L2", "body-of-07L3"]
+    assert [e.line for e in recovered] == [f"body-of-{second.id}", f"body-of-{third.id}"]
     assert json.loads(recovered[-1].checkpoint.value) == {
         "ids": [first.id, second.id, third.id],
         "last_ts": third.start_time,
@@ -259,15 +260,56 @@ async def test_boundary_id_deduped_via_stored_window(tmp_path) -> None:
     """
     state = FileCheckpointStore(tmp_path / "state.json")
     tie = "2026-07-02T08:00:00.000+0000"
-    await state.commit("apexlog", json.dumps({"last_ts": tie, "ids": ["07L1"]}))
+    known_id = "07L000000000001"
+    await state.commit("apexlog", json.dumps({"last_ts": tie, "ids": [known_id]}))
     client = FakeApexClient(
-        pages=[[_meta("07L1", start=tie), _meta("07L2", start="2026-07-02T08:00:01.000+0000")]]
+        pages=[[_meta(known_id, start=tie), _meta("07L2", start="2026-07-02T08:00:01.000+0000")]]
     )
     src = ApexLogSource(ApexLogConfig(enabled=True), client, sm_fields=[], poll_once=True)
 
     entries = [e async for e in src.events(state, asyncio.Event())]
-    assert [e.structured_metadata["Id"] for e in entries] == ["07L2"]  # 07L1 deduped
+    assert [e.structured_metadata["Id"] for e in entries] == ["07L2"]
     assert client.list_calls[0][0] == tie  # queried from the stored watermark
+    assert client.since_id_calls == [known_id]
+
+
+@pytest.mark.asyncio
+async def test_invalid_checkpoint_cursor_replays_tie_without_losing_dedup(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    state = FileCheckpointStore(tmp_path / "state.json")
+    tie = "2026-07-02T08:00:00.000+0000"
+    logs = [_meta(f"07L{i:012d}", start=tie) for i in range(_PAGE_LIMIT + 2)]
+    logs.append(_meta(f"07L{_PAGE_LIMIT + 2:012d}EAA", start=tie))
+    unseen = [logs[-3].id, logs[-1].id]
+    known = [m.id for m in logs if m.id not in unseen]
+    invalid_id = "07L0000000000000"  # 16 ASCII characters, not a Salesforce Id
+    seed = json.dumps({"last_ts": tie, "ids": [*known, invalid_id]})
+    await state.commit("apexlog", seed)
+    client = TieBoundaryClient(logs)
+    src = ApexLogSource(ApexLogConfig(enabled=True), client, sm_fields=[], poll_once=True)
+
+    with caplog.at_level(logging.WARNING, logger="sf2loki.sources.apexlog_source"):
+        entries = [e async for e in src.events(state, asyncio.Event())]
+
+    assert client.list_calls[0][0] == tie
+    assert client.since_id_calls == ["", logs[_PAGE_LIMIT - 1].id]
+    assert [e.structured_metadata["Id"] for e in entries] == unseen
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+    assert invalid_id not in caplog.text
+    assert await state.load("apexlog") == seed  # only the pipeline commits
+    token = entries[-1].checkpoint
+    assert json.loads(token.value) == {"last_ts": tie, "ids": [*known, *unseen]}
+    await state.commit(token.key, token.value)
+
+    newer = _meta("07L000000010000", start=tie)
+    next_client = TieBoundaryClient([*logs, newer])
+    restarted = ApexLogSource(
+        ApexLogConfig(enabled=True), next_client, sm_fields=[], poll_once=True
+    )
+    recovered = [e async for e in restarted.events(state, asyncio.Event())]
+    assert next_client.since_id_calls == [unseen[-1]]
+    assert [e.structured_metadata["Id"] for e in recovered] == [newer.id]
 
 
 @pytest.mark.asyncio
@@ -346,7 +388,7 @@ async def test_repeated_full_page_stall_escalates_to_error_and_metric(
     """
     state = FileCheckpointStore(tmp_path / "state.json")
     tie = "2026-07-02T08:00:00.000+0000"
-    seeded_ids = [f"07L{i:04d}" for i in range(_PAGE_LIMIT)]
+    seeded_ids = [f"07L{i:012d}" for i in range(_PAGE_LIMIT)]
     await state.commit("apexlog", json.dumps({"last_ts": tie, "ids": seeded_ids}))
     stuck_page = [_meta(sid, start=tie) for sid in seeded_ids]
 
