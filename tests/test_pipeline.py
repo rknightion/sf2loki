@@ -131,6 +131,33 @@ async def test_happy_path_pushes_and_commits() -> None:
     assert state.committed == {"pubsub:/event/X": "v2"}
 
 
+async def test_ingest_lag_identifies_source_and_event_type() -> None:
+    class EventLogFile(FakeSource):
+        name = "eventlogfile"
+
+    row = _entry("eventlogfile:Login", "cursor")
+    row.labels = {"source": "eventlogfile", "event_type": "Login"}
+    sink = FakeSink()
+    metrics = Metrics()
+    pipe = Pipeline(
+        sources=[EventLogFile([row, _keepalive("eventlogfile:Login", "cursor")])],
+        sink=sink,
+        state=FakeState(),
+        batch=_batch_cfg(),
+        metrics=metrics,
+    )
+
+    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+
+    assert sum(len(batch.entries) for batch in sink.pushed) == 1
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_ingest_lag_seconds_count", {"source": "eventlogfile", "event_type": "Login"}
+        )
+        == 1.0
+    )
+
+
 async def test_static_labels_injected() -> None:
     src = FakeSource([_entry("k", "v")])
     sink = FakeSink()

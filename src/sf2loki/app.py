@@ -318,7 +318,9 @@ class Pipeline:
                     source=source.name, event_type=event_type
                 ).inc()
                 lag = (datetime.now(UTC) - entry.timestamp).total_seconds()
-                self._metrics.ingest_lag.labels(event_type=event_type).observe(lag)
+                self._metrics.ingest_lag.labels(source=source.name, event_type=event_type).observe(
+                    lag
+                )
             await self._charge(lane, entry)
             await lane.queue.put(entry)
             # Also updated here (not just in the consumer) so the gauge keeps

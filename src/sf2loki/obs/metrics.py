@@ -341,13 +341,13 @@ class Metrics:
                 description="Unix ts of the last successful Loki push",
             )
         )
-        # Histogram (not a gauge): enables p95/p99 lag alerting. Buckets reach 24h
-        # because EventLogFile lag is legitimately 3-6h — the OTel defaults top out
-        # at 10000s and would collapse the entire ELF range into +Inf.
+        # EventLogFile routinely arrives hours late. Keep the Hourly alert
+        # threshold on a bucket boundary so interpolation cannot move an
+        # entirely below-threshold drain above the alert cutoff.
         self.ingest_lag = _Histogram(
             meter.create_histogram(
                 "sf2loki_ingest_lag_seconds",
-                description="now - event EventDate, per event type (SLI)",
+                description="now - event timestamp, per source and event type (SLI)",
                 explicit_bucket_boundaries_advisory=[
                     1,
                     5,
@@ -360,6 +360,7 @@ class Metrics:
                     7200,
                     14400,
                     28800,
+                    43200,
                     86400,
                 ],
             )

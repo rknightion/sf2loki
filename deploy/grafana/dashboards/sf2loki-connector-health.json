@@ -212,8 +212,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "histogram_quantile(0.95, sum by (le)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
-                        "legendFormat": "",
+                        "expr": "histogram_quantile(0.95, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",source!=\"\"}[$__rate_interval])))",
+                        "legendFormat": "{{source}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -569,8 +569,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "histogram_quantile(0.50, sum by (le)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
-                        "legendFormat": "p50",
+                        "expr": "histogram_quantile(0.50, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",source!=\"\"}[$__rate_interval])))",
+                        "legendFormat": "p50 {{source}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -591,8 +591,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "histogram_quantile(0.95, sum by (le)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
-                        "legendFormat": "p95",
+                        "expr": "histogram_quantile(0.95, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",source!=\"\"}[$__rate_interval])))",
+                        "legendFormat": "p95 {{source}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -613,8 +613,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "histogram_quantile(0.99, sum by (le)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
-                        "legendFormat": "p99",
+                        "expr": "histogram_quantile(0.99, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",source!=\"\"}[$__rate_interval])))",
+                        "legendFormat": "p99 {{source}}",
                         "range": true,
                         "instant": false,
                         "datasource": {

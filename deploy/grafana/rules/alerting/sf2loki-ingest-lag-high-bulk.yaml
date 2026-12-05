@@ -1,0 +1,50 @@
+# Hourly EventLogFile may arrive hours late. For Daily, disable this rule or
+# extend the histogram beyond 24h before setting a threshold above normal delay.
+apiVersion: rules.alerting.grafana.app/v0alpha1
+kind: AlertRule
+metadata:
+  name: sf2loki-ingest-lag-high-bulk
+  annotations:
+    grafana.app/folder: sf2loki
+spec:
+  title: sf2loki bulk ingest lag high
+  trigger:
+    interval: 60s
+  for: 10m
+  noDataState: Ok
+  execErrState: Error
+  labels:
+    severity: warning
+    service: sf2loki
+  annotations:
+    summary: Bulk ingest lag p95 above 12h
+    description: sf2loki {{ $labels.source }} p95 ingest lag is {{ $values.A.Value }}s (above 43200s) for 10m.
+  expressions:
+    A:
+      source: true
+      datasourceUID: grafanacloud-prom
+      relativeTimeRange:
+        from: 15m
+        to: 0s
+      model:
+        refId: A
+        expr: histogram_quantile(0.95, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job="sf2loki",source=~"eventlogfile|eventlog_objects"}[15m])))
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: grafanacloud-prom
+    C:
+      datasourceUID: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 43200
