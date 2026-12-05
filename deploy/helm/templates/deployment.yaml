@@ -65,6 +65,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "sf2loki.serviceAccountName" . | quote }}
+      automountServiceAccountToken: {{ include "sf2loki.automountServiceAccountToken" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

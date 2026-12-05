@@ -132,6 +132,25 @@ account, clear any `serviceAccount.name: default` override and check that the ch
 is not `default`, or set a dedicated name explicitly. Carry over any workload identity
 configuration the pods need for the shared state store.
 
+### Kubernetes API token
+
+By default, `serviceAccount.automount: null` leaves the Kubernetes API token unmounted unless
+`ha.enabled` is on, `config.coordinate.type` is `k8s_lease`, or a non-empty `configOverride`
+hides the coordinator from Helm. A standalone `k8s_lease` deployment still needs its own Lease
+permissions when `ha.enabled` is off. If you enable the chart's NetworkPolicy, allow API access
+separately for consumers outside `ha.enabled`.
+
+An explicit boolean `serviceAccount.automount` takes precedence. Set `true` if an extra
+container needs the token. Set `false` only if no container needs the projected Kubernetes
+credential, for example when the Lease coordinator uses a separate `kubeconfig`. The setting
+applies to the pod even when the chart uses an existing ServiceAccount; the chart also sets
+it on any ServiceAccount it creates.
+
+This setting controls the default Kubernetes API token, not the separate projected token
+[injected for EKS IRSA](https://github.com/aws/amazon-eks-pod-identity-webhook#eks-pod-identity-webhook)
+or the [GKE metadata server](https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity#metadata_server)
+used by Workload Identity Federation. Keep the workload identity setup your state store needs.
+
 ## Secrets
 
 sf2loki reads credentials from **mounted files** at `/etc/sf2loki/secrets`, never environment
