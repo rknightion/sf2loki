@@ -61,6 +61,70 @@ authenticated via JWT bearer / client_credentials) needs read access to it and t
 the global `sink.loki.structured_metadata_fields` list, so add a custom object's high-cardinality
 fields there if you want them filterable rather than buried only in the JSON line.
 
+## Custom objects and field history
+
+Polling a custom object, or the change history of any object, works like any other entry here,
+but a few things decide whether you get the data you expect.
+
+**Every object is listed by name.** There is no wildcard and no discovery for this source.
+Nothing is collected from an object until it has its own entry under `objects`.
+
+**A record and its history are two objects.** `MyAudit__c` holds the records themselves.
+`MyAudit__History` holds one row per change to a tracked field, with `Field`, `OldValue` and
+`NewValue`. Poll one, the other or both, each as its own entry. Standard objects follow the same
+split, but their history object names are not uniform (`AccountHistory` and `CampaignHistory`,
+but `OpportunityFieldHistory`), so check the name in Setup's Object Manager or with a describe
+call before you add it.
+
+**Salesforce only records history you switch on.** A history object exists only once field
+history tracking is enabled on its parent object, and it gets rows only for the fields marked
+"Track History". A change to an untracked field leaves no history row, so sf2loki has nothing to
+collect. Enabling tracking is not retroactive.
+
+**Pick the timestamp field for what you want to see.**
+
+| Entry | `timestamp_field` | You get |
+|---|---|---|
+| History object (`*History`, `*FieldHistory`) | `CreatedDate` | One line per tracked field change. History rows are never edited, so `CreatedDate` is the only sensible watermark. |
+| Record object, `LastModifiedDate` | `LastModifiedDate` | A full snapshot of the record each time it is created or edited. |
+| Record object, `CreatedDate` | `CreatedDate` | Each record once, when it is created. Later edits are not shipped. |
+
+**Polling never sees deletes.** A deleted record drops out of SOQL results, and field history
+does not record deletion. If you need creates, updates, deletes and undeletes, use Change Data
+Capture instead (below).
+
+**The integration user needs read access.** That means read on the object and field-level read
+on every field you want shipped; history objects follow the access of their parent object.
+`FIELDS(ALL)` returns only the fields the user can see, so a missing field in Loki is usually a
+field-level security gap, not a sync problem.
+
+**Structured metadata names are Salesforce field names.** `sink.loki.structured_metadata_fields`
+matches payload keys exactly and case-sensitively, so list `CreatedById`, not `created_by_id`.
+
+### Polling or Change Data Capture
+
+Change Data Capture streams each create, update, delete and undelete of an object over Pub/Sub
+(`/data/MyAudit__ChangeEvent` for a custom object), as it happens, with the changed field values.
+It needs the object selected under Setup > Change Data Capture, and its events count against the
+org's event-delivery allocation; see
+[Pub/Sub Streaming](pubsub.md#custom-platform-events-and-change-data-capture).
+
+| | SOQL polling (`eventlog_objects`) | Change Data Capture (`pubsub`) |
+|---|---|---|
+| Latency | Up to `poll_interval` | Seconds |
+| Deletes and undeletes | Not seen | Seen |
+| Old values | Only through the history object | Not included, only the new values |
+| Allocation cost | API calls only | Counts against event delivery |
+| Catch-up after an outage | From the watermark, any distance back | Within the Pub/Sub retention window |
+
+Choose one per object. The [overlap guard](index.md#one-category-one-source) does not catch this
+pairing: `/data/MyAudit__ChangeEvent`, `MyAudit__c` and `MyAudit__History` each normalise to a
+different category, so enabling CDC and polling for the same object starts cleanly and ships the
+same changes twice in two shapes.
+
+See [`examples/presets/custom-object-polling.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/custom-object-polling.yaml)
+for a record object, its history object and a standard history object side by side.
+
 ## Big Objects: descending drain
 
 The stored RTEM event family (`LoginEvent`, `ApiEvent`, `FileEventStore`, Threat-Detection

@@ -1,14 +1,28 @@
-# Preset: poll an arbitrary custom Salesforce object via SOQL.
+# Preset: poll custom objects and field history via SOQL.
 #
 # sources.eventlog_objects is NOT limited to Salesforce's built-in EventLog
-# objects — it polls any queryable sObject on a timestamp watermark, so it
-# doubles as general-purpose custom-object log collection. This preset polls
-# a custom object `MyAudit__c`; swap in your own object + field names.
+# objects - it polls any queryable sObject on a timestamp watermark, so it
+# doubles as general-purpose custom-object and audit-history collection.
 #
-# See docs/sources/eventlog-objects.md for the full recipe (query shape, the
-# FIELDS(ALL) LIMIT 200 cap, and BigObject/EventStore caveats).
+# Things to know (full detail: docs/sources/eventlog-objects.md, section
+# "Custom objects and field history"):
 #
-# This is a fragment, not a runnable standalone file — merge these keys into
+# - Every object is listed by name. There is no wildcard: an object with no
+#   entry below is never collected.
+# - A record (MyAudit__c) and its field history (MyAudit__History) are two
+#   separate objects, each with its own entry. Standard objects split the same
+#   way, but the history names vary (AccountHistory, CampaignHistory,
+#   OpportunityFieldHistory).
+# - Salesforce only writes history for objects with field history tracking on,
+#   and only for fields marked "Track History". Untracked changes leave nothing
+#   to collect.
+# - Polling never sees deletes. For creates, updates, deletes and undeletes use
+#   Change Data Capture over Pub/Sub instead (commented block at the end) - but
+#   never both for the same object: the overlap guard does not catch that pair.
+# - The integration user needs read on each object and field-level read on
+#   every field you want; FIELDS(ALL) silently leaves out fields it can't see.
+#
+# This is a fragment, not a runnable standalone file - merge these keys into
 # your config.yaml (see config.example.yaml for the full schema, auth, sink,
 # state, and service sections).
 
@@ -24,15 +38,33 @@ sources:
   eventlog_objects:
     enabled: true
     objects:
-      # name: the sObject API name (custom objects end in __c).
-      # timestamp_field: a field that only ever increases (CreatedDate or
-      #   LastModifiedDate are the usual picks) — it's the watermark this
-      #   source polls on. EventDate (the default) only exists on built-in
-      #   EventLog objects, so custom objects MUST set this explicitly.
+      # name: the sObject API name (custom objects end in __c, their history
+      #   objects in __History).
+      # timestamp_field: a field that only ever increases - it's the watermark
+      #   this source polls on. EventDate (the default) only exists on built-in
+      #   EventLog objects, so custom and history objects MUST set this.
       # poll_interval: how often to re-query (duration shorthand: 5m, 1h30m).
       # lookback: initial query window on first run (no checkpoint yet).
+
+      # The records themselves. LastModifiedDate ships a full snapshot of the
+      # record on every create and edit; CreatedDate would ship each record
+      # once, on creation, and miss later edits.
       - name: MyAudit__c
         timestamp_field: LastModifiedDate
+        poll_interval: 5m
+        lookback: 1h
+
+      # The custom object's field history: one line per tracked field change,
+      # with Field, OldValue and NewValue. History rows are never edited, so
+      # CreatedDate is the watermark.
+      - name: MyAudit__History
+        timestamp_field: CreatedDate
+        poll_interval: 5m
+        lookback: 1h
+
+      # A standard object's field history works the same way.
+      - name: OpportunityFieldHistory
+        timestamp_field: CreatedDate
         poll_interval: 5m
         lookback: 1h
 
@@ -41,8 +73,20 @@ sink:
     url: https://logs-prod-xx.grafana.net/loki/api/v1/push
     tenant_id: "123456"
     auth_token_file: /etc/sf2loki/secrets/loki-token
-    # Add any custom-object fields you want filterable-but-not-a-label here
-    # (eventlog_objects has no per-object override — this global list applies).
+    # Fields you want filterable but not a label. eventlog_objects has no
+    # per-object override, so this global list applies to every object. Names
+    # are Salesforce field names, matched exactly and case-sensitively.
     structured_metadata_fields:
-      - user_id
-      - username
+      - CreatedById
+      - LastModifiedById
+
+# Alternative: stream the same object with Change Data Capture instead of
+# polling it. Select the object under Setup > Change Data Capture first; its
+# events count against the org's event-delivery allocation. Remove the
+# MyAudit__c and MyAudit__History entries above if you use this.
+#
+# sources:
+#   pubsub:
+#     enabled: true
+#     topics:
+#       - /data/MyAudit__ChangeEvent
