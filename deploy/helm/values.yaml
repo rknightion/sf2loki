@@ -41,7 +41,10 @@ fullnameOverride: ""
 # ── ServiceAccount ──────────────────────────────────────────────────────────────
 serviceAccount:
   create: true
-  # Name of the SA to create/use. Defaults to the chart fullname when empty.
+  # When empty, use the chart fullname if create is true, or the namespace's
+  # default ServiceAccount if create is false. HA rejects any name that resolves
+  # to default. With create: false and ha.enabled: true, name an existing,
+  # dedicated ServiceAccount in the release namespace.
   name: ""
   # Annotations — e.g. an IRSA role-arn (EKS) or iam.gke.io/gcp-service-account (GKE)
   # so the pod can reach an S3/GCS state store via workload identity.

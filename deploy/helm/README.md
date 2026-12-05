@@ -115,6 +115,23 @@ The published image already carries the `sf2loki[k8s]` extra needed for `coordin
 k8s_lease`; a shared `state.store: s3` or `gcs` additionally needs the `sf2loki[s3]`/`[gcs]`
 extra (also already in the image).
 
+## ServiceAccount
+
+By default the chart creates a ServiceAccount named after the chart's fullname. To use an
+existing account, set `serviceAccount.create: false` and set `serviceAccount.name` to its
+name in the release namespace.
+
+With HA off, leaving the name empty when `create: false` still uses the namespace's `default`
+ServiceAccount, without creating lease RBAC. With HA on, the chart refuses to render if the
+resolved name is `default`, so the lease permissions never go to that shared account.
+
+Before upgrading an HA release that used the `default` account, set
+`serviceAccount.create: false` and name an existing dedicated account, or set
+`serviceAccount.create: true` and use a non-default name. If switching to a chart-owned
+account, clear any `serviceAccount.name: default` override and check that the chart fullname
+is not `default`, or set a dedicated name explicitly. Carry over any workload identity
+configuration the pods need for the shared state store.
+
 ## Secrets
 
 sf2loki reads credentials from **mounted files** at `/etc/sf2loki/secrets`, never environment
