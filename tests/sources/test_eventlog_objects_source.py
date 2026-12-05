@@ -9,6 +9,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from typing import Self
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -82,8 +83,8 @@ def _query_url(instance: str = "https://x.my.salesforce.com", version: str = "60
 def _mock_utc_clock(monkeypatch: pytest.MonkeyPatch, read_now: Callable[[], datetime]) -> None:
     class ClockDatetime(datetime):
         @classmethod
-        def now(cls, tz: tzinfo | None = None) -> datetime:
-            return read_now().astimezone(tz)
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(read_now().timestamp(), tz)
 
     monkeypatch.setattr(eventlog_objects_source, "datetime", ClockDatetime)
 
