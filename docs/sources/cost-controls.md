@@ -74,6 +74,13 @@ underneath both, pacing the push so you never burst past a per-second ceiling. M
 `sf2loki_loki_entries_dropped` filtered to `reason="budget"`. See [Metrics Reference](../observability/metrics.md) for
 the full instrument list.
 
+## Historical backfills
+
+`sink.loki.egress` limits only the running daemon. A one-shot backfill is neither capped by
+its rate limits nor counted against its daily byte budget, even if both write to the same Loki
+tenant. Use [`backfill --dry-run`](../reference/cli.md#preview-a-historical-window) to size a
+window before pushing.
+
 ## Cardinality is the other cost
 
 Rate caps and budgets bound *volume*; they don't bound *cardinality*, which is usually the more

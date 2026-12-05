@@ -27,7 +27,7 @@ loaded/selected, but uses exit **1** for a live-preflight check FAIL on an other
 | Code | Meaning |
 |---|---|
 | `0` | Success (or `--check`/`doctor` passed with no FAIL). |
-| `1` | `doctor` found at least one FAIL. `backfill` failed persistently (10 consecutive Loki push failures). |
+| `1` | `doctor` found at least one FAIL. `backfill` failed, or its preview could not finish listing. |
 | `2` | Config/wiring error — bad secrets, invalid YAML, source overlap, bad org selection. |
 
 ## `sf2loki` (run the daemon)
@@ -53,16 +53,18 @@ sf2loki --check --config config.yaml
 Live end-to-end preflight: authenticates for real, checks the integration user's permissions,
 probes Pub/Sub topic reachability, reports which configured EventLogFile types the org has
 produced files for, and pushes a synthetic test line to Loki. The probe uses deployment labels
-for the selected org (omitting an unknown `sf_org_id`) and `source=sf2loki-doctor`. The probe
-carries a sample metadata field when a source is enabled or the config selects metadata fields.
+and `source=sf2loki-doctor`. With one org selected, it also uses that org's label defaults
+(omitting an unknown `sf_org_id`). With `--all-orgs` on a named-org deployment, the line has no
+per-org identity. The probe carries a sample metadata field when any checked org has an enabled
+source or the config selects metadata fields.
 Enabled sources can send built-in metadata, such as log level, even without explicit field
 routing. The probe checks backend acceptance, not Salesforce field mapping.
 If Loki returns HTTP 400 for a probe with structured metadata, `doctor` tries the same line once
 without metadata. A bare line that succeeds in this case still produces a Loki FAIL.
 
 `doctor` prints a PASS/WARN/FAIL table and exits `1` if anything FAILed, `0` otherwise (WARNs are
-fine). Checks that need a failed dependency report SKIP; the Loki check still runs if Salesforce
-authentication fails.
+fine). Invalid configuration or org selection exits `2`. Checks that need a failed dependency
+report SKIP; one org's authentication failure does not stop the other orgs or the shared checks.
 
 Run `doctor` as the service user with the same mounts. For file-backed state and file leases,
 it uses scratch files to test the directories and checks that the service can open the
@@ -73,11 +75,15 @@ normal on first boot.
 
 | Flag | Description |
 |---|---|
-| `--json` | Emit machine-readable JSON instead of the table (for CI). |
-| `--org NAME` | For a multi-org config, which org to check (default: the first configured org). Ignored for single-org configs. |
+| `--json` | Emit machine-readable JSON instead of the table (for CI). Each row includes `org`, empty for shared rows and runs that check only a selected org. |
+| `--org NAME` | For a multi-org config, which org to check (default: the first configured org). |
+| `--all-orgs` | Check all configured orgs in order. Cannot be combined with `--org`. On a top-level `salesforce` config, this behaves like the default. |
+
+With `--all-orgs`, named-org rows use `org=<name>:<check>`. Salesforce API calls scale with the
+number of orgs, but config, Loki, telemetry, state and coordinator are checked once per run.
 
 ```bash
-sf2loki --config config.yaml doctor
+sf2loki --config config.yaml doctor --all-orgs
 ```
 
 An explicit Pub/Sub topic can report `FAIL` even when Salesforce finds it. See
@@ -100,6 +106,8 @@ or an S3 key, GCS object name or Azure blob name ending in `-backfill`. See the
 | `--ingest-timestamps` | off | Push at ingest time instead of true event time (event time preserved in structured metadata key `event_time`); skips the default `backfill="true"` label strategy. |
 | `--concurrency N` | `2` | Maximum open EventLogFiles, including the file being pushed. Each spool rolls to disk after 8 MiB. |
 | `--org NAME` | first configured org | For a multi-org config, which org to backfill. Ignored for single-org configs. |
+| `--dry-run` | off | List the files remaining in the window without downloading, pushing or writing checkpoints. |
+| `--json` | off | Emit the preview as one JSON object on stdout, with diagnostics on stderr. Requires `--dry-run`. |
 
 Each lookahead file holds only its first parsed row. The active file streams into one batch,
 plus at most one entry carried to the next batch. Batches follow `sink.loki.batch.max_entries`
@@ -111,7 +119,7 @@ batch rather than across the file. Loki's out-of-order window must allow any reg
 batches. Use `--ingest-timestamps` for monotonically increasing timestamps instead.
 
 ```bash
-sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
+sf2loki --config config.yaml backfill --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
 
@@ -133,8 +141,43 @@ Upgrading does not relabel those records or reset backfill checkpoints. If you d
 replay that history, new pushes use the new label set and can duplicate records across
 streams.
 
-Prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls used,
-elapsed time).
+A real run prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls
+used, elapsed time).
+
+### Preview a historical window
+
+Run a preview before backfilling more than a few days. Backfill bypasses the daemon's
+[egress controls](../sources/cost-controls.md#historical-backfills), so split large windows into
+smaller runs if needed.
+
+```bash
+sf2loki --config config.yaml backfill --dry-run --since 2026-05-01 --until 2026-05-08 \
+  --event-types Login,API --interval Daily
+```
+
+Example output (the table also includes the earliest and latest file creation times):
+
+```text
+EventType    Files    Source CSV bytes    Blob GETs
+Login           12              832640           12
+API              6              491520            6
+Total           18             1324160           18
+```
+
+The preview uses the selected org, interval and backfill checkpoint to count remaining files.
+It reads the checkpoint without locking or changing it. If another backfill is running, the
+estimate can be out of date by the time you act on it. The preview uses Salesforce listing calls
+but never downloads a CSV or contacts Loki. Source CSV bytes come from Salesforce's
+`LogFileLength`, not from Loki. JSON encoding, labels, structured metadata and row transforms
+change the pushed volume. Backfill does not apply per-type sampling. The blob GET estimate
+counts one per file, excluding retries, authentication and listing calls.
+
+Add `--json` for automation. The `event_types` and `total` figures include `files`,
+`source_csv_bytes`, `api_calls_if_run` and the earliest and latest `CreatedDate` values
+(`null` if none). Retention and old-timestamp warnings go to stderr. If discovery or listing
+cannot finish, the preview reports partial figures (`complete: false` in JSON) and exits `1`.
+Do not use an incomplete result to approve a run. A full listing page at one `CreatedDate` can
+block further progress; increase `sources.eventlogfile.page_size` and preview again.
 
 ## `sf2loki config example|reference|schema`
 
