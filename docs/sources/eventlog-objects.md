@@ -32,14 +32,12 @@ LIMIT 200
 200/interval, though: a full page triggers follow-up queries within the same cycle
 (drain-until-short-page), so backlogs catch up in one poll.
 
-The cursor is `>=` (not `>`) with a rolling record-Id dedup window, so records sharing the exact
-boundary timestamp are never skipped. The watermark is the previous record's `timestamp_field`
-value, persisted per-object under state key `eventlog_objects:<name>` as
-`{"last_ts": ..., "ids": [...]}` (the Id list is the boundary dedup window) — a crash mid-poll
-re-queries from the last committed watermark, so recovery is a gap-free re-fetch, never a gap in
-coverage. Records whose `timestamp_field` comes back null/unparseable are still shipped but never
-advance the watermark, and a garbage stored watermark falls back to `lookback` with a warning — a
-bad value can't wedge the source in a malformed-query loop.
+For standard and custom objects on the ASC path, the inclusive timestamp boundary and the `Id`
+tiebreak keep rows sharing a timestamp from being skipped. State is stored per object under
+`eventlog_objects:<name>` as `{"last_ts": ..., "ids": [...]}`. A restart resumes from the last
+committed checkpoint. On the ASC path a record with a missing or unparseable timestamp ships
+without advancing the watermark. An invalid stored watermark falls back to `lookback` with a
+warning.
 
 ## Config keys (`EventLogObjectConfig`, per object)
 
@@ -51,7 +49,7 @@ bad value can't wedge the source in a malformed-query loop.
 | `lookback` | `1h` | Initial query window when no checkpoint exists yet (first run, or after a watermark reset). |
 | `big_object` | `false` | See [Big Objects](#big-objects-descending-drain) below. |
 | `max_catchup_records` | `200000` | Cap on records buffered per `big_object` DESC drain cycle; `0` = unbounded. Ignored on the `ASC` path. |
-| `sample` | `1.0` | Keep-fraction, deterministic by record Id. See [PII Redaction & Sampling](pii-and-sampling.md). |
+| `sample` | `1.0` | Keep-fraction, deterministic by `Id` on the ASC path or `EventIdentifier` on the Big Object path. See [PII Redaction & Sampling](pii-and-sampling.md). |
 
 Requirements: the object must be API-queryable via SOQL, and the integration user (the one
 authenticated via JWT bearer / client_credentials) needs read access to it and to
@@ -127,25 +125,33 @@ for a record object, its history object and a standard history object side by si
 
 ## Big Objects: descending drain
 
-The stored RTEM event family (`LoginEvent`, `ApiEvent`, `FileEventStore`, Threat-Detection
-`*EventStore`, …) are Salesforce **Big Objects**. Big Objects have restrictive SOQL: they reject
-`ORDER BY ASC` (the index is DESC-only), expose no `nextRecordsUrl` pagination, and reject
-`COUNT()`/aggregates. `FIELDS(ALL)` itself still works — only ascending order is the problem.
+Stored Real-Time Event Monitoring (RTEM) objects, such as `LoginEvent` and `ApiEvent`, are
+Salesforce Big Objects. Set `big_object: true` for stored RTEM objects. Leave it unset for
+standard and custom objects such as `LoginHistory`, `SetupAuditTrail` and `MyAudit__c`.
 
-!!! note "`big_object: true`"
-    Set `big_object: true` on any object entry backed by a Big Object. Leave it unset (the
-    default) for standard/custom objects (`LoginHistory`, `MyAudit__c`, `SetupAuditTrail`), which
-    use the plain `ASC` path.
+Salesforce REST can return the same placeholder `Id` for every RTEM row. The dedup key is
+**`EventIdentifier`**, not `Id`. The integration user needs read access to `EventIdentifier`
+and the timestamp field. The checkpoint adds `event_identifiers`, which holds all committed
+keys at `last_ts`, including when many rows share that timestamp. The next poll includes that
+boundary but does not ship recorded keys again.
 
-With the flag set, `eventlog_objects_source._drain_big_object` pages **newest-first**
-(`ORDER BY <timestamp_field> DESC`) with a ratcheting `<=` upper bound, dedups within the drain
-and against the checkpoint's Id-window, then re-sorts each cycle's window ascending before
-emitting — so watermark/dedup/checkpoint semantics match the `ASC` path exactly from the pipeline's
-point of view. `max_catchup_records` bounds how much a single cycle buffers in memory to do that
-re-sort; when a post-outage catch-up spans a large gap, the drain emits the sorted segment it has
-and ratchets its upper bound down so catch-up proceeds in bounded chunks across cycles instead of
-buffering unbounded history. Historical backfill beyond the poll window is a deferred follow-up,
-not this path.
+Big Objects reject ascending or compound ordering and have no query locator. The source pages
+newest-first by timestamp, including the last timestamp of each full page in the next query.
+If an entire page shares that timestamp, the source splits the RTEM UUID-style
+`EventIdentifier` range into smaller queries at that timestamp before moving below it. This
+escape requires lower-case, fixed-width hexadecimal keys, as shown in the
+[Salesforce ApiEvent reference](https://developer.salesforce.com/docs/atlas.en-us.platform_events.meta/platform_events/sforce_api_objects_apievent.htm).
+If a returned row has no usable key or timestamp, or a range query cannot drain the boundary,
+the poll fails and retains the stored checkpoint. Check the per-object SOQL warnings for the cause.
+
+The source sweeps the window before shipping, then buffers at most `max_catchup_records`
+of the oldest uncommitted rows to ship oldest-first. A later cycle refetches newer overflow.
+The cap does not limit the number of committed keys kept at the current watermark.
+
+On upgrade, an old Big Object checkpoint keeps its timestamp but cannot identify previously
+shipped rows from placeholder IDs. Rows still at the boundary can ship once again. The upgrade
+cannot recover missed rows older than the stored watermark. If needed, plan a separate backfill
+from data that Salesforce still retains, allowing for overlap with data already sent.
 
 ```yaml
 sources:
