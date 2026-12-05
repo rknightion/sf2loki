@@ -22,7 +22,7 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
   # private_key: /etc/sf2loki/secrets/private-key  # jwt_bearer private key, inline (alternative to private_key_file).
   api_version: "60.0"  # Salesforce REST/SOAP API version to target.
   org_id: null  # Set this to keep the app on the `api` scope alone; left null it is auto-resolved via /services/oauth2/userinfo (which then needs the `openid` scope).
-  token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence.
+  token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence. Minimum: 2m.
   # Polls ``/services/data/vXX.0/limits`` and emits a max/remaining gauge per
   # limit (DailyApiRequests, DataStorageMB, DailyStreamingApiEvents, ...).
   # Cheap (one REST call per interval) and useful product telemetry.
@@ -48,7 +48,7 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
 #       # private_key: /etc/sf2loki/secrets/private-key  # jwt_bearer private key, inline (alternative to private_key_file).
 #       api_version: "60.0"  # Salesforce REST/SOAP API version to target.
 #       org_id: null  # Set this to keep the app on the `api` scope alone; left null it is auto-resolved via /services/oauth2/userinfo (which then needs the `openid` scope).
-#       token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence.
+#       token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence. Minimum: 2m.
 #       # Polls ``/services/data/vXX.0/limits`` and emits a max/remaining gauge per
 #       # limit (DailyApiRequests, DataStorageMB, DailyStreamingApiEvents, ...).
 #       # Cheap (one REST call per interval) and useful product telemetry.

@@ -858,9 +858,32 @@ def test_salesforce_token_ttl_defaults_to_one_hour() -> None:
     assert cfg.token_ttl == timedelta(hours=1)
 
 
-def test_salesforce_token_ttl_accepts_shorthand() -> None:
-    cfg = SalesforceConfig(client_id="cid", username="svc@example.com", token_ttl="15m")  # type: ignore[arg-type]
-    assert cfg.token_ttl == timedelta(minutes=15)
+@pytest.mark.parametrize(("raw", "minutes"), [("2m", 2), ("15m", 15)])
+def test_salesforce_token_ttl_accepts_shorthand(raw: str, minutes: int) -> None:
+    cfg = SalesforceConfig.model_validate(
+        {"client_id": "cid", "username": "svc@example.com", "token_ttl": raw}
+    )
+    assert cfg.token_ttl == timedelta(minutes=minutes)
+
+
+@pytest.mark.parametrize(
+    ("raw", "seconds"), [("60s", 60), ("30s", 30), ("30", 30), ("0", 0), ("-300", -300)]
+)
+def test_salesforce_token_ttl_rejects_below_floor(tmp_path: Path, raw: str, seconds: int) -> None:
+    key = tmp_path / "k.pem"
+    key.write_text("PK")
+    cfg_path = _write_config(tmp_path, key)
+    cfg_path.write_text(
+        cfg_path.read_text().replace("salesforce:\n", f"salesforce:\n  token_ttl: {raw}\n", 1)
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        load(cfg_path)
+    message = str(excinfo.value)
+    assert "salesforce.token_ttl" in message
+    assert f"{float(seconds)}s" in message
+    assert "2m" in message
+    assert "60s proactive refresh skew" in message
 
 
 def test_apexlog_config_defaults_and_user_validation() -> None:
