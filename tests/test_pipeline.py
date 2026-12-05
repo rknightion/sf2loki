@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import structlog.testing
+from opentelemetry.sdk.metrics.export import Gauge
 
 from sf2loki import app as app_module
-from sf2loki.app import Pipeline
-from sf2loki.config import EgressConfig, LokiBatchConfig
+from sf2loki.app import App, Pipeline
+from sf2loki.config import Config, EgressConfig, LokiBatchConfig
 from sf2loki.egress import EgressGovernor
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
+from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.state.base import CheckpointStore
 from sf2loki.state.file_store import FileCheckpointStore
 
@@ -246,6 +249,143 @@ async def test_no_sources_returns_immediately() -> None:
 
 
 # --- Commit metrics (last_replay_commit_ts / watermark_ts) ------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "instrument", "labels"),
+    [
+        pytest.param(
+            "pubsub:/event/LoginEventStream",
+            "AAEC",
+            "sf2loki_last_replay_commit_timestamp_seconds",
+            {"topic": "/event/LoginEventStream"},
+            id="pubsub",
+        ),
+        pytest.param(
+            "eventlog_objects:LoginEvent",
+            "2024-06-01T12:00:00Z",
+            "sf2loki_watermark_timestamp_seconds",
+            {"source": "eventlog_objects", "object": "LoginEvent"},
+            id="eventlog-objects",
+        ),
+        pytest.param(
+            "eventlogfile:Login",
+            '{"last_created":"2024-06-01T12:00:00Z","ids":[]}',
+            "sf2loki_watermark_timestamp_seconds",
+            {"source": "eventlogfile", "object": "Login"},
+            id="eventlogfile",
+        ),
+        pytest.param(
+            "apexlog",
+            '{"last_ts":"2024-06-01T12:00:00Z","ids":[]}',
+            "sf2loki_watermark_timestamp_seconds",
+            {"source": "apexlog", "object": "apexlog"},
+            id="apexlog",
+        ),
+    ],
+)
+async def test_commit_metric_for_org_key(
+    key: str, value: str, instrument: str, labels: dict[str, str]
+) -> None:
+    state = FakeState()
+    metrics = Metrics()
+    pipe = Pipeline(
+        sources=[FakeSource([_keepalive(f"org=prod:{key}", value)])],
+        sink=FakeSink(),
+        state=state,
+        batch=_batch_cfg(),
+        metrics=metrics,
+    )
+
+    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+
+    assert state.committed == {f"org=prod:{key}": value}
+    sample = metrics.registry.get_sample_value(instrument, {**labels, "org": "prod"})
+    if key.startswith("pubsub:"):
+        assert sample is not None and sample > 0.0
+    else:
+        assert sample == datetime(2024, 6, 1, 12, tzinfo=UTC).timestamp()
+
+
+@pytest.mark.parametrize("multi_org", [True, False], ids=["multi-org", "single-org"])
+async def test_app_checkpoint_metric_series(
+    multi_org: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_with: Callable[..., Config],
+) -> None:
+    key = "eventlog_objects:LoginEvent"
+    reserved = "backfill:Hourly:Login"
+    initial = {key: "2024-06-01T11:00:00Z"}
+    if multi_org:
+        initial[f"org=emea:{key}"] = "2024-06-01T12:00:00Z"
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(initial))
+    sources = {
+        "pubsub": {"enabled": False},
+        "eventlog_objects": {"enabled": True, "objects": [{"name": "LoginEvent"}]},
+    }
+    salesforce = {"client_id": "cid", "username": "svc@example.com", "private_key": "DUMMYKEY"}
+    org_config = (
+        {
+            "salesforce": None,
+            "orgs": [
+                {"name": name, "salesforce": salesforce, "sources": sources}
+                for name in ("prod", "emea")
+            ],
+        }
+        if multi_org
+        else {"salesforce": salesforce, "sources": sources}
+    )
+
+    async def events(
+        _source: EventLogObjectsSource, state: CheckpointStore, _stop: asyncio.Event
+    ) -> AsyncIterator[LogEntry]:
+        last = await state.load(key)
+        assert last is not None
+        next_ts = datetime.fromisoformat(last) + timedelta(hours=1)
+        entry = _keepalive(key, next_ts.isoformat())
+        # Gauge attribution must come from the committed key, not entry labels.
+        entry.labels = {"org": "wrong-org", "sf_org_id": "synthetic-id", "environment": "sandbox"}
+        yield entry
+        yield _keepalive(reserved, "ignored")
+
+    monkeypatch.setattr(EventLogObjectsSource, "events", events)
+    app = App.build(config_with(state={"file": {"path": path}}, **org_config))
+    try:
+        await asyncio.wait_for(app._pipeline.run(asyncio.Event()), timeout=2)
+        data = app._metrics._in_memory.get_metrics_data()
+    finally:
+        app._metrics.shutdown()
+        await app._shutdown()
+
+    assert data is not None
+    samples = {
+        (metric.name, frozenset((point.attributes or {}).items()), point.value)
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name
+        in {"sf2loki_watermark_timestamp_seconds", "sf2loki_last_replay_commit_timestamp_seconds"}
+        and isinstance(metric.data, Gauge)
+        for point in metric.data.data_points
+    }
+    # Exact series, including absence of org="" and of gauges for the reserved key.
+    expected = [("prod", 12), ("emea", 13)] if multi_org else [("", 12)]
+    assert samples == {
+        (
+            "sf2loki_watermark_timestamp_seconds",
+            frozenset({"source": "eventlog_objects", "object": "LoginEvent", **org_label}.items()),
+            datetime(2024, 6, 1, hour, tzinfo=UTC).timestamp(),
+        )
+        for org, hour in expected
+        for org_label in ({"org": org} if org else {},)
+    }
+    committed = json.loads(path.read_text())
+    for org, hour in expected:
+        prefix = f"org={org}:" if org else ""
+        assert committed[prefix + key] == datetime(2024, 6, 1, hour, tzinfo=UTC).isoformat()
+        assert committed[prefix + reserved] == "ignored"
 
 
 async def test_commit_updates_last_replay_commit_ts_for_pubsub_key() -> None:
