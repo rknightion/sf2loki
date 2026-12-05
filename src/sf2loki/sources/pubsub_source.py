@@ -12,9 +12,10 @@ import asyncio
 import base64
 import fnmatch
 import random
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from contextlib import aclosing
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import grpc
 import grpc.aio
@@ -78,6 +79,41 @@ def _jitter(backoff: float) -> float:
     (e.g. token expiry), hammering Salesforce with simultaneous subscribes.
     """
     return random.uniform(0.0, backoff / 2)
+
+
+async def _receive_until_stop(
+    stream: AsyncIterator[DecodedEvent | KeepaliveEvent], stop: asyncio.Event
+) -> AsyncGenerator[DecodedEvent | KeepaliveEvent]:
+    """Interrupt only the receive, not downstream work on an event already received."""
+    waiters: set[asyncio.Future[Literal[True]] | asyncio.Future[DecodedEvent | KeepaliveEvent]] = {
+        asyncio.create_task(stop.wait())
+    }
+    try:
+        while not stop.is_set():
+            receive = asyncio.ensure_future(anext(stream))
+            waiters.add(receive)
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            # If stop and the receive both completed, preserve the received
+            # item. The caller must enqueue it before it tries another read.
+            if not receive.done():
+                return
+            waiters.remove(receive)
+            try:
+                item = receive.result()
+            except StopAsyncIteration:
+                return
+            yield item
+    finally:
+        for waiter in waiters:
+            waiter.cancel()
+        try:
+            await asyncio.gather(*waiters, return_exceptions=True)
+        finally:
+            # Closing PubSubClient's generator cancels its RPC. Join any
+            # pending anext first; a plain async iterator need not be closeable.
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
 
 
 class _StreamDiscovererLike(Protocol):
@@ -541,37 +577,37 @@ class PubSubSource:
                 attempt += 1
                 received = False  # any event/keepalive seen on THIS connection
                 try:
-                    async for ev in self._client.subscribe(
+                    stream = self._client.subscribe(
                         topic,
                         replay_preset=preset,
                         replay_id=replay_id,
                         num_requested=self._cfg.default_num_requested,
-                    ):
-                        if stop.is_set():
-                            return
-                        if not received:
-                            received = True
-                            # Connection proved healthy: reset the backoff so
-                            # recurring mid-stream failures (e.g. the known
-                            # session-expiry churn every few minutes) don't
-                            # ratchet every topic to max_backoff permanently.
-                            backoff = self._reconnect_backoff
-                            stream_up.set(1)
-                        if isinstance(ev, KeepaliveEvent):
-                            if ev.latest_replay_id == replay_id:
-                                continue  # unchanged — avoid checkpoint churn
-                            replay_id = ev.latest_replay_id
+                    )
+                    async with aclosing(_receive_until_stop(stream, stop)) as events:
+                        async for ev in events:
+                            if not received:
+                                received = True
+                                # Connection proved healthy: reset the backoff so
+                                # recurring mid-stream failures (e.g. the known
+                                # session-expiry churn every few minutes) don't
+                                # ratchet every topic to max_backoff permanently.
+                                backoff = self._reconnect_backoff
+                                stream_up.set(1)
+                            if isinstance(ev, KeepaliveEvent):
+                                if ev.latest_replay_id == replay_id:
+                                    continue  # unchanged — avoid checkpoint churn
+                                replay_id = ev.latest_replay_id
+                                preset = preset_for("CUSTOM")
+                                await self._enqueue(
+                                    queue, self._keepalive_entry(topic, ev.latest_replay_id)
+                                )
+                                continue
+                            entry = self._shape_event(topic, ev)
+                            # Update resume position for reconnect (even for a
+                            # dropped/sampled-out event — its checkpoint still commits).
+                            replay_id = ev.replay_id
                             preset = preset_for("CUSTOM")
-                            await self._enqueue(
-                                queue, self._keepalive_entry(topic, ev.latest_replay_id)
-                            )
-                            continue
-                        entry = self._shape_event(topic, ev)
-                        # Update resume position for reconnect (even for a
-                        # dropped/sampled-out event — its checkpoint still commits).
-                        replay_id = ev.replay_id
-                        preset = preset_for("CUSTOM")
-                        await self._enqueue(queue, entry)  # blocks when full = backpressure
+                            await self._enqueue(queue, entry)  # blocks when full = backpressure
 
                     # Stream ended normally.
                     stream_up.set(0)
@@ -793,6 +829,9 @@ class PubSubSource:
             key=f"pubsub:{topic}",
             value=base64.b64encode(ev.replay_id).decode("ascii"),
         )
+        if "replay_id" in self._sm_fields:
+            # The envelope wins in metadata only; the transformed JSON is unchanged.
+            sm["replay_id"] = checkpoint.value
         return LogEntry(
             timestamp=timestamp,
             labels=labels,

@@ -79,7 +79,5 @@ sink:
     url: https://logs-prod-xx.grafana.net/loki/api/v1/push
     tenant_id: "123456"
     auth_token_file: /etc/sf2loki/secrets/loki-token
-    structured_metadata_fields:
-      - user_id
-      - username
-      - source_ip
+    # These are LoginHistory fields. For the ELF alternative use USER_ID and SOURCE_IP.
+    structured_metadata_fields: [UserId, SourceIp]

@@ -478,6 +478,51 @@ async def test_entitlement_warns_for_type_with_no_files(
     assert "ReportExport" in line
 
 
+@pytest.mark.parametrize(
+    ("interval", "records", "status"),
+    [
+        pytest.param("Hourly", [], "WARN", id="empty-hourly"),
+        pytest.param("Daily", [], "WARN", id="empty-daily"),
+        pytest.param("Hourly", [{"EventType": "Login"}], "PASS", id="populated"),
+    ],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_entitlement_wildcard_reports_discovery(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    interval: str,
+    records: list[dict[str, str]],
+    status: str,
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    respx.get(QUERY_URL).mock(
+        return_value=httpx.Response(200, json={"records": records, "done": True})
+    )
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": False},
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": True, "interval": interval, "event_types": ["*"]},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg))
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("entitlement"))
+
+    assert rc == 0
+    assert line.split()[1] == status
+    assert f"{len(records)} {interval} EventType(s)" in line
+    if not records:
+        assert "check Event Monitoring entitlement" in line
+        if interval == "Hourly":
+            assert "hourly opt-in" in line
+            assert "Daily files" in line
+
+
 # ---------------------------------------------------------------------------
 # Loki check
 # ---------------------------------------------------------------------------
