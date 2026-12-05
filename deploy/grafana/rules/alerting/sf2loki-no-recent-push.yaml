@@ -14,7 +14,7 @@ spec:
   trigger:
     interval: 60s
   for: 5m
-  noDataState: Ok
+  noDataState: Alerting
   execErrState: Error
   labels:
     severity: critical
@@ -27,11 +27,11 @@ spec:
       source: true
       datasourceUID: grafanacloud-prom
       relativeTimeRange:
-        from: 10m
+        from: 30m
         to: 0s
       model:
         refId: A
-        expr: time() - max(sf2loki_last_push_success_timestamp_seconds{job="sf2loki"})
+        expr: time() - max(max_over_time(sf2loki_last_push_success_timestamp_seconds{job="sf2loki"}[30m]))
         instant: true
         range: false
         datasource:

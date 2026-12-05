@@ -52,6 +52,12 @@ Gauges are queried by their bare name (no suffix) in both cases.
 
 ## Instruments
 
+The connector's gauges keep exporting the last written value at each collection.
+A gauge not yet written has no sample: for example, the last-push timestamp is
+absent until Loki accepts a batch. A fresh scrape of a repeated value is not
+proof that the underlying operation ran again. See [Alerts](alerts.md#alert-rules)
+for how the health rules handle missing telemetry.
+
 | Metric name | Type | Labels | Meaning |
 |---|---|---|---|
 | `sf2loki_events_ingested` | Counter | (none) | Total events ingested from Salesforce sources |

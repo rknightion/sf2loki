@@ -41,8 +41,8 @@ existing rules rather than installing duplicate evaluations.
 | `sf2loki-ingest-lag-high` | warning | Per-source Pub/Sub or ApexLog p95 ingest lag above 15m, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-ingest-lag-high-bulk` | warning | Per-source EventLogFile or Event Log Objects p95 ingest lag above 12h, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-loki-push-failing` | critical | Loki push failure rate above 5% over 5m (`sf2loki_loki_push_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-no-recent-push` | critical | No successful Loki push in the last 10m (`sf2loki_last_push_success_timestamp_seconds`) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-leader-anomaly` | critical | Active-leader count `sum(sf2loki_leader)` not exactly 1 — 0 = leaderless gap, 2+ = split-brain (`sf2loki_leader`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-no-recent-push` | critical | Last successful Loki push is more than 10m old, or no push gauge is available in the 30m lookback | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-leader-anomaly` | critical | Latest states in the last 5m show other than one active leader, or no leader gauge is available | Prometheus/OTLP (`grafanacloud-prom`) |
 
 `sf2loki-login-failure-spike` and `sf2loki-apex-callout-error-rate` query
 Loki directly; the other connector-health alerts read the metrics
@@ -55,14 +55,22 @@ EventLogFile delivery. For Daily files, disable the bulk rule or extend the
 [histogram buckets](metrics.md) past 24h and set a threshold above the expected
 delivery delay. Raising the threshold alone does not extend the histogram.
 
+The push and leader alerts use `NoData: Alerting`: losing all matching health
+telemetry is not evidence of a healthy connector. The push alert also covers
+a connector that has never pushed successfully; intentionally idle deployments
+may need to tune or silence it. The leader query uses the latest state per
+replica so a recorded demotion replaces an earlier `1`, rather than carrying
+that `1` forward as a range maximum. Missing telemetry for just one replica is
+not an all-series No Data event. Traffic-based alerts keep their own No Data policy.
+
 !!! warning "Connector-metric alerts need suffixed names + `add_metric_suffixes`"
     `sf2loki-api-limit-low`, both ingest-lag alerts, `sf2loki-loki-push-failing`,
     and `sf2loki-no-recent-push` query the OpenTelemetry→Prometheus **suffixed**
     metric names (`sf2loki_loki_push_total`, `sf2loki_ingest_lag_seconds_bucket`, …).
     If you route metrics through your own Collector or Grafana Alloy instead of
     Grafana Cloud's OTLP endpoint, `add_metric_suffixes` must stay enabled or
-    these rules go permanently `NoData` (mapped to `Ok` by `noDataState: Ok`,
-    so they fail silently rather than firing). See
+    those queries have no matching series. The two health alerts report missing
+    telemetry; traffic-based alerts may remain quiet. See
     [Metric-name suffixes](metrics.md#metric-name-suffixes).
 
 ## Datasource UIDs
