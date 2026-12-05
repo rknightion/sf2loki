@@ -57,3 +57,51 @@ async def test_list_event_stream_topics_filters_and_formats() -> None:
     client = MetadataClient(_sf_cfg(), FakeTokenProvider(), httpx.AsyncClient())
     topics = await client.list_event_stream_topics()
     assert topics == ["/event/ApiEventStream", "/event/LoginEventStream"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_event_store_twins_add_only_matching_streams() -> None:
+    names = [
+        "SessionHijackingEventStore",
+        "LoginEventStream",
+        "LoginEvent",
+        "ApiAnomalyEvent",
+        "ApiAnomalyEventStore",
+        "SessionHijackingEvent",
+        "Account",
+        "MyCustom__e",
+        "AccountChangeEvent",
+        "IdentityProviderEventStore",
+        "ReportAnomalyEvent",  # Event alone is not sufficient either
+    ]
+    respx.get("https://x.my.salesforce.com/services/data/v60.0/sobjects/").mock(
+        return_value=httpx.Response(200, json={"sobjects": [{"name": name} for name in names]})
+    )
+    async with httpx.AsyncClient() as http:
+        topics = await MetadataClient(
+            _sf_cfg(), FakeTokenProvider(), http
+        ).list_event_stream_topics()
+
+    assert topics == [
+        "/event/ApiAnomalyEvent",
+        "/event/LoginEventStream",
+        "/event/SessionHijackingEvent",
+    ]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_event_store_twins_and_legacy_streams_are_deduplicated() -> None:
+    # The suffixes are disjoint, but repeated metadata must not duplicate
+    # topics from either discovery rule.
+    names = ["ApiAnomalyEventStore", "ApiAnomalyEvent", "LoginEventStream"] * 2
+    respx.get("https://x.my.salesforce.com/services/data/v60.0/sobjects/").mock(
+        return_value=httpx.Response(200, json={"sobjects": [{"name": name} for name in names]})
+    )
+    async with httpx.AsyncClient() as http:
+        topics = await MetadataClient(
+            _sf_cfg(), FakeTokenProvider(), http
+        ).list_event_stream_topics()
+
+    assert topics == ["/event/ApiAnomalyEvent", "/event/LoginEventStream"]

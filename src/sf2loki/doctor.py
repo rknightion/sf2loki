@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import fnmatch
 import importlib.util
 import json
 import os
@@ -55,10 +54,12 @@ from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.apexlog_client import ApexLogClient, ApexLogError
 from sf2loki.salesforce.eventlogfile_client import EventLogFileClient, EventLogFileError
 from sf2loki.salesforce.limits_client import LimitsClient, LimitsError
+from sf2loki.salesforce.metadata_client import MetadataClient
 from sf2loki.salesforce.pubsub_client import PubSubClient
 from sf2loki.salesforce.soql_client import SoqlClient, SoqlError
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
+from sf2loki.sources.pubsub_source import TOPIC_WILDCARD, filter_topics
 from sf2loki.state import build_store
 from sf2loki.transforms import unsalted_hash_warnings
 
@@ -211,26 +212,25 @@ async def _check_permissions(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_pubsub_topics(cfg: PubSubConfig) -> list[str]:
-    """Explicitly-configured topics after de-dupe + include/exclude filtering.
-
-    Mirrors ``PubSubSource._filter`` (a private method on a class this check
-    has no other reason to construct): the ``"*"`` discovery marker is never a
-    literal topic, and discovered topics are resolved only at runtime, so they
-    are deliberately not probed here.
-    """
-    seen: set[str] = set()
-    result: list[str] = []
-    for topic in cfg.topics:
-        if topic == "*" or topic in seen:
-            continue
-        seen.add(topic)
-        if not any(fnmatch.fnmatchcase(topic, pat) for pat in cfg.include):
-            continue
-        if any(fnmatch.fnmatchcase(topic, pat) for pat in cfg.exclude):
-            continue
-        result.append(topic)
-    return result
+async def _check_pubsub_wildcard(cfg: PubSubConfig, metadata: MetadataClient) -> CheckResult:
+    """Report metadata candidates filtered by globs, not subscription capability."""
+    detail = "wildcard - topics resolved at runtime, per-topic reachability not probed"
+    try:
+        discovered = await metadata.list_event_stream_topics()
+    except httpx.HTTPStatusError as exc:
+        detail += f"; describeGlobal discovery failed (HTTP {exc.response.status_code})"
+    except Exception as exc:  # noqa: BLE001  # Advisory; keep later probes running.
+        detail += f"; describeGlobal discovery failed ({type(exc).__name__})"
+    else:
+        kept = set(filter_topics(cfg, discovered))
+        excluded = [
+            f"{topic.removeprefix('/event/')}Store"
+            for topic in discovered
+            if topic.endswith("Event") and topic not in kept
+        ]
+        if excluded:
+            detail += f"; EventStore twins excluded by include/exclude: {', '.join(excluded)}"
+    return CheckResult("pubsub", "WARN", detail)
 
 
 def _format_topic_error(exc: Exception) -> str:
@@ -242,32 +242,25 @@ def _format_topic_error(exc: Exception) -> str:
     return str(exc)
 
 
-async def _check_pubsub(cfg: Config, tokens: TokenProvider, metrics: Metrics) -> list[CheckResult]:
-    """Probe each resolved explicit topic via GetTopic; one row per topic.
-
-    Wildcard discovery is never run here (that happens at pipeline runtime) —
-    a ``topics: ["*"]`` config gets a single WARN row instead.
-    """
-    ps_cfg = cfg.sources.pubsub
-    if not ps_cfg.enabled:
+async def _check_pubsub(
+    cfg: PubSubConfig, tokens: TokenProvider, metrics: Metrics, metadata: MetadataClient
+) -> list[CheckResult]:
+    """Probe explicit topics via GetTopic and report wildcard candidates separately."""
+    if not cfg.enabled:
         return [CheckResult("pubsub", "SKIP", "pubsub source disabled")]
-    if not ps_cfg.topics:
+    if not cfg.topics:
         return [CheckResult("pubsub", "SKIP", "no topics configured")]
-    if ps_cfg.topics == [EVENT_TYPE_WILDCARD]:
-        return [
-            CheckResult(
-                "pubsub",
-                "WARN",
-                "wildcard — topics resolved at runtime, per-topic reachability not probed",
-            )
+
+    results: list[CheckResult] = []
+    if TOPIC_WILDCARD in cfg.topics:
+        results.append(await _check_pubsub_wildcard(cfg, metadata))
+    topics = filter_topics(cfg, cfg.topics)
+    if not topics:
+        return results or [
+            CheckResult("pubsub", "WARN", "no topics survived the include/exclude filters")
         ]
 
-    topics = _resolve_pubsub_topics(ps_cfg)
-    if not topics:
-        return [CheckResult("pubsub", "WARN", "no topics survived the include/exclude filters")]
-
-    client = PubSubClient(ps_cfg, tokens, metrics=metrics)
-    results: list[CheckResult] = []
+    client = PubSubClient(cfg, tokens, metrics=metrics)
     try:
         for topic in topics:
             try:
@@ -1014,7 +1007,11 @@ async def run_doctor(
             )
         else:
             results.append(await _check_permissions(cfg, sf, tok, sf_http, tokens, metrics))
-            results.extend(await _check_pubsub(cfg, tokens, metrics))
+            results.extend(
+                await _check_pubsub(
+                    cfg.sources.pubsub, tokens, metrics, MetadataClient(sf, tokens, sf_http)
+                )
+            )
             results.append(await _check_entitlement(cfg, sf, tokens, sf_http, metrics))
             results.append(await _check_traceflags(cfg, sf, tokens, sf_http, metrics))
 

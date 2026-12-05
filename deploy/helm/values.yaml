@@ -342,7 +342,7 @@ config:
 #           endpoint: api.pubsub.salesforce.com:7443  # Pub/Sub API gRPC endpoint.
 #           default_num_requested: 100  # Flow-control batch size (1-100; Salesforce clamps at 100 and returns INVALID_ARGUMENT when over-asked).
 #           replay_preset: CUSTOM  # Replay position; falls back to LATEST when no stored replay_id.
-#           topics: [/event/LoginEventStream, /event/ApiAnomalyEvent]  # Explicit topics, or "*" to DISCOVER and subscribe to every RTEM stream the org exposes (the *EventStream channels), re-filtered by include/exclude.
+#           topics: [/event/LoginEventStream, /event/ApiAnomalyEvent]  # Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply.
 #           include: ["*"]  # Operator inclusion globs applied to discovered/explicit topics.
 #           exclude: []  # Operator exclusion globs applied to discovered/explicit topics.
 #           rediscovery_interval: 1h  # How often to re-run wildcard ("*") topic discovery while running, so channels enabled after startup are picked up without a restart. 0 disables (discovery then runs only at startup).
@@ -479,7 +479,7 @@ config:
       endpoint: api.pubsub.salesforce.com:7443  # Pub/Sub API gRPC endpoint.
       default_num_requested: 100  # Flow-control batch size (1-100; Salesforce clamps at 100 and returns INVALID_ARGUMENT when over-asked).
       replay_preset: CUSTOM  # Replay position; falls back to LATEST when no stored replay_id.
-      topics: [/event/LoginEventStream, /event/ApiAnomalyEvent]  # Explicit topics, or "*" to DISCOVER and subscribe to every RTEM stream the org exposes (the *EventStream channels), re-filtered by include/exclude.
+      topics: [/event/LoginEventStream, /event/ApiAnomalyEvent]  # Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply.
       include: ["*"]  # Operator inclusion globs applied to discovered/explicit topics.
       exclude: []  # Operator exclusion globs applied to discovered/explicit topics.
       rediscovery_interval: 1h  # How often to re-run wildcard ("*") topic discovery while running, so channels enabled after startup are picked up without a restart. 0 disables (discovery then runs only at startup).

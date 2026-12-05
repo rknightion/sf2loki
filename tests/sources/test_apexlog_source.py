@@ -6,17 +6,73 @@ import asyncio
 import json
 import logging
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+import pytest_asyncio
+import respx
 
-from sf2loki.config import ApexLogConfig, TransformRule
+from sf2loki.auth.jwt_auth import AccessToken
+from sf2loki.config import ApexLogConfig, SalesforceConfig, TransformRule
 from sf2loki.obs.metrics import Metrics
-from sf2loki.salesforce.apexlog_client import ApexLogError, ApexLogMeta, ApexLogThrottledError
+from sf2loki.salesforce.apexlog_client import (
+    ApexLogClient,
+    ApexLogError,
+    ApexLogMeta,
+    ApexLogThrottledError,
+)
 from sf2loki.sources import apexlog_source
 from sf2loki.sources.apexlog_source import ApexLogSource
 from sf2loki.state.file_store import FileCheckpointStore
 
 _PAGE_LIMIT = 200  # mirrors apexlog_source._PAGE_LIMIT
+_INSTANCE = "https://salesforce.example.com"
+_TOOLING = "/services/data/v60.0/tooling"
+_POLL_ERROR_LABELS = {"source": "apexlog", "object": "apexlog"}
+
+
+class StaticApexToken:
+    async def token(self) -> AccessToken:
+        return AccessToken(
+            value="dummy-token",
+            instance_url=_INSTANCE,
+            expires_at=datetime(2026, 7, 2, 10, tzinfo=UTC),
+        )
+
+    async def org_id(self) -> str:
+        return "dummy-org"
+
+    def invalidate(self) -> None:
+        pytest.fail("Unexpected token invalidation")
+
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def apexlog_http():
+    router = respx.Router(base_url=_INSTANCE)
+    metrics = Metrics()
+    sf = SalesforceConfig(
+        client_id="dummy-client", username="test@example.com", private_key="K", api_version="60.0"
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(router.handler)) as http:
+        yield ApexLogClient(sf, StaticApexToken(), http, metrics=metrics), router, metrics
+
+
+def _listing(*logs: ApexLogMeta) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "records": [
+                {"Id": log.id, "StartTime": log.start_time, "LogLength": log.log_length}
+                for log in logs
+            ],
+            "done": True,
+        },
+    )
+
+
+def _body_path(log: ApexLogMeta) -> str:
+    return f"{_TOOLING}/sobjects/ApexLog/{log.id}/Body"
 
 
 def _meta(
@@ -143,16 +199,141 @@ def fixed_apexlog_clock(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fixed_apexlog_clock")
-async def test_young_failed_body_defers_suffix_until_next_poll(tmp_path) -> None:
+async def test_listing_errors_end_each_poll_and_escalate_then_recover(
+    tmp_path, apexlog_http, caplog: pytest.LogCaptureFixture
+) -> None:
+    state = FileCheckpointStore(tmp_path / "state.json")
+    client, router, metrics = apexlog_http
+    log = _meta("07L1")
+    query = router.get(f"{_TOOLING}/query").mock(
+        side_effect=[httpx.Response(500, text="unavailable") for _ in range(3)] + [_listing(log)]
+    )
+    router.get(_body_path(log)).mock(return_value=httpx.Response(200, text="recovered-body"))
+    src = ApexLogSource(
+        ApexLogConfig(enabled=True), client, sm_fields=[], metrics=metrics, poll_once=True
+    )
+    stop = asyncio.Event()
+    poll_error_count = "sf2loki_soql_poll_errors_total"
+
+    with caplog.at_level(logging.WARNING, logger=apexlog_source.__name__):
+        for count in (1, 2, 3):
+            assert [e async for e in src.events(state, stop)] == []
+            assert query.call_count == count  # no extra listing attempts within the failed poll
+            assert metrics.registry.get_sample_value(poll_error_count, _POLL_ERROR_LABELS) == count
+            assert await state.load("apexlog") is None
+
+    records = [r for r in caplog.records if r.name == apexlog_source.__name__]
+    assert [r.levelname for r in records] == ["WARNING", "WARNING", "ERROR"]
+    assert all(f"{i} consecutive" in r.getMessage() for i, r in enumerate(records, 1))
+    assert [e.line async for e in src.events(state, stop)] == ["recovered-body"]
+    assert metrics.registry.get_sample_value(poll_error_count, _POLL_ERROR_LABELS) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fixed_apexlog_clock")
+async def test_body_throttle_aborts_page_and_resumes_from_last_delivered_log(
+    tmp_path, apexlog_http
+) -> None:
+    state = FileCheckpointStore(tmp_path / "state.json")
+    client, router, metrics = apexlog_http
+    # Even a log outside the body retry window must not fall back on a throttle.
+    first = _meta("07L000000000001", start="2026-07-02T06:30:00.000+0000")
+    second = _meta("07L000000000002", start=first.start_time)
+    third = _meta("07L000000000003", start="2026-07-02T06:30:01.000+0000")
+    query = router.get(f"{_TOOLING}/query").mock(
+        side_effect=[_listing(first, second, third), _listing(second, third)]
+    )
+    router.get(_body_path(first)).mock(return_value=httpx.Response(200, text="first-body"))
+    second_body = router.get(_body_path(second)).mock(
+        side_effect=[
+            httpx.Response(403, text="REQUEST_LIMIT_EXCEEDED"),
+            httpx.Response(200, text="second-body"),
+        ]
+    )
+    third_body = router.get(_body_path(third)).mock(
+        return_value=httpx.Response(200, text="third-body")
+    )
+    src = ApexLogSource(
+        ApexLogConfig(
+            enabled=True, lookback=timedelta(hours=3), download_max_age=timedelta(hours=2)
+        ),
+        client,
+        sm_fields=[],
+        metrics=metrics,
+        poll_once=True,
+    )
+    stop = asyncio.Event()
+
+    entries = [e async for e in src.events(state, stop)]
+
+    assert [e.line for e in entries] == ["first-body"]
+    assert query.call_count == second_body.call_count == 1
+    assert not third_body.called
+    assert "WHERE StartTime >= 2026-07-02T06:00:00.000Z " in query.calls[0].request.url.params["q"]
+    assert (
+        metrics.registry.get_sample_value("sf2loki_soql_poll_errors_total", _POLL_ERROR_LABELS)
+        == 1.0
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_salesforce_api_throttled_total", {"api": "apexlog_body"}
+        )
+        == 1.0
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_apexlog_download_errors_total", {"reason": "HTTP 403"}
+        )
+        == 1.0
+    )
+
+    assert await state.load("apexlog") is None  # the source does not commit before delivery
+    await state.commit(entries[0].checkpoint.key, entries[0].checkpoint.value)
+    state.close()
+    reloaded_state = FileCheckpointStore(tmp_path / "state.json")
+    assert json.loads(await reloaded_state.load("apexlog")) == {
+        "ids": [first.id],
+        "last_ts": first.start_time,
+    }
+
+    recovered = [e async for e in src.events(reloaded_state, stop)]
+
+    assert [e.line for e in recovered] == ["second-body", "third-body"]
+    assert second_body.call_count == 2
+    assert third_body.call_count == 1
+    assert (
+        "WHERE (StartTime > 2026-07-02T06:30:00.000Z "
+        f"OR (StartTime = 2026-07-02T06:30:00.000Z AND Id > '{first.id}')) "
+        in query.calls[1].request.url.params["q"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fixed_apexlog_clock")
+async def test_young_failed_body_defers_suffix_until_next_poll(
+    tmp_path, apexlog_http, monkeypatch: pytest.MonkeyPatch
+) -> None:
     state = FileCheckpointStore(tmp_path / "state.json")
     first = _meta("07L000000000001", start="2026-07-02T06:59:59.000+0000")
     second = _meta("07L000000000002", start="2026-07-02T07:00:00.000+0000")  # exactly at the cap
     third = _meta("07L000000000003", start="2026-07-02T07:00:01.000+0000")
-    client = FailingBodyClient([first, second, third])
-    client.failing_id = second.id
-    metrics = Metrics()
+    client, router, metrics = apexlog_http
+    router.get(f"{_TOOLING}/query").mock(
+        side_effect=[_listing(first, second, third), _listing(second, third)]
+    )
+    router.get(_body_path(first)).mock(return_value=httpx.Response(200, text=f"body-of-{first.id}"))
+    second_body = router.get(_body_path(second)).mock(
+        side_effect=[httpx.ConnectError("refused") for _ in range(3)]
+        + [httpx.Response(200, text=f"body-of-{second.id}")]
+    )
+    third_body = router.get(_body_path(third)).mock(
+        return_value=httpx.Response(200, text=f"body-of-{third.id}")
+    )
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())  # no wall-clock waits for retry backoff
     src = ApexLogSource(
-        ApexLogConfig(enabled=True, lookback=timedelta(hours=3)),
+        ApexLogConfig(
+            enabled=True, lookback=timedelta(hours=3), download_max_age=timedelta(hours=2)
+        ),
         client,
         sm_fields=[],
         metrics=metrics,
@@ -169,9 +350,18 @@ async def test_young_failed_body_defers_suffix_until_next_poll(tmp_path) -> None
         )
         is None
     )
+    assert second_body.call_count == 3
+    assert not third_body.called
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_apexlog_download_errors_total", {"reason": "transport"}
+        )
+        == 3.0
+    )
+    assert await state.load("apexlog") is None
     await state.commit(token.key, token.value)
+    assert await state.load("apexlog") == token.value
 
-    client.failing_id = None
     recovered = [e async for e in src.events(state, asyncio.Event())]
     assert [e.line for e in recovered] == [f"body-of-{second.id}", f"body-of-{third.id}"]
     assert json.loads(recovered[-1].checkpoint.value) == {
@@ -210,14 +400,20 @@ async def test_deferral_before_first_entry_does_not_commit_or_slide_lookback(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fixed_apexlog_clock")
-async def test_aged_failed_body_emits_metadata_and_advances_checkpoint(tmp_path) -> None:
+async def test_aged_failed_body_emits_metadata_and_advances_checkpoint(
+    tmp_path, apexlog_http
+) -> None:
     state = FileCheckpointStore(tmp_path / "state.json")
     old = _meta("07L2", start="2026-07-02T06:59:59.000+0000")
     later = _meta("07L3")
-    client = FailingBodyClient([old, later])
-    metrics = Metrics()
+    client, router, metrics = apexlog_http
+    router.get(f"{_TOOLING}/query").mock(return_value=_listing(old, later))
+    router.get(_body_path(old)).mock(return_value=httpx.Response(404, text="not found"))
+    router.get(_body_path(later)).mock(return_value=httpx.Response(200, text="body-of-07L3"))
     src = ApexLogSource(
-        ApexLogConfig(enabled=True, lookback=timedelta(hours=3)),
+        ApexLogConfig(
+            enabled=True, lookback=timedelta(hours=3), download_max_age=timedelta(hours=2)
+        ),
         client,
         sm_fields=[],
         metrics=metrics,
@@ -237,6 +433,11 @@ async def test_aged_failed_body_emits_metadata_and_advances_checkpoint(tmp_path)
         )
         == 1.0
     )
+    await state.commit(body.checkpoint.key, body.checkpoint.value)
+    assert json.loads(await state.load("apexlog")) == {
+        "ids": [old.id, later.id],
+        "last_ts": later.start_time,
+    }
 
 
 @pytest.mark.asyncio

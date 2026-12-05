@@ -12,19 +12,28 @@ from typing import Any
 
 import grpc
 import grpc.aio
+import httpx
 import pytest
 import structlog.testing
 
 from sf2loki.app import Pipeline, _drain_with_grace
 from sf2loki.auth.jwt_auth import AccessToken
-from sf2loki.config import LokiBatchConfig, PubSubConfig
+from sf2loki.config import (
+    EventLogObjectConfig,
+    EventLogObjectsConfig,
+    LokiBatchConfig,
+    PubSubConfig,
+    SalesforceConfig,
+)
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce._generated import pubsub_api_pb2 as pb
 from sf2loki.salesforce._generated import pubsub_api_pb2_grpc as pb_grpc
 from sf2loki.salesforce.avro_codec import SchemaFetchError
+from sf2loki.salesforce.metadata_client import MetadataClient
 from sf2loki.salesforce.pubsub_client import DecodedEvent, KeepaliveEvent, PubSubClient, preset_for
 from sf2loki.sources import pubsub_source
+from sf2loki.sources.overlap import category_of_stored_object
 from sf2loki.sources.pubsub_source import PubSubSource, _Bridge, _jitter
 
 # The `wait_until` fixture (tests/conftest.py): bounded poll-for-condition,
@@ -1488,6 +1497,47 @@ async def test_discovered_topic_in_owned_category_is_skipped_and_logged() -> Non
     assert skips, "owned-category skip was not logged"
     assert skips[0]["log_level"] == "info"
     assert skips[0]["category"] == "login"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [True, False])
+async def test_wildcard_event_store_twin_respects_category_ownership_and_logs(owned: bool) -> None:
+    store_name = "ApiAnomalyEventStore"
+    anomaly = "/event/ApiAnomalyEvent"
+    polling = EventLogObjectsConfig(enabled=owned, objects=[EventLogObjectConfig(name=store_name)])
+    categories = (
+        frozenset(category_of_stored_object(obj.name) for obj in polling.objects)
+        if polling.enabled
+        else frozenset()
+    )
+    metadata = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "sobjects": [
+                    {"name": n} for n in ["LoginEventStream", "ApiAnomalyEvent", store_name]
+                ]
+            },
+        )
+    )
+    sf_cfg = SalesforceConfig(client_id="cid", username="svc@example.com", private_key="K")
+    async with httpx.AsyncClient(transport=metadata) as http:
+        src = PubSubSource(
+            PubSubConfig(topics=["*"]),
+            FakePubSubClient({}),
+            sm_fields=[],
+            topic_discoverer=MetadataClient(sf_cfg, _FakeTokenProvider(), http),
+            owned_categories=categories,
+        )
+        with structlog.testing.capture_logs() as captured:
+            topics = await src._resolve_topics()
+
+    assert topics == ([TOPIC] if owned else [anomaly, TOPIC])
+    inventory = [entry for entry in captured if "event_store_twin_topics" in entry]
+    (entry,) = inventory
+    assert entry["log_level"] == "info"
+    assert entry["event_stream_topics"] == [TOPIC]
+    assert entry["event_store_twin_topics"] == [anomaly]
 
 
 @pytest.mark.asyncio
