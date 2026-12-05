@@ -16,12 +16,13 @@ metadata:
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+automountServiceAccountToken: {{ include "sf2loki.automountServiceAccountToken" . }}
 {{- end }}
 ---
 {{- /*
-RBAC for the Kubernetes-native HA coordinator (config.coordinate.type: k8s_lease). These two
-resources exist ONLY for that coordinator — a standalone/single-instance deployment (ha.enabled: false)
-never touches a Lease, so nothing here is needed and nothing is rendered.
+Chart-managed RBAC for the Kubernetes-native HA coordinator (config.coordinate.type: k8s_lease).
+With ha.enabled: false the chart renders no lease RBAC; a standalone deployment that still
+uses k8s_lease must arrange its own permissions.
 
 The coordinator only ever reads/writes ONE named Lease object (ha.leaseName, which MUST equal
 config.coordinate.k8s_lease.name), so the Role is scoped to this namespace, not cluster-wide —

@@ -54,6 +54,20 @@ app.kubernetes.io/part-of: sf2loki
 {{- end -}}
 {{- end -}}
 
+{{/* A raw configOverride hides the coordinator, so keep the token unless explicitly disabled. */}}
+{{- define "sf2loki.automountServiceAccountToken" -}}
+{{- $automount := .Values.serviceAccount.automount -}}
+{{- if kindIs "bool" $automount -}}
+{{- $automount -}}
+{{- else if not (kindIs "invalid" $automount) -}}
+{{- fail "serviceAccount.automount must be a boolean or null" -}}
+{{- else if or .Values.configOverride .Values.ha.enabled (and .Values.config .Values.config.coordinate (eq .Values.config.coordinate.type "k8s_lease")) -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
 {{/* Name of the Secret holding the mounted secret files (created or referenced). */}}
 {{- define "sf2loki.secretName" -}}
 {{- if .Values.secrets.existingSecret -}}

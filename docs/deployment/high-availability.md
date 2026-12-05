@@ -77,6 +77,9 @@ coordinate:
   or delayed takeover.
 - The pod's ServiceAccount needs `get`/`create`/`update` on `leases` in the coordinator's
   namespace — see [Kubernetes](kubernetes.md) for the full RBAC + Deployment example.
+  Without a separate `kubeconfig`, the coordinator also needs the mounted Kubernetes API
+  token. Helm enables that mount for `k8s_lease` by default. Do not set
+  `serviceAccount.automount: false` for an in-cluster Lease client.
 
 ## Shared state, regardless of coordinator
 

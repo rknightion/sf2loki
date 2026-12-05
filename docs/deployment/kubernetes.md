@@ -151,6 +151,10 @@ rejects explicit root or privilege-escalation settings covered by the
 unless you explicitly opt out. Changing `readOnlyRootFilesystem` does not remove
 the need for the `/tmp` and state directory `emptyDir` mounts.
 
+The default single-instance pod no longer mounts the Kubernetes API token. See the
+[chart's ServiceAccount settings](https://github.com/rknightion/sf2loki/tree/main/deploy/helm#kubernetes-api-token)
+for the Lease and raw-config defaults, the override and the distinction from cloud workload identity.
+
 `networkPolicy.enabled` (default `false`) renders a default-deny
 ingress+egress policy that permits DNS, the health port, and the sf2loki
 egress set (Salesforce REST/SOAP, Pub/Sub gRPC, Loki, OTLP, the state store,
@@ -167,6 +171,10 @@ and the Kubernetes API when `ha.enabled`).
     CNI network-policy feature (or Calico) enabled, or these rules are a no-op.
 
 ## Upgrades & uninstall
+
+**Breaking change in 2.0.0:** the Helm chart no longer mounts a Kubernetes API token on a
+default install. Before upgrading, set `serviceAccount.automount: true` if an extra container
+or another custom integration relies on the previously implicit token mount.
 
 ```bash
 helm upgrade sf2loki oci://ghcr.io/rknightion/charts/sf2loki \

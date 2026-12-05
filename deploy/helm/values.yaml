@@ -46,6 +46,10 @@ serviceAccount:
   # to default. With create: false and ha.enabled: true, name an existing,
   # dedicated ServiceAccount in the release namespace.
   name: ""
+  # null derives the Kubernetes API token mount: enabled for ha.enabled, a k8s_lease
+  # coordinator, or a non-empty configOverride whose coordinator is unknown to Helm.
+  # Set true for a sidecar that needs the token. Set false only if no container needs it.
+  automount: null
   # Annotations — e.g. an IRSA role-arn (EKS) or iam.gke.io/gcp-service-account (GKE)
   # so the pod can reach an S3/GCS state store via workload identity.
   annotations: {}
