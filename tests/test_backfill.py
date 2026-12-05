@@ -10,10 +10,13 @@ seam to substitute fakes for.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -28,6 +31,8 @@ from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.config import Config
 from sf2loki.salesforce.eventlogfile_client import EventLogFileMeta
 from sf2loki.sinks.loki import sink as sink_module
+from sf2loki.state.gcs_store import GcsCheckpointStore
+from sf2loki.state.s3_store import S3CheckpointStore
 
 # ---------------------------------------------------------------------------
 # Fixtures & constants
@@ -988,20 +993,23 @@ async def test_multi_org_checkpoint_keys_are_isolated(tmp_path, private_key_pem:
     assert "backfill:org=orgB:Daily:Login" in saved
 
 
+@pytest.mark.parametrize("stem", ["state", "custom.state"])
 @respx.mock
-async def test_first_org_resumes_from_legacy_unprefixed_key(tmp_path, private_key_pem: str) -> None:
+async def test_first_org_resumes_from_legacy_unprefixed_key(
+    tmp_path: Path, private_key_pem: str, stem: str
+) -> None:
     """The first configured org falls back to a pre-existing UNPREFIXED legacy
     checkpoint key on a load miss for its prefixed key (mirrors the transparent
     migration in state/org_view.py), so a deployment upgraded from single-org to
     multi-org resumes without re-downloading already-processed files. The next
     commit migrates forward by writing the prefixed key."""
-    backfill_state_path = tmp_path / "state-backfill.json"
+    backfill_state_path = tmp_path / f"{stem}-backfill.json"
     older = _file("older", "Login", _created(2))
     newer = _file("newer", "Login", _created(1))
     legacy_watermark = json.dumps({"last_created": older.created_date, "done_ids": ["older"]})
     backfill_state_path.write_text(json.dumps({"backfill:Daily:Login": legacy_watermark}))
 
-    cfg = _make_cfg(tmp_path, private_key_pem)
+    cfg = _make_cfg(tmp_path, private_key_pem, state={"file": {"path": tmp_path / f"{stem}.json"}})
     _mock_token()
     _mock_list_files({"Login": [older, newer]})
     download_calls = _mock_downloads(
@@ -1036,3 +1044,108 @@ async def test_first_org_resumes_from_legacy_unprefixed_key(tmp_path, private_ke
     migrated = json.loads(saved["backfill:org=orgA:Daily:Login"])
     assert migrated["last_created"] == newer.created_date
     assert migrated["done_ids"] == ["newer"]
+
+
+@pytest.mark.parametrize("backend", ["s3", "gcs"])
+@pytest.mark.parametrize("abort", [False, True], ids=["success", "abort"])
+@respx.mock
+async def test_backfill_uses_remote_checkpoint_and_closes_client(
+    tmp_path: Path, private_key_pem: str, monkeypatch: pytest.MonkeyPatch, backend: str, abort: bool
+) -> None:
+    local_dir = tmp_path / "unused-local-state"
+    bucket = "test-bucket"
+    forward_key = "prefix/state.json"
+    backfill_key = f"{forward_key}-backfill"
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        state={
+            "store": backend,
+            "file": {"path": local_dir / "state.json"},
+            "s3": {"bucket": bucket, "key": forward_key},
+            "gcs": {"bucket": bucket, "object_name": forward_key},
+        },
+    )
+    _mock_token()
+    older = _file("older", "Login", _created(2))
+    newer = _file("newer", "Login", _created(1))
+    _mock_list_files({"Login": [older, newer]})
+    downloads = _mock_downloads(
+        {"older": _csv([(_ts(2), "old-row")]), "newer": _csv([(_ts(1), "new-row")])}
+    )
+    push = respx.post(LOKI_URL).mock(return_value=httpx.Response(503 if abort else 204))
+    monkeypatch.setattr(sink_module, "_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(backfill_module, "_MAX_CONSECUTIVE_PUSH_FAILURES", 1)
+
+    # Run the real store, stubbing only optional package discovery and the cloud SDK client.
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args: (
+            object() if name in {"aiobotocore", "gcloud"} else find_spec(name, *args)
+        ),
+    )
+    key = "backfill:Daily:Login"
+    saved = json.dumps(
+        {key: json.dumps({"last_created": older.created_date, "done_ids": [older.id]})}
+    )
+    sdk = AsyncMock()
+    session = AsyncMock()
+    session.__aenter__.return_value = sdk
+    if backend == "s3":
+        monkeypatch.setattr(S3CheckpointStore, "_default_client_factory", lambda _self: session)
+        sdk.get_object.return_value = {
+            "Body": AsyncMock(read=AsyncMock(return_value=saved.encode())),
+            "ETag": "etag-1",
+        }
+        sdk.put_object.return_value = {"ETag": "etag-2"}
+    else:
+        monkeypatch.setattr(GcsCheckpointStore, "_default_client_factory", lambda _self: session)
+        sdk.download_metadata.return_value = {"generation": 1}
+        sdk.download.return_value = saved.encode()
+        sdk.upload.return_value = {"generation": 2}
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert not local_dir.exists()
+    assert code == (1 if abort else 0)
+    assert downloads == {"older": 0, "newer": 1}
+    assert push.call_count == 1
+    session.__aexit__.assert_awaited_once()
+    if backend == "s3":
+        sdk.get_object.assert_awaited_once_with(Bucket=bucket, Key=backfill_key)
+        if abort:
+            sdk.put_object.assert_not_awaited()
+            return
+        sdk.put_object.assert_awaited_once()
+        kwargs = sdk.put_object.await_args.kwargs
+        assert (kwargs["Bucket"], kwargs["Key"], kwargs["IfMatch"]) == (
+            bucket,
+            backfill_key,
+            "etag-1",
+        )
+        written = kwargs["Body"]
+    else:
+        sdk.download_metadata.assert_awaited_once_with(bucket, backfill_key)
+        sdk.download.assert_awaited_once_with(bucket, backfill_key)
+        if abort:
+            sdk.upload.assert_not_awaited()
+            return
+        sdk.upload.assert_awaited_once()
+        args, kwargs = sdk.upload.await_args
+        assert args[:2] == (bucket, backfill_key)
+        assert kwargs["parameters"] == {"ifGenerationMatch": "1"}
+        written = args[2]
+    assert json.loads(json.loads(written)[key]) == {
+        "last_created": newer.created_date,
+        "done_ids": [newer.id],
+    }
