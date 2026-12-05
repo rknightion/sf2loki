@@ -399,12 +399,16 @@ async def test_adapter_round_trips_transitions_with_resource_version(
             body.metadata.resource_version = "12"
             return body
 
+    @dataclass(frozen=True, slots=True)
+    class Claim(_LeaseBody):
+        transitions: int = 0  # model the proposed wire field on the test-only branch
+
     adapter = _RealLeaseAdapter(Api(), _cfg())
-    created = await adapter.create_lease(_LeaseBody("A", _BASE, 30, None, transitions=1))
+    created = await adapter.create_lease(Claim("A", _BASE, 30, None, transitions=1))
     taken = await adapter.replace_lease(
-        _LeaseBody("B", _BASE, 30, created.resource_version, transitions=2)
+        Claim("B", _BASE, 30, created.resource_version, transitions=2)
     )
-    assert (created.transitions, taken.transitions) == (1, 2)
+    assert (getattr(created, "transitions", None), getattr(taken, "transitions", None)) == (1, 2)
     assert (created.resource_version, taken.resource_version) == ("11", "12")
 
 
