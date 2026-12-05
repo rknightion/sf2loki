@@ -17,6 +17,7 @@ import importlib.util
 import json
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
+from importlib import import_module
 from importlib.machinery import ModuleSpec
 from io import StringIO
 from pathlib import Path
@@ -842,12 +843,13 @@ async def test_run_state_show_works_against_gcs_store(
     assert "pubsub:/event/A" in out
 
 
+# Resolve the new entry points at runtime so the baseline test gate reaches pytest.
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["file", "s3", "gcs"])
 async def test_state_migration_batches_and_checks_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
 ) -> None:
-    from sf2loki.statecmd import run_state_export, run_state_import
+    statecmd = import_module("sf2loki.statecmd")
 
     # Replace only the optional SDK boundary, not the configured store factory.
     find_spec = importlib.util.find_spec
@@ -903,28 +905,28 @@ async def test_state_migration_batches_and_checks_target(
     source = _file_config(source_dir)
     cursors = {"pubsub:/event/Test__e": "AAEC", "org=sample:apexlog": '{"ids":[]}'}
     (source_dir / "state.json").write_text(json.dumps({**cursors, "__fence_epoch__": "12"}))
-    assert await run_state_export(source) == 0
+    assert await statecmd.run_state_export(source) == 0
     dumped = capsys.readouterr()
     assert json.loads(dumped.out) == cursors
     assert dumped.err == ""
 
-    assert await run_state_import(config, stream=StringIO(dumped.out), if_empty=True) == 0
+    assert await statecmd.run_state_import(config, stream=StringIO(dumped.out), if_empty=True) == 0
     assert capsys.readouterr().out == "sf2loki: imported 2 checkpoint(s)\n"
     assert write_count() == 1
 
     update = json.dumps({"pubsub:/event/Test__e": "BAUG", "eventlog_objects:LoginEvent": "marker"})
-    assert await run_state_import(config, stream=StringIO(update), if_empty=True) == 1
+    assert await statecmd.run_state_import(config, stream=StringIO(update), if_empty=True) == 1
     refused = capsys.readouterr()
     assert refused.out == ""
     assert "2 checkpoint(s)" in refused.err
     assert write_count() == 1
-    assert await run_state_export(config) == 0
+    assert await statecmd.run_state_export(config) == 0
     assert json.loads(capsys.readouterr().out) == cursors
 
-    assert await run_state_import(config, stream=StringIO(update)) == 0
+    assert await statecmd.run_state_import(config, stream=StringIO(update)) == 0
     assert capsys.readouterr().out == "sf2loki: imported 2 checkpoint(s)\n"
     assert write_count() == 2
-    assert await run_state_export(config) == 0
+    assert await statecmd.run_state_export(config) == 0
     assert json.loads(capsys.readouterr().out) == {**cursors, **json.loads(update)}
 
 
@@ -947,7 +949,7 @@ async def test_state_migration_rejects_invalid_import_before_opening_file(
     payload: str,
     diagnostic: str,
 ) -> None:
-    from sf2loki import statecmd
+    statecmd = import_module("sf2loki.statecmd")
 
     config = _file_config(tmp_path)
     path = tmp_path / "state.json"
@@ -970,11 +972,11 @@ async def test_state_migration_rejects_invalid_import_before_opening_file(
 async def test_state_migration_bad_config_does_not_print_config_data(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from sf2loki.statecmd import run_state_export
+    statecmd = import_module("sf2loki.statecmd")
 
     config = tmp_path / "config.yaml"
     config.write_text("secret: [config-data-not-for-output\n")
-    assert await run_state_export(config) == 2
+    assert await statecmd.run_state_export(config) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "cannot load configuration" in captured.err
@@ -986,7 +988,7 @@ async def test_state_migration_bad_config_does_not_print_config_data(
 async def test_state_migration_if_empty_cannot_overwrite_racing_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
 ) -> None:
-    from sf2loki import statecmd
+    statecmd = import_module("sf2loki.statecmd")
 
     if kind == "s3":
         s3 = _FakeS3Backend()
@@ -1018,7 +1020,7 @@ async def test_state_migration_if_empty_cannot_overwrite_racing_writer(
 async def test_state_migration_refuses_locked_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from sf2loki.statecmd import run_state_export, run_state_import
+    statecmd = import_module("sf2loki.statecmd")
 
     config = _file_config(tmp_path)
     path = tmp_path / "state.json"
@@ -1026,8 +1028,11 @@ async def test_state_migration_refuses_locked_file(
     try:
         await daemon.commit("cursor", "original")
         before = path.read_bytes()
-        assert await run_state_export(config) == 1
-        assert await run_state_import(config, stream=StringIO('{"cursor":"replacement"}')) == 1
+        assert await statecmd.run_state_export(config) == 1
+        assert (
+            await statecmd.run_state_import(config, stream=StringIO('{"cursor":"replacement"}'))
+            == 1
+        )
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "--force" in captured.err
@@ -1037,18 +1042,34 @@ async def test_state_migration_refuses_locked_file(
 
 
 @pytest.mark.asyncio
-async def test_state_migration_refuses_store_without_atomic_batch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("fail", [False, True], ids=["complete", "partial"])
+async def test_state_migration_falls_back_to_per_key_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fail: bool
 ) -> None:
-    from sf2loki import statecmd
+    statecmd = import_module("sf2loki.statecmd")
+
+    accepted: dict[str, str] = {}
 
     class SingleKeyStore:
         async def commit(self, key: str, value: str) -> None:
-            pytest.fail("Atomic import must not write individual keys")
+            if fail and key == "second":
+                raise OSError("synthetic private store diagnostic")
+            accepted[key] = value
 
     monkeypatch.setattr(statecmd, "build_store", lambda *_args, **_kwargs: SingleKeyStore())
     config = _file_config(tmp_path)
-    assert await statecmd.run_state_import(config, stream=StringIO('{"key":"cursor"}')) == 1
+    doc = {"first": "cursor-one", "second": "cursor-two"}
+    result = await statecmd.run_state_import(config, stream=StringIO(json.dumps(doc)))
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "does not support atomic import" in captured.err
+
+    if fail:
+        assert result == 1
+        assert accepted == {"first": "cursor-one"}
+        assert captured.out == ""
+        assert "1 of 2" in captured.err
+        assert "synthetic private" not in captured.err
+    else:
+        assert result == 0
+        assert accepted == doc
+        assert "imported 2" in captured.out
+        assert captured.err == ""
