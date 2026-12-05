@@ -28,6 +28,7 @@ from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.config import Config
 from sf2loki.salesforce.eventlogfile_client import EventLogFileMeta
 from sf2loki.sinks.loki import sink as sink_module
+from sf2loki.state.file_store import FileCheckpointStore
 
 # ---------------------------------------------------------------------------
 # Fixtures & constants
@@ -488,6 +489,67 @@ async def test_resume_skips_already_done_files_and_uses_separate_state_file(
     assert saved["done_ids"] == ["newer"]
 
 
+@pytest.mark.parametrize(
+    ("raw", "query_since", "rows"),
+    [
+        ("{not json", "2026-06-01T00:00:00.000Z", ["older", "newer"]),
+        (
+            '{"last_created": "invalid-watermark-marker", "done_ids": ["older"]}',
+            "2026-06-01T00:00:00.000Z",
+            ["older", "newer"],
+        ),
+        ("2026-06-14T00:00:00Z", "2026-06-14T00:00:00.000Z", ["newer"]),
+    ],
+    ids=["invalid-json", "invalid-watermark", "bare-timestamp"],
+)
+@respx.mock
+async def test_backfill_guards_stored_checkpoint(
+    tmp_path,
+    private_key_pem: str,
+    capsys: pytest.CaptureFixture[str],
+    raw: str,
+    query_since: str,
+    rows: list[str],
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    state_path = tmp_path / "state-backfill.json"
+    store = FileCheckpointStore(state_path)
+    key = "backfill:Daily:Login"
+    await store.commit(key, raw)
+    store.close()
+    _mock_token()
+    older = _file("older", "Login", _created(2))
+    newer = _file("newer", "Login", _created(1))
+    queries = _mock_list_files({"Login": [older, newer]})
+    _mock_downloads({"older": _csv([(_ts(2), "older")]), "newer": _csv([(_ts(1), "newer")])})
+    push = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert code == 0
+    (query,) = queries
+    assert f"CreatedDate >= {query_since} " in query.url.params["q"]
+    assert [_row_label(str(entry[1])) for entry in _all_values(_decode_pushes(push))] == rows
+    saved = await FileCheckpointStore(state_path).load(key)
+    assert saved is not None
+    assert json.loads(saved) == {"last_created": newer.created_date, "done_ids": [newer.id]}
+    warning = capsys.readouterr().err
+    if len(rows) == 2:
+        assert key in warning and "--since" in warning
+    else:
+        assert key not in warning
+    assert raw not in warning
+    assert "invalid-watermark-marker" not in warning
+
+
 @respx.mock
 async def test_resume_reprocesses_new_file_at_same_created_date_boundary(
     tmp_path, private_key_pem: str
@@ -750,12 +812,14 @@ async def test_retryable_error_then_success(
     assert route.call_count == 2
 
 
+@pytest.mark.parametrize("raw", [None, "{not json"], ids=["no-checkpoint", "poison-checkpoint"])
 @respx.mock
 async def test_exit_code_1_after_exhausting_consecutive_push_failures(
     tmp_path,
     private_key_pem: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    raw: str | None,
 ) -> None:
     monkeypatch.setattr(sink_module, "_MAX_ATTEMPTS", 1)
     monkeypatch.setattr(sink_module, "_WAIT_MIN", 0.0)
@@ -765,6 +829,12 @@ async def test_exit_code_1_after_exhausting_consecutive_push_failures(
     monkeypatch.setattr(backfill_module, "_MAX_CONSECUTIVE_PUSH_FAILURES", 2)
 
     cfg = _make_cfg(tmp_path, private_key_pem)
+    state_path = tmp_path / "state-backfill.json"
+    key = "backfill:Daily:Login"
+    if raw is not None:
+        store = FileCheckpointStore(state_path)
+        await store.commit(key, raw)
+        store.close()
     _mock_token()
     f1 = _file("f1", "Login", _created(1))
     _mock_list_files({"Login": [f1]})
@@ -784,6 +854,7 @@ async def test_exit_code_1_after_exhausting_consecutive_push_failures(
     assert code == 1
     err = capsys.readouterr().err
     assert "aborting after 2 consecutive Loki push failures" in err
+    assert await FileCheckpointStore(state_path).load(key) == raw
 
 
 # ---------------------------------------------------------------------------

@@ -115,6 +115,29 @@ gen-check:
 [script('bash')]
 helm-render-guard:
     set -euo pipefail
+    # Check each security-context diagnostic without emitting the rendered manifests.
+    opt_out=unsafeAllowPrivilegedSecurityContext
+    failed=0
+    for override in securityContext.privileged=true securityContext.allowPrivilegeEscalation=true \
+        podSecurityContext.runAsNonRoot=false podSecurityContext.runAsUser=0; do
+        if diagnostic=$(helm template sf2loki deploy/helm --set "$override" 2>&1 >/dev/null); then
+            echo "security-context render guard did not reject $override" >&2
+            failed=1
+        elif [[ "$diagnostic" != *"$override"*"$opt_out=true"* ]]; then
+            printf 'Expected the security-context diagnostic for %s, got:\n%s\n' "$override" "$diagnostic" >&2
+            failed=1
+        else
+            grep -F "$override" <<< "$diagnostic"
+            helm template sf2loki deploy/helm --set "$override" --set "$opt_out=true" >/dev/null
+        fi
+    done
+    (( failed == 0 ))
+
+    helm template sf2loki deploy/helm --set securityContext.readOnlyRootFilesystem=false >/dev/null
+    helm template sf2loki deploy/helm --set podSecurityContext.runAsUser=10002 \
+        --set 'securityContext.capabilities.add={NET_BIND_SERVICE}' >/dev/null
+    echo "security-context render checks passed"
+
     if helm template sf2loki deploy/helm --set replicaCount=2 >/dev/null 2>&1; then
         echo "render guard did not fire: replicaCount>1 without ha.enabled must fail" >&2
         exit 1
