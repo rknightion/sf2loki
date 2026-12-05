@@ -36,6 +36,7 @@ LOGIN_URL = "https://myorg.my.salesforce.com"
 TOKEN_URL = f"{LOGIN_URL}/services/oauth2/token"
 API_VERSION = "60.0"
 DESCRIBE_URL = f"{INSTANCE_URL}/services/data/v{API_VERSION}/sobjects/EventLogFile/describe"
+GLOBAL_DESCRIBE_URL = f"{INSTANCE_URL}/services/data/v{API_VERSION}/sobjects/"
 QUERY_URL = f"{INSTANCE_URL}/services/data/v{API_VERSION}/query"
 LIMITS_URL = f"{INSTANCE_URL}/services/data/v{API_VERSION}/limits"
 LOKI_PUSH_URL = "http://loki.example/loki/api/v1/push"
@@ -410,6 +411,7 @@ async def test_pubsub_wildcard_warns_without_probing(
     _mock_describe_ok()
     _mock_limits_ok()
     _mock_loki_ok()
+    respx.get(GLOBAL_DESCRIBE_URL).mock(return_value=httpx.Response(200, json={"sobjects": []}))
     cfg = base_config(
         sources={
             "pubsub": {"enabled": True, "topics": ["*"]},
@@ -425,6 +427,69 @@ async def test_pubsub_wildcard_warns_without_probing(
     assert rc == 0
     assert "WARN" in line
     assert "wildcard" in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("describe_status", [200, 503])
+@respx.mock(assert_all_called=False)
+async def test_pubsub_wildcard_reports_event_store_twins_filtered_by_globs(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    respx_mock: respx.MockRouter,
+    describe_status: int,
+) -> None:
+    respx_mock.post(TOKEN_URL).mock(
+        return_value=httpx.Response(200, json={"access_token": "tok", "instance_url": INSTANCE_URL})
+    )
+    respx_mock.get(DESCRIBE_URL).mock(
+        return_value=httpx.Response(200, json={"name": "EventLogFile"})
+    )
+    respx_mock.get(LIMITS_URL).mock(return_value=httpx.Response(200, json=_SAMPLE_LIMITS))
+    respx_mock.post(LOKI_PUSH_URL).mock(return_value=httpx.Response(204))
+    names = [
+        "SessionHijackingEventStore",
+        "SessionHijackingEvent",
+        "ApiAnomalyEventStore",
+        "ApiAnomalyEvent",
+        "FileEventStore",
+        "FileEvent",
+        "IdentityProviderEventStore",
+        "LoginEventStream",
+    ]
+    respx_mock.get(GLOBAL_DESCRIBE_URL).mock(
+        return_value=httpx.Response(
+            describe_status, json={"sobjects": [{"name": n} for n in names]}
+        )
+    )
+    explicit = "/event/GoodEventStream"
+    cfg = base_config(
+        sources={
+            "pubsub": {
+                "enabled": True,
+                "topics": ["*", explicit],
+                "include": [explicit, "/event/Api*", "/event/File*"],
+                "exclude": ["*/ApiAnomalyEvent"],
+            },
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg), json_output=True)
+    rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["checks"]}
+
+    assert rc == 0
+    assert {name for name in rows if name.startswith("pubsub")} == {"pubsub", f"pubsub:{explicit}"}
+    assert rows[f"pubsub:{explicit}"]["status"] == "PASS"
+    assert rows["pubsub"]["status"] == "WARN"
+    assert "per-topic reachability not probed" in rows["pubsub"]["detail"]
+    expected_note = (
+        "EventStore twins excluded by include/exclude: "
+        "ApiAnomalyEventStore, SessionHijackingEventStore"
+        if describe_status == 200
+        else "describeGlobal discovery failed (HTTP 503)"
+    )
+    assert rows["pubsub"]["detail"].endswith(expected_note)
 
 
 @pytest.mark.asyncio
