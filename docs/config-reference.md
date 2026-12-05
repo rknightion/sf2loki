@@ -232,9 +232,11 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `type` | `Literal['noop', 'file_lease', 'k8s_lease']` | noop | no | noop (single instance) \| file_lease (active-passive via a shared lease file) \| k8s_lease (active-passive via a Kubernetes Lease; needs the sf2loki[k8s] extra). |
+| `type` | `Literal['noop', 'file_lease', 'k8s_lease', 's3_lease', 'gcs_lease']` | noop | no | noop (single instance) \| file_lease (shared lease file) \| k8s_lease (Kubernetes Lease; needs sf2loki[k8s]) \| s3_lease (S3 object; needs sf2loki[s3]) \| gcs_lease (GCS object; needs sf2loki[gcs]). |
 | `file_lease` | `FileLeaseConfig` |  | no | File-lease coordinator settings. |
 | `k8s_lease` | `K8sLeaseConfig` |  | no | Kubernetes-Lease coordinator settings. |
+| `s3_lease` | `S3LeaseConfig` |  | no | S3 object-lease coordinator settings. |
+| `gcs_lease` | `GcsLeaseConfig` |  | no | GCS object-lease coordinator settings. |
 
 ## FileLeaseConfig
 
@@ -255,6 +257,29 @@
 | `lease_duration` | `Duration` | 30s | no | Lease lifetime: a standby takes over once the lease is this stale. Failover time is bounded by this. |
 | `renew_interval` | `Duration` | 10s | no | How often the leader renews the Lease (must be < lease_duration/2). |
 | `kubeconfig` | `Path` | null | no | Path to a kubeconfig for out-of-cluster dev; omit to use in-cluster config. |
+
+## S3LeaseConfig
+
+| Field | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `bucket` | `str` | "" | no | Lease bucket; required when selected. |
+| `ttl` | `Duration` | 30s | no | How long a standby must observe an unchanged lease before takeover. |
+| `renew_interval` | `Duration` | 5s | no | Renewal and polling interval; positive and less than half the ttl. |
+| `holder_id` | `str` | "" | no | Diagnostic holder identity; omit to use hostname-pid. |
+| `key` | `str` | sf2loki/leader.lease | no | Lease key shared by all replicas, distinct from the checkpoint key. |
+| `region` | `str` | null | no | AWS region; omit for the default. |
+| `endpoint_url` | `str` | null | no | Custom S3 endpoint; it must enforce conditional PUTs and strong consistency. |
+
+## GcsLeaseConfig
+
+| Field | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `bucket` | `str` | "" | no | Lease bucket; required when selected. |
+| `ttl` | `Duration` | 30s | no | How long a standby must observe an unchanged lease before takeover. |
+| `renew_interval` | `Duration` | 5s | no | Renewal and polling interval; positive and less than half the ttl. |
+| `holder_id` | `str` | "" | no | Diagnostic holder identity; omit to use hostname-pid. |
+| `object_name` | `str` | sf2loki/leader.lease | no | Lease object shared by all replicas, distinct from the checkpoint object. |
+| `service_file` | `Path` | null | no | Path to a service-account JSON key; omit for Application Default Credentials. |
 
 ## ServiceConfig
 

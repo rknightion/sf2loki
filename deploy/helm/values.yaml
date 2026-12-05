@@ -663,14 +663,8 @@ config:
       container: ""  # Existing container name (required when state.store is azure).
       blob_name: sf2loki/state.json  # Blob name holding the checkpoint document.
       connection_string_file: null  # Path to a mounted connection string; omit to use DefaultAzureCredential.
-  # ``noop`` (default) = single instance, always leader. ``file_lease`` lets
-  # two replicas share a lease file on common storage; ``k8s_lease`` uses a
-  # Kubernetes Lease object instead. Either way the standby takes over within
-  # one ttl/lease_duration when the leader dies, resuming from committed
-  # checkpoints (at-least-once — brief double-ingest during a takeover window
-  # is possible, loss is not).
   coordinate:  # Leadership coordination for active-passive HA.
-    type: noop  # noop (single instance) | file_lease (active-passive via a shared lease file) | k8s_lease (active-passive via a Kubernetes Lease; needs the sf2loki[k8s] extra).
+    type: noop  # noop (single instance) | file_lease (shared lease file) | k8s_lease (Kubernetes Lease; needs sf2loki[k8s]) | s3_lease (S3 object; needs sf2loki[s3]) | gcs_lease (GCS object; needs sf2loki[gcs]).
     # Lease-expiry semantics rather than flock (advisory locks are unreliable
     # over NFS): the leader renews a holder+expiry document via atomic
     # tmp+rename; a standby takes over once the lease has expired. Expiry uses
@@ -693,6 +687,21 @@ config:
       lease_duration: 30s  # Lease lifetime: a standby takes over once the lease is this stale. Failover time is bounded by this.
       renew_interval: 10s  # How often the leader renews the Lease (must be < lease_duration/2).
       kubeconfig: null  # Path to a kubeconfig for out-of-cluster dev; omit to use in-cluster config.
+    s3_lease:  # S3 object-lease coordinator settings.
+      bucket: ""  # Lease bucket; required when selected.
+      ttl: 30s  # How long a standby must observe an unchanged lease before takeover.
+      renew_interval: 5s  # Renewal and polling interval; positive and less than half the ttl.
+      holder_id: ""  # Diagnostic holder identity; omit to use hostname-pid.
+      key: sf2loki/leader.lease  # Lease key shared by all replicas, distinct from the checkpoint key.
+      region: null  # AWS region; omit for the default.
+      endpoint_url: null  # Custom S3 endpoint; it must enforce conditional PUTs and strong consistency.
+    gcs_lease:  # GCS object-lease coordinator settings.
+      bucket: ""  # Lease bucket; required when selected.
+      ttl: 30s  # How long a standby must observe an unchanged lease before takeover.
+      renew_interval: 5s  # Renewal and polling interval; positive and less than half the ttl.
+      holder_id: ""  # Diagnostic holder identity; omit to use hostname-pid.
+      object_name: sf2loki/leader.lease  # Lease object shared by all replicas, distinct from the checkpoint object.
+      service_file: null  # Path to a service-account JSON key; omit for Application Default Credentials.
   service:  # Application-level service settings.
     log_level: info  # Application log level: debug | info | warning | error | critical (case-insensitive).
     log_format: json  # Application log output format.

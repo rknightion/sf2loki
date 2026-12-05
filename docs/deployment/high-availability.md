@@ -2,8 +2,8 @@
 
 sf2loki runs **standalone by default**: a single instance is always the leader and
 streams continuously (`coordinate.type: noop`). For hands-off failover, run two
-replicas in an **active-passive** pair — exactly one replica (the leader) ingests at a
-time, and the other stands by and takes over if the leader dies.
+replicas in an **active-passive** pair - the leader ingests, and the standby takes over
+if the leader dies. In-flight work can overlap during handover; see [Fencing](#fencing).
 
 ## Why single-instance, and why active-passive rather than scale-out
 
@@ -16,8 +16,8 @@ coordinator is arbitrating leadership between two replicas for you.
 
 ## Coordinators
 
-Three `coordinate.type` implementations, selectable in config, with zero changes
-required in sources/sinks/state:
+Choose the coordinator in `coordinate.type` to match the platform. Sources and sinks
+use the same pipeline with every coordinator.
 
 ### `noop` — single instance (default)
 
@@ -81,6 +81,55 @@ coordinate:
   token. Helm enables that mount for `k8s_lease` by default. Do not set
   `serviceAccount.automount: false` for an in-cluster Lease client.
 
+### `s3_lease` - S3 object lease
+
+Use this for stateless platforms such as ECS Fargate. Install `sf2loki[s3]` with
+`uv sync --extra s3` from a source checkout or add the extra to a derived image.
+The runtime uses AWS's credential chain. Give it `s3:GetObject` and `s3:PutObject`
+on the lease key. It also needs `s3:ListBucket` on the bucket to tell a missing key
+from access denied. The runtime does not need `s3:DeleteObject` on the lease.
+
+First creation uses `If-None-Match: *`; renewal and takeover use `If-Match` with
+exactly the lease ETag. A compatible endpoint must enforce both conditions and
+provide strongly consistent reads. Run `doctor` before using a custom endpoint.
+S3 compatibility alone does not guarantee these semantics; this project does not
+claim support for any particular alternative provider.
+
+### `gcs_lease` - Google Cloud Storage object lease
+
+Use this for stateless platforms with GCS. Install `sf2loki[gcs]` with
+`uv sync --extra gcs` from a source checkout or add the extra to a derived image.
+The runtime uses Application Default Credentials unless you provide a key file.
+First creation uses `ifGenerationMatch=0`; updates use the exact generation.
+Give the runtime `storage.objects.get` and `storage.objects.create` on the lease.
+[GCS also requires `storage.objects.delete` to replace an object](https://cloud.google.com/storage/docs/access-control/iam-permissions),
+even though the coordinator never issues a delete. Scope these grants to the lease
+and manage checkpoint and probe permissions separately.
+
+### Operating an object lease
+
+- All replicas must point at the same private, strongly consistent lease object.
+  Keep it separate from the checkpoint and backfill objects, including when
+  endpoints or bucket names are aliases. Do not delete, restore, edit or expire the
+  lease while replicas are running. Retention policies must allow overwrites.
+- A standby must see the same ETag or generation for the incumbent's `ttl` on its
+  own elapsed clock. It ignores the diagnostic `expires_at` timestamp, so wall-clock
+  offsets do not affect takeover. Hosts must still have comparable elapsed clock
+  rates; the leader gives up one renewal interval before its advertised TTL as a
+  margin. Do not suspend replicas on platforms whose elapsed clock stops during
+  suspension. Polling and provider outages can extend failover beyond the TTL.
+- A rejected or unconfirmed renewal ends local leadership. Even if an unacknowledged
+  write actually landed, the replica must win a new claim before doing more work.
+  A transient read error is not proof that the lease is absent. Access denied is
+  fatal rather than an invitation to keep retrying with the same permissions.
+- The `doctor` coordinator row creates a separate random object under
+  `sf2loki/doctor/leases/` in the lease bucket. It checks create-only, reads back the
+  version, updates it and verifies that a stale version is rejected. The probe
+  identity needs read, write and conditional-delete access to this prefix only for
+  this check. Keep the prefix for doctor use, not leases or checkpoints. Use a short
+  lifecycle on the probe prefix to clean up after crashes or lost acknowledgements,
+  including older versions in versioned buckets. Never apply that rule to the lease.
+
 ## Shared state, regardless of coordinator
 
 Both replicas run the same config, and **the checkpoint state store must also be
@@ -92,6 +141,10 @@ shared** so the standby resumes exactly where the leader left off:
   `state.store: file`, all replicas must mount the same writable checkpoint file. A
   pod-local volume such as `emptyDir` does not work for failover. `sf2loki doctor`
   names this pairing but cannot verify that replicas share the mount.
+- `s3_lease` or `gcs_lease` - use shared `state.store: s3` or `gcs`, with the same
+  checkpoint object on every replica and a different object for the lease. No
+  mounted volume or Kubernetes API is required. See the
+  [Fargate config example](https://github.com/rknightion/sf2loki/blob/main/README.md#stateless-ha-object-lease).
 
 See [State & Checkpoints](state.md) for backend detail and
 [migration steps](state.md#migrating-state-backends) when moving to a shared store.
@@ -101,25 +154,26 @@ all replicas offline before using `sf2loki state`.
 
 ## Fencing
 
-A stale leader — one that lost the lease mid-commit (e.g. a GC pause) — must not be
-allowed to advance checkpoints and race the new leader. Each coordinator wires its
-fence check into the state store via an optional `set_fence(...)` hook: a commit is
-rejected with `StateFenceError` if the writer is no longer holding the lease at commit
-time. This is not data loss — the batch already landed in Loki, so the cost is at most
-a bounded re-ingest after the new leader resumes. Semantics throughout are
-**at-least-once**: expect duplicate log lines around a takeover (Loki's per-stream
-reject window dedupes exact duplicates), never gaps.
+The state store checks local leadership before admitting a new commit and raises
+`StateFenceError` if the local lease is no longer valid. With file checkpoints, the
+file and Kubernetes coordinators also record an election epoch. The file store
+rejects an epoch older than the one already committed. Kubernetes stores the lease
+side of this counter in `spec.leaseTransitions`.
 
-Both lease coordinators advance an epoch on each successful election. For
-`k8s_lease` it is recorded in `spec.leaseTransitions`; renewals never advance it.
-At commit time, the file checkpoint store reads the checkpoint document from disk
-and rejects a writer whose epoch is older than the one already committed. This
-catches a stale leader before its next lease check. This check is not a distributed
-compare-and-swap; object stores use ETag or generation preconditions instead.
+For object leases, the epoch is diagnostic only. The lease and checkpoint are
+separate objects; changing the lease does not change the checkpoint's version.
+An old leader's checkpoint write admitted before takeover cannot overwrite a
+checkpoint whose ETag or generation has since changed. If that version is still
+unchanged, the admitted write can succeed even after takeover. The batch was
+already pushed before checkpoint admission. An in-flight or draining Loki push can
+also finish during takeover. These operations do not check the lease atomically.
+This is **at-least-once**, not exactly-once: allow for overlapping work and replay
+around a takeover. The checkpoint precondition limits which in-flight writes can
+land; it is not a time or event-count bound on duplicates.
 
-A fenced commit moves the replica to standby without exiting. The leader gauge drops
-to `0` and `/readyz` reports `503 standby`, even if the coordinator has not yet seen
-the loss. `/healthz` stays live. Work resumes from fresh checkpoints only when the
+A locally fenced commit moves the replica to standby without exiting. The leader
+gauge drops to `0` and `/readyz` reports `503 standby`, even if the coordinator has
+not yet seen the loss. `/healthz` stays live. Work resumes from fresh checkpoints only when the
 coordinator confirms a new acquisition.
 
 ### Recovering a file lease or fence epoch
@@ -189,5 +243,5 @@ gap to close yourself if you need it.
 - [Kubernetes](kubernetes.md) — the runnable manifest example for `k8s_lease`.
 - [State & Checkpoints](state.md) — checkpoint backends and inspection/repair.
 - [Configuration reference](../config-reference.md) — `CoordinateConfig` /
-  `FileLeaseConfig` / `K8sLeaseConfig` field details.
+  provider-specific field details.
 - [Architecture](../architecture.md) — the `Coordinator` seam in the broader design.

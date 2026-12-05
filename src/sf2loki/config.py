@@ -1279,23 +1279,70 @@ class K8sLeaseConfig(StrictModel):
         return self
 
 
+# Doctor objects must be separate from every live object named in the same config.
+LEASE_PROBE_PREFIX = "sf2loki/doctor/leases/"
+STATE_PROBE_SUFFIX = ".sf2loki-doctor-probe"
+
+
+class _ObjectLeaseConfig(StrictModel):
+    bucket: str = Field(default="", description="Lease bucket; required when selected.")
+    ttl: Duration = Field(
+        default=timedelta(seconds=30),
+        description="How long a standby must observe an unchanged lease before takeover.",
+    )
+    renew_interval: Duration = Field(
+        default=timedelta(seconds=5),
+        description="Renewal and polling interval; positive and less than half the ttl.",
+    )
+    holder_id: str = Field(
+        default="",
+        max_length=256,
+        description="Diagnostic holder identity; omit to use hostname-pid.",
+    )
+
+    @model_validator(mode="after")
+    def _renew_must_beat_ttl(self) -> _ObjectLeaseConfig:
+        if not timedelta() < self.renew_interval < self.ttl / 2:
+            raise ValueError("renew_interval must be positive and less than half the ttl")
+        return self
+
+
+class S3LeaseConfig(_ObjectLeaseConfig):
+    """Lease on a private S3 object with create-only and ETag-conditional PUTs."""
+
+    key: str = Field(
+        default="sf2loki/leader.lease",
+        description="Lease key shared by all replicas, distinct from the checkpoint key.",
+    )
+    region: str | None = Field(default=None, description="AWS region; omit for the default.")
+    endpoint_url: str | None = Field(
+        default=None,
+        description="Custom S3 endpoint; it must enforce conditional PUTs and strong consistency.",
+    )
+
+
+class GcsLeaseConfig(_ObjectLeaseConfig):
+    """Lease on a private GCS object with generation-conditional writes."""
+
+    object_name: str = Field(
+        default="sf2loki/leader.lease",
+        description="Lease object shared by all replicas, distinct from the checkpoint object.",
+    )
+    service_file: Path | None = Field(
+        default=None,
+        description="Path to a service-account JSON key; omit for Application Default Credentials.",
+    )
+
+
 class CoordinateConfig(StrictModel):
-    """Leadership coordination for active-passive HA.
+    """Leadership coordination for active-passive HA; noop is single-instance."""
 
-    ``noop`` (default) = single instance, always leader. ``file_lease`` lets
-    two replicas share a lease file on common storage; ``k8s_lease`` uses a
-    Kubernetes Lease object instead. Either way the standby takes over within
-    one ttl/lease_duration when the leader dies, resuming from committed
-    checkpoints (at-least-once — brief double-ingest during a takeover window is
-    possible, loss is not).
-    """
-
-    type: Literal["noop", "file_lease", "k8s_lease"] = Field(
+    type: Literal["noop", "file_lease", "k8s_lease", "s3_lease", "gcs_lease"] = Field(
         default="noop",
         description=(
-            "noop (single instance) | file_lease (active-passive via a shared "
-            "lease file) | k8s_lease (active-passive via a Kubernetes Lease; needs "
-            "the sf2loki[k8s] extra)."
+            "noop (single instance) | file_lease (shared lease file) | "
+            "k8s_lease (Kubernetes Lease; needs sf2loki[k8s]) | "
+            "s3_lease (S3 object; needs sf2loki[s3]) | gcs_lease (GCS object; needs sf2loki[gcs])."
         ),
     )
     file_lease: FileLeaseConfig = Field(
@@ -1304,6 +1351,28 @@ class CoordinateConfig(StrictModel):
     k8s_lease: K8sLeaseConfig = Field(
         default_factory=K8sLeaseConfig, description="Kubernetes-Lease coordinator settings."
     )
+    s3_lease: S3LeaseConfig = Field(
+        default_factory=S3LeaseConfig, description="S3 object-lease coordinator settings."
+    )
+    gcs_lease: GcsLeaseConfig = Field(
+        default_factory=GcsLeaseConfig, description="GCS object-lease coordinator settings."
+    )
+
+    @model_validator(mode="after")
+    def _require_lease_location(self) -> CoordinateConfig:
+        if self.type == "s3_lease":
+            bucket, name, field = self.s3_lease.bucket, self.s3_lease.key, "key"
+        elif self.type == "gcs_lease":
+            bucket, name, field = self.gcs_lease.bucket, self.gcs_lease.object_name, "object_name"
+        else:
+            return self
+        if not bucket.strip():
+            raise ValueError(f"coordinate.{self.type}.bucket is empty")
+        if not name.strip():
+            raise ValueError(f"coordinate.{self.type}.{field} is empty")
+        if name.startswith(LEASE_PROBE_PREFIX) or name.endswith(STATE_PROBE_SUFFIX):
+            raise ValueError(f"coordinate.{self.type}.{field} uses a reserved doctor probe name")
+        return self
 
 
 class TelemetryConfig(StrictModel):
@@ -1576,6 +1645,36 @@ class Config(BaseSettings):
                     "from orgs[].salesforce.org_id if set, otherwise from Salesforce userinfo "
                     "using that org's token."
                 ) from exc
+        return self
+
+    @model_validator(mode="after")
+    def _validate_object_lease_topology(self) -> Config:
+        coord = self.coordinate
+        if coord.type == "s3_lease":
+            lease = coord.s3_lease.bucket, coord.s3_lease.key
+        elif coord.type == "gcs_lease":
+            lease = coord.gcs_lease.bucket, coord.gcs_lease.object_name
+        else:
+            return self
+        if self.state.store == "s3":
+            checkpoint = self.state.s3.bucket, self.state.s3.key
+        elif self.state.store == "gcs":
+            checkpoint = self.state.gcs.bucket, self.state.gcs.object_name
+        else:
+            raise ValueError(f"coordinate.type={coord.type} requires shared state.store: s3 or gcs")
+        if not all(part.strip() for part in checkpoint):
+            raise ValueError("object leases require a non-blank checkpoint bucket and object name")
+        if checkpoint[1].startswith(LEASE_PROBE_PREFIX):
+            raise ValueError(
+                "the checkpoint object uses the reserved coordinator doctor probe prefix"
+            )
+        # Endpoint and credential strings do not prove that two names refer to different
+        # objects (for example, an alias or an interoperability endpoint).
+        if checkpoint == lease:
+            raise ValueError("the lease and checkpoint must use separate bucket/object pairs")
+        # Backfill derives its own object from the configured checkpoint key.
+        if lease == (checkpoint[0], f"{checkpoint[1]}-backfill"):
+            raise ValueError("the lease must not use the backfill checkpoint object")
         return self
 
     def resolved_orgs(self) -> list[OrgConfig]:

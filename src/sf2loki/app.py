@@ -990,34 +990,23 @@ class App:
     @classmethod
     def build(cls, cfg: Config) -> App:
         """Composition root — construct every wired-up implementation (no network)."""
+        coord_type = cfg.coordinate.type
+        if coord_type in {"s3_lease", "gcs_lease"}:
+            extra, module = (
+                ("s3", "aiobotocore") if coord_type == "s3_lease" else ("gcs", "gcloud.aio.storage")
+            )
+            try:
+                available = importlib.util.find_spec(module) is not None
+            except ModuleNotFoundError:
+                available = False  # A parent namespace of the GCS SDK is missing.
+            if not available:
+                raise ConfigError(
+                    f"coordinate.type is '{coord_type}' but its dependencies are not installed; "
+                    f"install the extra: uv sync --extra {extra} or pip install 'sf2loki[{extra}]'"
+                )
+
         resolved = cfg.resolved_orgs()
         _check_org_wildcard_overlap(resolved)
-        configure_logging(cfg.service.log_level, cfg.service.log_format)
-        telemetry = cfg.service.telemetry
-        trace_endpoint = telemetry.resolved_traces_endpoint()
-        headers = telemetry_headers(telemetry, cfg.sink.loki)
-        metrics = Metrics(telemetry=telemetry, otlp_headers=headers)
-        # The composition can be built just to validate config. Only run() owns
-        # a trace exporter; a failed build or doctor check starts no trace worker.
-        tracing = Tracing()
-        start_tracing = (
-            partial(
-                tracing.start,
-                endpoint=trace_endpoint,
-                headers=headers,
-                sample_ratio=telemetry.trace_sample_ratio,
-                resource_attributes=telemetry.resource_attributes,
-            )
-            if trace_endpoint
-            else None
-        )
-        health = Health()
-
-        sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-
-        loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-        sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics, tracing=tracing)
-
         # A real coordinator (not noop) is the exclusivity mechanism, so the file
         # store must NOT also take its process-lifetime sidecar flock: under a
         # file-lease HA pair sharing the state volume the flock either crash-loops
@@ -1027,8 +1016,8 @@ class App:
 
         # Leadership coordinator: noop (standalone, always leader) or a real
         # active-passive coordinator. The fence is wired into the state store
-        # ONLY for a real coordinator, so a stale leader cannot commit
-        # checkpoints; standalone deployments stay entirely unfenced.
+        # ONLY for a real coordinator, to refuse new commits on local lease
+        # loss. Object stores separately check their version on write.
         coordinator: Coordinator
         fence: Callable[[], None] | None = None
         epoch_source: Callable[[], int | None] | None = None
@@ -1069,15 +1058,51 @@ class App:
             coordinator = k8s_lease
             fence = k8s_lease.check_fence
             epoch_source = lambda: k8s_lease.epoch  # noqa: E731
+        elif coord_type == "s3_lease":
+            from sf2loki.coordinate.s3_lease import S3LeaseCoordinator
+
+            s3_lease = S3LeaseCoordinator(cfg.coordinate.s3_lease)
+            coordinator, fence = s3_lease, s3_lease.check_fence
+        elif coord_type == "gcs_lease":
+            from sf2loki.coordinate.gcs_lease import GcsLeaseCoordinator
+
+            gcs_lease = GcsLeaseCoordinator(cfg.coordinate.gcs_lease)
+            coordinator, fence = gcs_lease, gcs_lease.check_fence
         else:
             coordinator = NoopCoordinator()
         set_fence = getattr(state, "set_fence", None)
         if set_fence is not None and fence is not None:
             set_fence(fence)
-        set_epoch = getattr(state, "set_epoch", None)
-        if set_epoch is not None and epoch_source is not None:
-            set_epoch(epoch_source)
+        if epoch_source is not None:
+            set_epoch = getattr(state, "set_epoch", None)
+            if set_epoch is not None:
+                set_epoch(epoch_source)
 
+        # Validate both optional backends before opening any shared clients.
+        configure_logging(cfg.service.log_level, cfg.service.log_format)
+        telemetry = cfg.service.telemetry
+        trace_endpoint = telemetry.resolved_traces_endpoint()
+        headers = telemetry_headers(telemetry, cfg.sink.loki)
+        metrics = Metrics(telemetry=telemetry, otlp_headers=headers)
+        # The composition can be built just to validate config. Only run() owns
+        # a trace exporter; a failed build or doctor check starts no trace worker.
+        tracing = Tracing()
+        start_tracing = (
+            partial(
+                tracing.start,
+                endpoint=trace_endpoint,
+                headers=headers,
+                sample_ratio=telemetry.trace_sample_ratio,
+                resource_attributes=telemetry.resource_attributes,
+            )
+            if trace_endpoint
+            else None
+        )
+        health = Health()
+
+        sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+        loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+        sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics, tracing=tracing)
         sm_fields = cfg.sink.loki.structured_metadata_fields
 
         # One TokenProvider + client set + source set per org. Single-org (legacy)
@@ -1375,6 +1400,8 @@ class App:
             # drained so the next acquisition reads the new leader's progress.
             self._pipeline.reset_state()
 
+        if self._cfg.coordinate.type != "noop":
+            _mark_standby()  # A replica may never see on_acquire or on_lose.
         try:
             await self._coordinator.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
         finally:

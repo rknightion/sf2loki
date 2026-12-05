@@ -77,8 +77,8 @@ separately with configs that point directly to the old and new backfill targets.
 
 ## Repairing checkpoints in an HA pair
 
-With `file_lease` or `k8s_lease`, state commands refuse by default, regardless
-of the store backend. An expired or missing lease does not prove that no replica can
+With any [active-passive coordinator](high-availability.md#coordinators), state
+commands refuse by default, regardless of the store backend. An expired or missing lease does not prove that no replica can
 write. Even an object store's conditional writes cannot stop a running leader from
 replacing a successful repair on its next commit.
 
