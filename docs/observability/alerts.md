@@ -29,7 +29,8 @@ dashboards and alerts can read a cheap metric instead of re-scanning logs.
 | `sf2loki-login-failure-spike` | warning | More than 10 failed Salesforce logins in the last 10m | Loki (`grafanacloud-logs`) |
 | `sf2loki-apex-callout-error-rate` | warning | `ApexCallout` error rate above 10% over the last 10m | Loki (`grafanacloud-logs`) |
 | `sf2loki-api-limit-low` | critical | Lowest Salesforce org-limit headroom below 10% (`sf2loki_salesforce_limit_remaining` / `sf2loki_salesforce_limit_max`) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-ingest-lag-high` | warning | p95 ingest lag above 15m (900s), sustained 10m (`sf2loki_ingest_lag_seconds_bucket`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-ingest-lag-high` | warning | Per-source Pub/Sub or ApexLog p95 ingest lag above 15m, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-ingest-lag-high-bulk` | warning | Per-source EventLogFile or Event Log Objects p95 ingest lag above 12h, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-loki-push-failing` | critical | Loki push failure rate above 5% over 5m (`sf2loki_loki_push_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-no-recent-push` | critical | No successful Loki push in the last 10m (`sf2loki_last_push_success_timestamp_seconds`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-leader-anomaly` | critical | Active-leader count `sum(sf2loki_leader)` not exactly 1 — 0 = leaderless gap, 2+ = split-brain (`sf2loki_leader`) | Prometheus/OTLP (`grafanacloud-prom`) |
@@ -40,8 +41,13 @@ documented in [Metrics](metrics.md), via the companion
 [`sf2loki-connector-health.json`](dashboards.md#the-dashboard-suite)
 dashboard.
 
+Bulk-source lag of several hours is normal. The bulk threshold fits Hourly
+EventLogFile delivery. For Daily files, disable the bulk rule or extend the
+[histogram buckets](metrics.md) past 24h and set a threshold above the expected
+delivery delay. Raising the threshold alone does not extend the histogram.
+
 !!! warning "Connector-metric alerts need suffixed names + `add_metric_suffixes`"
-    `sf2loki-api-limit-low`, `sf2loki-ingest-lag-high`, `sf2loki-loki-push-failing`,
+    `sf2loki-api-limit-low`, both ingest-lag alerts, `sf2loki-loki-push-failing`,
     and `sf2loki-no-recent-push` query the OpenTelemetry→Prometheus **suffixed**
     metric names (`sf2loki_loki_push_total`, `sf2loki_ingest_lag_seconds_bucket`, …).
     If you route metrics through your own Collector or Grafana Alloy instead of
@@ -75,7 +81,7 @@ after any change.
 ## When an alert fires
 
 If a checkpoint is the poison record blocking the pipeline queue (a likely
-cause behind `sf2loki-no-recent-push` or `sf2loki-ingest-lag-high`), see
+cause behind `sf2loki-no-recent-push` or either ingest-lag alert), see
 [State & checkpoints](../deployment/state.md) for how to inspect and advance
 it with `sf2loki state`. For active-passive deployments, `sf2loki_leader`
 (see [Metrics](metrics.md)) shows which instance currently holds the lease —

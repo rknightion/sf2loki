@@ -62,7 +62,7 @@ Gauges are queried by their bare name (no suffix) in both cases.
 | `sf2loki_loki_push_duration_seconds` | Histogram | (none) | Duration of Loki push requests in seconds |
 | `sf2loki_loki_bytes_pushed` | Counter | (none) | Total bytes pushed to Loki |
 | `sf2loki_last_push_success_timestamp_seconds` | Gauge | (none) | Unix ts of the last successful Loki push |
-| `sf2loki_ingest_lag_seconds` | Histogram | per event type | `now - event EventDate` (the ingest-lag SLI). Bucket boundaries extend to 24h (`1, 5, 15, 60, 300, 900, 1800, 3600, 7200, 14400, 28800, 86400`) because EventLogFile lag is legitimately 3-6h |
+| `sf2loki_ingest_lag_seconds` | Histogram | `source`, `event_type` | `now - event timestamp` (the ingest-lag SLI). Buckets reach 24h because EventLogFile can arrive hours late. Use the `source` label to keep scheduled delivery separate from realtime lag. |
 | `sf2loki_last_replay_commit_timestamp_seconds` | Gauge | `topic`, `org` (multi-org only) | Unix ts of the last committed replay_id |
 | `sf2loki_pubsub_pending_credits` | Gauge | per topic | Pending Pub/Sub flow-control credits |
 | `sf2loki_pubsub_reconnects` | Counter | per topic | Total Pub/Sub stream reconnects |
