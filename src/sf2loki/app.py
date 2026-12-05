@@ -24,7 +24,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -251,9 +251,9 @@ class Pipeline:
         consumer finishing while producers still run can only mean a consumer
         RAISED (e.g. an ``OSError`` from the checkpoint write) — producers, which
         would otherwise block forever on a full queue, are cancelled and the
-        exception re-raised so the process exits nonzero and restarts. A producer
-        exception is surfaced by ``producers_done`` (gather resolves on the first
-        one), never masked by its lane's consumer returning on the sentinel.
+        exception re-raised so the app can distinguish a fence from a crash. A
+        producer exception is surfaced by ``producers_done`` (gather resolves on
+        the first one), not signalled as source exhaustion.
         """
         if not self._sources:
             return
@@ -283,43 +283,44 @@ class Pipeline:
                 {producers_done, consumers_done}, return_when=asyncio.FIRST_COMPLETED
             )
             if consumers_done.done() and not producers_done.done():
-                # A consumer died mid-stream: crash out instead of hanging.
-                producers_done.cancel()
+                # A consumer failed mid-stream: stop this acquisition instead of hanging.
                 exc = consumers_done.exception()
                 if exc is not None:
-                    log.error("pipeline consumer failed; aborting", error=str(exc))
+                    if not isinstance(exc, StateFenceError):
+                        log.error("pipeline consumer failed; aborting", error=str(exc))
                     raise exc
                 return
             await producers_done
-            # Producers each enqueue a sentinel in their finally; each lane's
-            # consumer returns once it has seen one per producer and flushed.
+            # Each lane's consumer returns once it has seen a sentinel per
+            # producer and flushed the last batch.
             await consumers_done
         finally:
-            producers_done.cancel()
-            consumers_done.cancel()
-            await asyncio.gather(producers_done, consumers_done, return_exceptions=True)
+            # A gather that already raised will not cancel its siblings. Join
+            # the actual workers before returning so none survive a demotion.
+            workers = producer_tasks + consumer_tasks
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, producers_done, consumers_done, return_exceptions=True)
 
     async def _produce(self, source: Source, lane: _LaneState, stop: asyncio.Event) -> None:
-        try:
-            async for entry in source.events(self._state, stop):
-                if not entry.checkpoint_only:
-                    if self._static_labels:
-                        entry.labels = {**entry.labels, **self._static_labels}
-                    event_type = entry.labels.get("event_type", "unknown")
-                    self._metrics.events_ingested.labels(
-                        source=source.name, event_type=event_type
-                    ).inc()
-                    lag = (datetime.now(UTC) - entry.timestamp).total_seconds()
-                    self._metrics.ingest_lag.labels(event_type=event_type).observe(lag)
-                await self._charge(lane, entry)
-                await lane.queue.put(entry)
-                # Also updated here (not just in the consumer) so the gauge keeps
-                # tracking queue growth while the consumer is stuck in sink retry.
-                self._publish_queue_depth(lane)
-        finally:
-            # Sentinels carry no bytes, so this put can never block on the byte
-            # budget — a cancelled/finished producer always delivers its sentinel.
-            await lane.queue.put(_SENTINEL)
+        async for entry in source.events(self._state, stop):
+            if not entry.checkpoint_only:
+                if self._static_labels:
+                    entry.labels = {**entry.labels, **self._static_labels}
+                event_type = entry.labels.get("event_type", "unknown")
+                self._metrics.events_ingested.labels(
+                    source=source.name, event_type=event_type
+                ).inc()
+                lag = (datetime.now(UTC) - entry.timestamp).total_seconds()
+                self._metrics.ingest_lag.labels(event_type=event_type).observe(lag)
+            await self._charge(lane, entry)
+            await lane.queue.put(entry)
+            # Also updated here (not just in the consumer) so the gauge keeps
+            # tracking queue growth while the consumer is stuck in sink retry.
+            self._publish_queue_depth(lane)
+        # Only exhaustion needs a sentinel. On cancellation/failure there may
+        # be nobody left draining this bounded queue.
+        await lane.queue.put(_SENTINEL)
 
     @staticmethod
     def _entry_cost(item: LogEntry | object) -> int:
@@ -877,6 +878,14 @@ class _StartupInfo:
     limits_enabled: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _Acquisition:
+    """The work owned by one confirmed lease, separate from process shutdown."""
+
+    stop: asyncio.Event
+    task: asyncio.Task[None]
+
+
 class App:
     """The running service: wires implementations and owns process lifecycle."""
 
@@ -1170,55 +1179,75 @@ class App:
         # pipeline-run stop event so the pipeline can be started and torn down
         # per acquisition; the global ``stop`` still shuts everything down.
         crash: list[BaseException] = []
-        current: dict[str, Any] = {}
+        current: _Acquisition | None = None
 
-        def _on_pipeline_done(task: asyncio.Task[None], run_stop: asyncio.Event) -> None:
-            if task.cancelled():
-                return
-            exc = task.exception()
-            if exc is not None:
-                # A real pipeline crash (e.g. a checkpoint write failure): take
-                # the whole process down and exit nonzero so it restarts.
+        def _mark_standby() -> None:
+            self._metrics.leader.set(0)
+            self._health.set_not_ready("standby")
+
+        async def _run_acquisition(run_stop: asyncio.Event) -> None:
+            poller_tasks = [
+                asyncio.create_task(poller.run(run_stop)) for poller in self._limits_pollers
+            ]
+            try:
+                await _drain_with_grace(self._pipeline.run(run_stop), run_stop, grace)
+            except StateFenceError:
+                # The pipeline has stopped, but the coordinator may not know
+                # the lease is lost yet. Demote locally; only the coordinator
+                # can confirm a new lease and start another acquisition.
+                run_stop.set()
+                _mark_standby()
+                self._pipeline.reset_state()
+                log.warning("checkpoint commit fenced - leadership lost; standing by")
+            else:
+                # Only unrequested, clean exhaustion (a finite run) should
+                # stop the process. A deliberate drain leaves it in standby.
+                if not run_stop.is_set():
+                    stop.set()
+            finally:
+                for task in poller_tasks:
+                    task.cancel()
+                if poller_tasks:
+                    await asyncio.gather(*poller_tasks, return_exceptions=True)
+
+        def _on_acquisition_done(task: asyncio.Task[None]) -> None:
+            if not task.cancelled() and (exc := task.exception()) is not None:
+                # A real pipeline crash still exits nonzero after cleanup.
                 crash.append(exc)
-                stop.set()
-                return
-            # Clean completion while we never asked it to stop means the sources
-            # exhausted on their own (a finite run) -> shut down. If run_stop was
-            # set this was a deliberate leadership loss/shutdown -> stay up.
-            if not run_stop.is_set():
                 stop.set()
 
         async def on_acquire() -> None:
+            nonlocal current
             self._metrics.leader.set(1)
             self._health.set_ready()
             log.info("sf2loki ready — streaming to Loki")
             run_stop = asyncio.Event()
-            poller_tasks = [
-                asyncio.create_task(poller.run(run_stop)) for poller in self._limits_pollers
-            ]
-            pipeline_task = asyncio.create_task(self._run_pipeline(run_stop, grace))
-            pipeline_task.add_done_callback(lambda t: _on_pipeline_done(t, run_stop))
-            current["run_stop"] = run_stop
-            current["pipeline_task"] = pipeline_task
-            current["poller_tasks"] = poller_tasks
+            task = asyncio.create_task(_run_acquisition(run_stop))
+            task.add_done_callback(_on_acquisition_done)
+            current = _Acquisition(stop=run_stop, task=task)
+
+        async def _stop_acquisition() -> None:
+            nonlocal current
+            acquisition, current = current, None
+            if acquisition is not None:
+                acquisition.stop.set()
+                # The done callback handles unrelated faults.
+                await asyncio.gather(acquisition.task, return_exceptions=True)
 
         async def on_lose() -> None:
-            self._metrics.leader.set(0)
+            _mark_standby()
             log.info("leadership lost — standing by")
-            await self._stop_acquisition(current)
-            # Invalidate the cached checkpoint document AFTER the pipeline has
-            # drained: another instance may lead before we re-acquire, so the next
-            # acquisition must re-read fresh state rather than serve stale
-            # checkpoints (re-ingest) or crash on the first CAS conflict.
+            await _stop_acquisition()
+            # Invalidate the cached checkpoint document only after workers have
+            # drained so the next acquisition reads the new leader's progress.
             self._pipeline.reset_state()
-            self._health.set_not_ready("standby")
 
         try:
             await self._coordinator.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
         finally:
             # Drain the active acquisition (if any) even when the coordinator
             # returns without an on_lose (e.g. NoopCoordinator on global stop).
-            await self._stop_acquisition(current)
+            await _stop_acquisition()
             self._metrics.leader.set(0)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._shutdown(), timeout=_CLOSE_TIMEOUT)
@@ -1230,19 +1259,6 @@ class App:
         # exits nonzero (and is restarted) rather than exiting 0 on a failure.
         if crash:
             raise crash[0]
-
-    async def _run_pipeline(self, run_stop: asyncio.Event, grace: float) -> None:
-        """Run one leadership acquisition's pipeline until *run_stop* and drained.
-
-        A :class:`StateFenceError` (we were fenced mid-commit because leadership
-        was lost) is absorbed here: it is a leadership transition, not a fatal
-        crash — the coordinator drives the move back to standby. Any other
-        exception propagates so the pipeline-done callback can crash the process.
-        """
-        try:
-            await _drain_with_grace(self._pipeline.run(run_stop), run_stop, grace)
-        except StateFenceError:
-            log.warning("checkpoint commit fenced — leadership lost; standing by")
 
     async def _probe_orgs(self) -> None:
         """Mint each org's startup token; fail fast only if EVERY org fails.
@@ -1283,22 +1299,6 @@ class App:
                 )
         if len(failed) == len(self._orgs):
             raise failed[0][1]
-
-    @staticmethod
-    async def _stop_acquisition(current: dict[str, Any]) -> None:
-        """Stop and drain the current acquisition's pipeline + pollers (idempotent)."""
-        run_stop = current.pop("run_stop", None)
-        pipeline_task = current.pop("pipeline_task", None)
-        poller_tasks = current.pop("poller_tasks", None)
-        if run_stop is not None:
-            run_stop.set()
-        if pipeline_task is not None:
-            # Exceptions are captured by the done callback; drain quietly here.
-            await asyncio.gather(pipeline_task, return_exceptions=True)
-        if poller_tasks:
-            for poller_task in poller_tasks:
-                poller_task.cancel()
-            await asyncio.gather(*poller_tasks, return_exceptions=True)
 
     async def _shutdown(self) -> None:
         for close in self._closers:
