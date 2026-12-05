@@ -38,6 +38,8 @@ from sf2loki.sinks.loki.labels import (
     guard_static_labels,
 )
 
+DEFAULT_LABEL_VALUE_LIMIT = 100
+
 
 class ConfigError(Exception):
     """Raised for any invalid or unreadable configuration."""
@@ -637,7 +639,7 @@ class EventLogFileTypeConfig(StrictModel):
             "Columns promoted to Loki stream labels for this event type. Keep these "
             "LOW cardinality — each distinct value is a new Loki stream."
         ),
-        examples=[["DELEGATED_USER"]],
+        examples=[["REQUEST_STATUS"]],
     )
     sample: SampleRate = Field(
         default=1.0,
@@ -867,6 +869,15 @@ class SourcesConfig(StrictModel):
         description=(
             "Bypass the fail-fast overlap guard that refuses to start when one "
             "event category is enabled on more than one source."
+        ),
+    )
+    label_value_limit: int = Field(
+        default=DEFAULT_LABEL_VALUE_LIMIT,
+        ge=0,
+        description=(
+            "Maximum distinct promoted values per EventLogFile event type and column. "
+            "New values past the limit move the column to structured metadata until restart. "
+            "Set 0 to disable this safeguard."
         ),
     )
     transform_salt: SecretStr | None = Field(

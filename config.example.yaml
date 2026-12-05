@@ -143,7 +143,7 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
 #         event_types:  # ELF EventTypes to ingest (required when enabled — there is no sensible "all" default given ~70 types and the either/or-per-category model). Each item is a bare string (e.g. "Login") or a per-type object (name + optional structured_metadata_fields/labels). Use "*" to discover and ingest every EventType the org produces for this interval.
 #           - name: ""  # The ELF EventType this override applies to (e.g. ReportExport), or "*" to discover all types. (required)
 #             structured_metadata_fields: [REPORT_ID, OWNER_ID]  # Per-type override of the global sink.loki.structured_metadata_fields; omit (None) to inherit the global list, or set to [] to suppress it.
-#             labels: [DELEGATED_USER]  # Columns promoted to Loki stream labels for this event type. Keep these LOW cardinality — each distinct value is a new Loki stream.
+#             labels: [REQUEST_STATUS]  # Columns promoted to Loki stream labels for this event type. Keep these LOW cardinality — each distinct value is a new Loki stream.
 #             sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of this type's rows, deterministic by row key hash (replay-stable, Loki-dedup-safe). 1.0 keeps everything.
 #         exclude: []  # EventTypes to skip when the wildcard "*" is used (e.g. a category served by another source, or a high-volume type you don't want). Ignored otherwise.
 #         poll_interval: 1h  # How often to list new files (Daily files land ~once/day).
@@ -189,6 +189,7 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
 #             replacement: ""  # regex_replace only: the replacement text (backrefs allowed).
 #             name: ""  # Optional stable rule name used as the `rule` metric label for drop_row counts; defaults to "<action>-<index>".
 #       allow_overlap: false  # Bypass the fail-fast overlap guard that refuses to start when one event category is enabled on more than one source.
+#       label_value_limit: 100  # Maximum distinct promoted values per EventLogFile event type and column. New values past the limit move the column to structured metadata until restart. Set 0 to disable this safeguard.
 #       # transform_salt: /etc/sf2loki/secrets/transform-salt  # Deployment-wide salt for `hash` transform rules (stable pseudonyms that still correlate within this deployment). Strongly recommended whenever a hash rule is configured — unsalted hashes of low-entropy values (IPs, usernames) are trivially reversible by table lookup.
 #       transform_salt_file: /etc/sf2loki/secrets/transform-salt  # File path to the transform hash salt (alternative to transform_salt).
 # Either/or per event category: by default ingest each category (Login, API,
@@ -279,7 +280,7 @@ sources:  # Single-org event source selection and settings. Ignored (and rejecte
     event_types:  # ELF EventTypes to ingest (required when enabled — there is no sensible "all" default given ~70 types and the either/or-per-category model). Each item is a bare string (e.g. "Login") or a per-type object (name + optional structured_metadata_fields/labels). Use "*" to discover and ingest every EventType the org produces for this interval.
       - name: ""  # The ELF EventType this override applies to (e.g. ReportExport), or "*" to discover all types. (required)
         structured_metadata_fields: [REPORT_ID, OWNER_ID]  # Per-type override of the global sink.loki.structured_metadata_fields; omit (None) to inherit the global list, or set to [] to suppress it.
-        labels: [DELEGATED_USER]  # Columns promoted to Loki stream labels for this event type. Keep these LOW cardinality — each distinct value is a new Loki stream.
+        labels: [REQUEST_STATUS]  # Columns promoted to Loki stream labels for this event type. Keep these LOW cardinality — each distinct value is a new Loki stream.
         sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of this type's rows, deterministic by row key hash (replay-stable, Loki-dedup-safe). 1.0 keeps everything.
     exclude: []  # EventTypes to skip when the wildcard "*" is used (e.g. a category served by another source, or a high-volume type you don't want). Ignored otherwise.
     poll_interval: 1h  # How often to list new files (Daily files land ~once/day).
@@ -325,6 +326,7 @@ sources:  # Single-org event source selection and settings. Ignored (and rejecte
         replacement: ""  # regex_replace only: the replacement text (backrefs allowed).
         name: ""  # Optional stable rule name used as the `rule` metric label for drop_row counts; defaults to "<action>-<index>".
   allow_overlap: false  # Bypass the fail-fast overlap guard that refuses to start when one event category is enabled on more than one source.
+  label_value_limit: 100  # Maximum distinct promoted values per EventLogFile event type and column. New values past the limit move the column to structured metadata until restart. Set 0 to disable this safeguard.
   # transform_salt: /etc/sf2loki/secrets/transform-salt  # Deployment-wide salt for `hash` transform rules (stable pseudonyms that still correlate within this deployment). Strongly recommended whenever a hash rule is configured — unsalted hashes of low-entropy values (IPs, usernames) are trivially reversible by table lookup.
   transform_salt_file: /etc/sf2loki/secrets/transform-salt  # File path to the transform hash salt (alternative to transform_salt).
 sink:  # Log sink settings.

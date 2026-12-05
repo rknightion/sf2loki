@@ -854,6 +854,7 @@ def _build_org_sources(
                 metrics=metrics,
                 exclude_categories=elf_owned,
                 transform_salt=transform_salt,
+                label_value_limit=org.sources.label_value_limit,
             )
         )
 

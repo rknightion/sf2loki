@@ -76,7 +76,12 @@ from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from sf2loki.config import EVENT_TYPE_WILDCARD, EventLogFileConfig, EventLogFileTypeConfig
+from sf2loki.config import (
+    DEFAULT_LABEL_VALUE_LIMIT,
+    EVENT_TYPE_WILDCARD,
+    EventLogFileConfig,
+    EventLogFileTypeConfig,
+)
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.eventlogfile_client import (
@@ -84,7 +89,13 @@ from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileMeta,
     EventLogFileThrottledError,
 )
-from sf2loki.shaping import extract_timestamp_checked, promote_labels, route_fields, should_keep
+from sf2loki.shaping import (
+    LabelCardinalityGuard,
+    extract_timestamp_checked,
+    promote_labels,
+    route_fields,
+    should_keep,
+)
 from sf2loki.sources.overlap import category_of_elf
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
@@ -277,11 +288,13 @@ class EventLogFileSource:
         poll_once: bool = False,
         exclude_categories: frozenset[str] = frozenset(),
         transform_salt: str = "",
+        label_value_limit: int = DEFAULT_LABEL_VALUE_LIMIT,
     ) -> None:
         self._cfg = cfg
         self._client = client
         self._sm_fields = sm_fields
         self._metrics = metrics if metrics is not None else Metrics()
+        self._label_guard = LabelCardinalityGuard(label_value_limit, metrics=self._metrics)
         self._poll_once = poll_once
         # Precompiled redaction/filter pipeline (empty when no transforms).
         self._transforms = compile_rules(
@@ -819,10 +832,12 @@ class EventLogFileSource:
         if used_fallback:
             self._metrics.timestamp_fallbacks.labels(source="eventlogfile").inc()
         line, sm = route_fields(row, sm_fields)
+        promoted, demoted = self._label_guard.filter(event_type, promote_labels(row, label_fields))
+        sm.update(demoted)
         # Promoted labels first, then reserved keys — reserved win so a
         # promoted column can never clobber source identity.
         labels: dict[str, str] = {
-            **promote_labels(row, label_fields),
+            **promoted,
             "source": "eventlogfile",
             "event_type": event_type,
         }

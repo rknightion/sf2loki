@@ -229,6 +229,112 @@ def make_elf_cfg(
 
 
 @pytest.mark.asyncio
+async def test_promoted_column_overflow_preserves_first_values_on_replay(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json")
+    api = make_file_meta(id="api", event_type="API", created_date=_created_ago(timedelta(hours=3)))
+    report = make_file_meta(
+        id="report", event_type="Report", created_date=_created_ago(timedelta(hours=2))
+    )
+    next_api = make_file_meta(
+        id="next-api", event_type="API", created_date=_created_ago(timedelta(hours=1))
+    )
+    api_values = [f"value-{i}" for i in range(101)]
+    client = FakeEventLogFileClient(
+        files=[],
+        files_by_type={"API": [api], "Report": [report]},
+        rows_by_id={
+            "api": [{"COLUMN": value, "MODE": "fixed"} for value in api_values],
+            "report": [{"COLUMN": "independent"}],
+            "next-api": [
+                {"COLUMN": api_values[0], "MODE": "fixed"},
+                {"COLUMN": "another-new-value", "MODE": "fixed"},
+            ],
+        },
+    )
+    cfg = EventLogFileConfig(
+        enabled=True,
+        event_types=[
+            EventLogFileTypeConfig(name="API", labels=["COLUMN", "MODE"]),
+            EventLogFileTypeConfig(name="Report", labels=["COLUMN"]),
+        ],
+        concurrency=1,
+    )
+    metrics = Metrics()
+    source = EventLogFileSource(cfg, client, sm_fields=[], metrics=metrics, poll_once=True)
+    entries = [entry async for entry in source.events(store, asyncio.Event())]
+    api_entries = [entry for entry in entries if entry.labels["event_type"] == "API"]
+    assert [entry.labels["COLUMN"] for entry in api_entries[:-1]] == api_values[:-1]
+    overflow = api_entries[-1]
+    assert overflow.labels == {"source": "eventlogfile", "event_type": "API", "MODE": "fixed"}
+    assert overflow.structured_metadata["COLUMN"] == api_values[-1]
+    assert json.loads(overflow.line)["COLUMN"] == api_values[-1]
+    report_entry = next(entry for entry in entries if entry.labels["event_type"] == "Report")
+    assert report_entry.labels["COLUMN"] == "independent"
+
+    # Leave the API file unacknowledged, as after a partial-file retry.
+    await store.commit(report_entry.checkpoint.key, report_entry.checkpoint.value)
+    replay = await _run_cycle(source, store)
+    assert [entry.labels for entry in replay] == [entry.labels for entry in api_entries]
+    assert replay[-1].structured_metadata["COLUMN"] == api_values[-1]
+
+    await store.commit(overflow.checkpoint.key, overflow.checkpoint.value)
+    client.files_by_type = {"API": [next_api]}
+    retained, demoted = await _run_cycle(source, store)
+    assert retained.labels == api_entries[0].labels
+    assert "COLUMN" not in retained.structured_metadata
+    assert demoted.labels == overflow.labels
+    assert demoted.structured_metadata["COLUMN"] == "another-new-value"
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_label_cardinality_exceeded_total", {"event_type": "API", "label": "COLUMN"}
+        )
+        == 1
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_label_cardinality_exceeded_total", {"event_type": "Report", "label": "COLUMN"}
+        )
+        is None
+    )
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert all(part in errors[0] for part in ("API", "COLUMN", "101", "structured_metadata_fields"))
+    assert api_values[-1] not in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_zero_label_value_limit_keeps_all_promotions(tmp_path: Path) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json")
+    file_meta = make_file_meta(
+        id="api", event_type="API", created_date=_created_ago(timedelta(hours=2))
+    )
+    values = [f"value-{i}" for i in range(102)]
+    client = FakeEventLogFileClient(
+        files=[file_meta], rows_by_id={"api": [{"COLUMN": value} for value in values]}
+    )
+    cfg = EventLogFileConfig(
+        enabled=True, event_types=[EventLogFileTypeConfig(name="API", labels=["COLUMN"])]
+    )
+    metrics = Metrics()
+    source = EventLogFileSource(
+        cfg, client, sm_fields=[], metrics=metrics, poll_once=True, label_value_limit=0
+    )
+
+    entries = await _run_cycle(source, store)
+
+    assert [entry.labels["COLUMN"] for entry in entries] == values
+    assert all("COLUMN" not in entry.structured_metadata for entry in entries)
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_label_cardinality_exceeded_total", {"event_type": "API", "label": "COLUMN"}
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
 async def test_no_checkpoint_uses_now_lookback_and_yields_entry_per_row(
     tmp_path: pytest.TempPathFactory,
 ) -> None:

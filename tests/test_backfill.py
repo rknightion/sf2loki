@@ -646,6 +646,72 @@ async def test_ingest_timestamps_mode_preserves_event_time_no_backfill_label_mon
     assert event_times[0] != event_times[1]
 
 
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [100, 0], ids=["bounded", "disabled"])
+async def test_promoted_column_overflow_keeps_first_values_across_backfill_files(
+    tmp_path: Path, private_key_pem: str, limit: int
+) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        sources={
+            "label_value_limit": limit,
+            "eventlogfile": {"event_types": [{"name": "Login", "labels": ["ROW"]}]},
+        },
+    )
+    _mock_token()
+    _mock_list_files(
+        {"Login": [_file("first", "Login", _created(3)), _file("second", "Login", _created(2))]}
+    )
+    first_values = [f"value-{i}" for i in range(101)]
+    _mock_downloads(
+        {
+            "first": _csv([(_ts(3), value) for value in first_values]),
+            "second": _csv([(_ts(2), first_values[0])]),
+        }
+    )
+    push = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    code = await run_backfill(
+        cfg,
+        since=_parse_created_for_test(_created(4)),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=2,
+    )
+
+    assert code == 0
+    promoted = []
+    demoted = []
+    for body in _decode_pushes(push):
+        streams = body["streams"]
+        assert isinstance(streams, list)
+        for stream in streams:
+            labels = stream["stream"]
+            assert (labels["source"], labels["event_type"], labels["backfill"]) == (
+                "eventlogfile",
+                "Login",
+                "true",
+            )
+            for _, line, metadata in stream["values"]:
+                value = _row_label(line)
+                if "ROW" in labels:
+                    assert labels["ROW"] == value
+                    promoted.append(value)
+                else:
+                    assert metadata["ROW"] == value
+                    demoted.append(value)
+    if limit:
+        assert sorted(promoted) == sorted([*first_values[:-1], first_values[0]])
+        assert demoted == [first_values[-1]]
+    else:
+        assert sorted(promoted) == sorted([*first_values, first_values[0]])
+        assert demoted == []
+
+
 # ---------------------------------------------------------------------------
 # Static labels from cfg.sink.loki.labels
 # ---------------------------------------------------------------------------
