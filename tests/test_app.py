@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
-from datetime import date
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 import httpx
 
@@ -105,15 +106,27 @@ async def test_paused_budget_reason_wins_over_sink_failing() -> None:
             base = f"http://127.0.0.1:{health.port}"
             # Sink also failing beyond threshold...
             lane.failing_since = time.monotonic() - 3600
-            # ...but the budget-pause reason is checked first and wins.
-            gov._paused = True
-            gov._date = date(2026, 7, 1)
-            r = await client.get(f"{base}/readyz")
-            assert r.status_code == 503
-            assert "daily byte budget exhausted" in r.text
-            assert "2026-07-02" in r.text
+            # ...but an actual paused batch takes precedence in readiness.
+            gov._utcnow = lambda: datetime(2026, 7, 1, tzinfo=UTC)
+            parked = asyncio.Event()
+
+            class Stop(asyncio.Event):
+                async def wait(self) -> Literal[True]:
+                    parked.set()
+                    return await super().wait()
+
+            stop = Stop()
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                group.create_task(gov.admit(1, 101, stop))
+                try:
+                    await parked.wait()
+                    r = await client.get(f"{base}/readyz")
+                    assert r.status_code == 503
+                    assert "daily byte budget exhausted" in r.text
+                    assert "2026-07-02" in r.text
+                finally:
+                    stop.set()
             # Not paused -> falls through to the sink-failing reason.
-            gov._paused = False
             r = await client.get(f"{base}/readyz")
             assert r.status_code == 503
             assert r.text.startswith("degraded: loki pushes failing for")
@@ -138,7 +151,7 @@ async def test_drop_mode_budget_does_not_degrade_readiness() -> None:
     await health.start("127.0.0.1:0")
     try:
         health.set_ready()
-        gov._paused = True  # drop mode never reports degraded even if flagged
+        assert not await gov.admit(1, 101, asyncio.Event())  # drops do not pause readiness
         async with httpx.AsyncClient() as client:
             r = await client.get(f"http://127.0.0.1:{health.port}/readyz")
         assert r.status_code == 200
