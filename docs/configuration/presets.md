@@ -29,6 +29,21 @@ per org, so the same event category on two *different* orgs is fine.
 Org names must be unique (letters, digits, `_`, `-`). See
 [Configuration](index.md) for the mutual-exclusion rule.
 
+When `orgs[].salesforce.org_id` is unset, sf2loki looks up the org ID at
+startup through Salesforce's userinfo endpoint, which needs the `openid`
+scope. Set `org_id` on the affected org to skip userinfo if its app has the
+`api` scope but not `openid`. This does not change the token grant's other
+requirements. To check one org's credentials and identity, run
+[`doctor --org NAME`](../reference/cli.md#sf2loki-doctor).
+
+The startup lookups run in parallel with a short deadline. A userinfo
+failure is logged but does not make a token-authenticated org unready.
+Its REST sources still send records with `org` and `environment`,
+but without `sf_org_id` until a later lookup succeeds. The sources share a
+cooldown rather than looking up the ID on each record, and recovery only
+labels new entries. Pub/Sub needs the org ID to subscribe, so it cannot
+stream until its own identity lookup succeeds.
+
 ## custom-object-polling
 
 Demonstrates that `sources.eventlog_objects` isn't limited to Salesforce's

@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from sf2loki.auth.jwt_auth import AuthError
@@ -50,6 +52,88 @@ OrgIdProvider = Callable[[], Awaitable[str]]
 _RETRY_BACKOFF_BASE = 1.0
 _RETRY_BACKOFF_MAX = 30.0
 
+# Optional enrichment must not inherit the token provider's entire HTTP retry budget.
+_ORG_ID_LOOKUP_TIMEOUT = 5.0
+_ORG_ID_RETRY_INTERVAL = 300.0
+_USERINFO_HTTP_ERROR = re.compile(r"^userinfo endpoint HTTP [1-5][0-9]{2}\b")
+
+
+def _org_id_error(exc: Exception) -> str:
+    # Do not log raw exception text: older userinfo errors include the response
+    # body, token mint errors still can, and JSON errors can quote input data.
+    if isinstance(exc, AuthError):
+        message = str(exc)
+        match = _USERINFO_HTTP_ERROR.match(message)
+        if match:
+            return match[0]
+        if message.partition(":")[0] == "userinfo endpoint unreachable after retries":
+            return "userinfo endpoint unreachable after retries"
+    if isinstance(exc, TimeoutError):
+        return "org ID lookup timed out"
+    return type(exc).__name__
+
+
+class OrgIdentity:
+    """Best-effort label lookup and cooldown shared by an org's probe and sources."""
+
+    def __init__(
+        self,
+        provider: OrgIdProvider,
+        *,
+        org: str,
+        org_id: str | None = None,
+        now: Callable[[], float] = monotonic,
+    ) -> None:
+        self._provider = provider
+        self._org = org
+        self._org_id = org_id or ""
+        self._now = now
+        self._retry_at: float | None = None
+        self._resolving = False
+
+    async def resolve(self, *, source: str | None = None) -> str:
+        """Return the ID, or an empty string without waiting on a sibling lookup.
+
+        The startup probe calls without a source. After a failure, the next
+        eligible entry drives recovery; there are no background tasks to drain.
+        """
+        if self._org_id:
+            return self._org_id
+        if self._resolving or (self._retry_at is not None and self._now() < self._retry_at):
+            return ""
+        self._resolving = True
+        try:
+            async with asyncio.timeout(_ORG_ID_LOOKUP_TIMEOUT):
+                org_id = await self._provider()
+            if not isinstance(org_id, str) or not org_id.strip():
+                raise ValueError("missing or invalid organisation ID")
+        # Optional identity must not block delivery even for malformed responses.
+        except Exception as exc:  # noqa: BLE001
+            self._retry_at = self._now() + _ORG_ID_RETRY_INTERVAL
+            if source is None:
+                log.error(
+                    "Salesforce org ID lookup failed at startup; userinfo requires the "
+                    "openid scope, or set orgs[].salesforce.org_id; "
+                    "continuing without the sf_org_id label until resolved",
+                    org=self._org,
+                    error=_org_id_error(exc),
+                )
+            else:
+                log.warning(
+                    "Salesforce org ID lookup failed; omitting sf_org_id until resolved",
+                    org=self._org,
+                    source=source,
+                    error=_org_id_error(exc),
+                )
+            return ""
+        finally:
+            self._resolving = False
+        self._org_id = org_id
+        if self._retry_at is not None:
+            self._retry_at = None
+            log.info("Salesforce org ID lookup recovered", org=self._org, source=source)
+        return self._org_id
+
 
 class OrgSource:
     """Wrap *inner* so its entries/checkpoints are scoped to one org."""
@@ -61,35 +145,27 @@ class OrgSource:
         org: str,
         environment: str,
         org_id_provider: OrgIdProvider | None = None,
+        identity: OrgIdentity | None = None,
         legacy_fallback: bool = False,
+        now: Callable[[], float] | None = None,
     ) -> None:
         self._inner = inner
         # Preserve the inner source's identity (see module docstring).
         self.name = inner.name
         self._org = org
         self._environment = environment
-        self._org_id_provider = org_id_provider
+        self._identity = identity
+        if self._identity is None and org_id_provider is not None:
+            self._identity = OrgIdentity(
+                org_id_provider, org=org, now=monotonic if now is None else now
+            )
         self._prefix = org_prefix(org)
         self._legacy_fallback = legacy_fallback
-        self._org_id: str = ""
 
     async def _resolve_org_id(self) -> str:
-        """Best-effort, cached org-id resolution; empty string while unresolved.
-
-        An org whose auth is failing yields no entries, so this is only awaited
-        once auth works; a transient failure just leaves it unresolved (no
-        sf_org_id label) and retries on the next entry.
-        """
-        if self._org_id:
-            return self._org_id
-        if self._org_id_provider is None:
+        if self._identity is None:
             return ""
-        try:
-            self._org_id = await self._org_id_provider()
-        # Org ID enrichment is optional; provider errors must not block event delivery.
-        except Exception:  # noqa: BLE001
-            return ""
-        return self._org_id
+        return await self._identity.resolve(source=self.name)
 
     async def events(self, state: CheckpointStore, stop: asyncio.Event) -> AsyncIterator[LogEntry]:
         """Yield the inner source's entries, org-scoped, with per-org auth isolation.
