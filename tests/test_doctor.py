@@ -23,8 +23,10 @@ import cramjam
 import httpx
 import pytest
 import respx
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 
 from sf2loki import doctor as doctor_module
+from sf2loki.cli import main
 from sf2loki.config import Config, FileLeaseConfig, FileStateConfig
 from sf2loki.doctor import _auth_failure_hint, run_doctor
 from sf2loki.salesforce._generated import pubsub_api_pb2 as pb
@@ -557,6 +559,7 @@ async def test_pubsub_subscription_denied_in_successful_response_fails_doctor_js
         "name": f"pubsub:{allowed}",
         "status": "PASS",
         "detail": "topic reachable",
+        "org": "",
     }
     assert payload["exit_code"] == rc == 1
     assert "synthetic-response-tenant" not in output
@@ -1774,9 +1777,14 @@ async def test_json_output_shape(
     assert all({"name", "status", "detail"} <= set(c) for c in payload["checks"])
 
 
-@pytest.mark.asyncio
-async def test_json_output_on_config_failure(capsys: pytest.CaptureFixture[str]) -> None:
-    rc = await run_doctor(Path("/does/not/exist.yaml"), json_output=True)
+@pytest.mark.parametrize("all_orgs", [False, True])
+def test_json_output_on_config_failure(
+    capsys: pytest.CaptureFixture[str], *, all_orgs: bool
+) -> None:
+    args = ["--config", "/does/not/exist.yaml", "doctor", "--json"]
+    if all_orgs:
+        args.append("--all-orgs")
+    rc = main(args)
     out = capsys.readouterr().out
     payload = json.loads(out)
 
@@ -1786,6 +1794,200 @@ async def test_json_output_on_config_failure(capsys: pytest.CaptureFixture[str])
     assert payload["exit_code"] == 2
     config_check = next(c for c in payload["checks"] if c["name"] == "config")
     assert config_check["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("auth_fails", [False, True])
+@respx.mock
+def test_all_orgs_runs_per_org_checks_and_one_deployment_probe(
+    base_config: Callable[..., Config],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    auth_fails: bool,
+) -> None:
+    def reject_periodic_exporter(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("doctor must not start a background exporter for its wiring check")
+
+    monkeypatch.setattr(OTLPMetricExporter, "__init__", reject_periodic_exporter)
+    data = json.loads(base_config().model_dump_json())
+    salesforce = data.pop("salesforce")
+    sources = data.pop("sources")
+    endpoint = "https://telemetry.example/v1/metrics"
+    data["service"] = {"telemetry": {"enabled": True, "endpoint": endpoint, "auth": "none"}}
+    otlp = respx.post(endpoint).mock(return_value=httpx.Response(200))
+    loki = _mock_loki_ok()
+    data["orgs"] = []
+    for name in ("a", "b", "c"):
+        login = f"https://login-{name}.example"
+        instance = f"https://instance-{name}.example"
+        sf = {
+            **salesforce,
+            "login_url": login,
+            "client_id": f"client-{name}",
+            "client_secret": f"secret-{name}",
+            "org_id": f"example-{name}",
+        }
+        org_sources = sources
+        if name == "a":
+            org_sources = {
+                **sources,
+                "pubsub": {
+                    "enabled": False,
+                    "transforms": [{"fields": ["UserId"], "action": "hash"}],
+                },
+            }
+        if name == "b":
+            org_sources = {
+                **sources,
+                "pubsub": {"enabled": True, "topics": ["/event/Example__e"]},
+                "eventlogfile": {"enabled": True, "event_types": [{"name": "Login"}]},
+                "apexlog": {"enabled": True},
+            }
+        data["orgs"].append({"name": name, "salesforce": sf, "sources": org_sources})
+        failed = auth_fails and name == "a"
+        form = {
+            "grant_type": ["client_credentials"],
+            "client_id": [f"client-{name}"],
+            "client_secret": [f"secret-{name}"],
+        }
+        respx.post(
+            f"{login}/services/oauth2/token",
+            data=form,
+        ).mock(
+            return_value=httpx.Response(400, json={"error": "invalid_client"})
+            if failed
+            else httpx.Response(
+                200, json={"access_token": f"token-{name}", "instance_url": instance}
+            )
+        )
+        if not failed:
+            api = f"{instance}/services/data/v{API_VERSION}"
+            headers = {"Authorization": f"Bearer token-{name}"}
+            respx.get(f"{api}/sobjects/EventLogFile/describe", headers=headers).mock(
+                return_value=httpx.Response(200, json={"name": "EventLogFile"})
+            )
+            respx.get(f"{api}/limits", headers=headers).mock(
+                return_value=httpx.Response(200, json=_SAMPLE_LIMITS)
+            )
+            if name == "b":
+                respx.get(f"{api}/query", headers=headers).mock(side_effect=_soql_responder)
+                respx.get(f"{api}/tooling/query", headers=headers).mock(
+                    return_value=httpx.Response(
+                        200, json={"records": [{"Id": "tf-b"}], "done": True}
+                    )
+                )
+
+    path = tmp_path / "config.yaml"
+    path.write_text(json.dumps(data))
+    rc = main(["--config", str(path), "doctor", "--all-orgs", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == payload["exit_code"] == int(auth_fails), payload["checks"]
+    expected = [("config", "PASS", "")]
+    for name in ("a", "b", "c"):
+        failed = auth_fails and name == "a"
+        active = name == "b"
+        statuses = {
+            "auth": "FAIL" if failed else "PASS",
+            "permissions": "SKIP" if failed else "PASS",
+            "pubsub:/event/Example__e" if active else "pubsub": "PASS" if active else "SKIP",
+            "entitlement": "PASS" if active else "SKIP",
+            "traceflags": "PASS" if active else "SKIP",
+            "transforms": "WARN" if name == "a" else "SKIP",
+            "limits": "SKIP" if failed else "PASS",
+        }
+        expected.extend((f"org={name}:{check}", status, name) for check, status in statuses.items())
+    expected.extend(
+        (check, status, "")
+        for check, status in [
+            ("loki", "PASS"),
+            ("telemetry", "PASS"),
+            ("state", "PASS"),
+            ("coordinator", "SKIP"),
+        ]
+    )
+    assert [(row["name"], row["status"], row["org"]) for row in payload["checks"]] == expected
+    (call,) = loki.calls
+    labels, metadata = _decode_loki_probe(call.request)
+    assert labels == '{job="sf2loki",service_name="sf2loki",source="sf2loki-doctor"}'
+    assert metadata == {"sf2loki_doctor": "1"}
+    assert otlp.call_count == 1
+
+
+@respx.mock
+def test_all_orgs_on_single_org_config_matches_default_output(
+    base_config: Callable[..., Config], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    loki = _mock_loki_ok()
+    path = tmp_path / "config.yaml"
+    path.write_text(base_config().model_dump_json())
+    args = ["--config", str(path), "doctor", "--json"]
+
+    assert main(args) == 0
+    default = json.loads(capsys.readouterr().out)
+    assert main([*args, "--all-orgs"]) == 0
+    all_orgs = json.loads(capsys.readouterr().out)
+
+    default_rows = [(r["name"], r["status"], r["org"]) for r in default["checks"]]
+    assert all(not org and not name.startswith("org=") for name, _, org in default_rows)
+    assert [(r["name"], r["status"], r["org"]) for r in all_orgs["checks"]] == default_rows
+    first, second = loki.calls
+    assert _decode_loki_probe(first.request) == _decode_loki_probe(second.request)
+
+
+@pytest.mark.parametrize("selected", [None, "b", "unknown"])
+@respx.mock
+def test_doctor_keeps_single_selection_for_named_orgs(
+    base_config: Callable[..., Config],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    selected: str | None,
+) -> None:
+    data = json.loads(base_config().model_dump_json())
+    salesforce = data.pop("salesforce")
+    sources = data.pop("sources")
+    data["orgs"] = [
+        {
+            "name": name,
+            "salesforce": {**salesforce, "login_url": f"https://{name}.example"},
+            "sources": sources,
+        }
+        for name in ("a", "b")
+    ]
+    path = tmp_path / "config.yaml"
+    path.write_text(json.dumps(data))
+    args = ["--config", str(path), "doctor", "--json"]
+    if selected is not None:
+        args.extend(["--org", selected])
+    chosen = selected or "a"
+    if selected != "unknown":
+        respx.post(f"https://{chosen}.example/services/oauth2/token").mock(
+            return_value=httpx.Response(
+                200, json={"access_token": "tok", "instance_url": INSTANCE_URL}
+            )
+        )
+        _mock_describe_ok()
+        _mock_limits_ok()
+        _mock_loki_ok()
+
+    rc = main(args)
+    payload = json.loads(capsys.readouterr().out)
+
+    rows = {row["name"]: row for row in payload["checks"]}
+    assert all(row["org"] == "" for row in rows.values())
+    if selected == "unknown":
+        assert rc == payload["exit_code"] == 2
+        assert rows["org"]["status"] == "FAIL"
+        assert rows["auth"]["status"] == rows["loki"]["status"] == "SKIP"
+    else:
+        assert rc == payload["exit_code"] == 0
+        assert rows["org"]["status"] == "WARN"
+        assert f"operates on org '{chosen}' only" in rows["org"]["detail"]
+        assert rows["auth"]["status"] == "PASS"
 
 
 # ---------------------------------------------------------------------------
