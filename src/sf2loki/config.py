@@ -1,8 +1,8 @@
 """Configuration: pydantic models loaded from YAML and/or env, with file-injected secrets.
 
 Precedence (highest first): environment (``SF2LOKI_*`` with ``__`` nesting) >
-YAML file > model defaults. Secrets come from ``*_file`` paths or inline; a
-missing/unreadable secret file is fatal at load time (no silent blanks).
+YAML file > model defaults. A nonblank inline secret takes precedence over its
+``*_file`` path. Otherwise, a configured secret file must be readable and nonblank.
 """
 
 from __future__ import annotations
@@ -1477,12 +1477,12 @@ def as_single_org_view(cfg: Config, org: OrgConfig) -> Config:
 def _resolve_secret_file(
     file: Path | None, existing: SecretStr | None, what: str
 ) -> SecretStr | None:
-    if existing is not None:
+    if existing is not None and existing.get_secret_value().strip():
         return existing
     if file is None:
         return None
     try:
-        return SecretStr(file.read_text().strip())
+        value = file.read_text().strip()
     except PermissionError as exc:
         raise ConfigError(
             f"cannot read {what} from {file}: permission denied. The service runs "
@@ -1493,6 +1493,9 @@ def _resolve_secret_file(
         ) from exc
     except OSError as exc:
         raise ConfigError(f"cannot read {what} from {file}: {exc}") from exc
+    if not value:
+        raise ConfigError(f"{what} file {file} is empty or contains only whitespace")
+    return SecretStr(value)
 
 
 def _resolve_salesforce_secrets(sf: SalesforceConfig, *, where: str = "") -> None:
