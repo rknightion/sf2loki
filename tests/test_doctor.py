@@ -25,6 +25,7 @@ import respx
 from sf2loki import doctor as doctor_module
 from sf2loki.config import Config, FileLeaseConfig, FileStateConfig
 from sf2loki.doctor import _auth_failure_hint, run_doctor
+from sf2loki.salesforce._generated import pubsub_api_pb2 as pb
 from sf2loki.state.file_store import FileCheckpointStore
 
 INSTANCE_URL = "https://inst.my.salesforce.com"
@@ -110,16 +111,21 @@ def _mock_soql_default() -> None:
 
 
 class _FakePubSubClient:
-    """Drop-in for PubSubClient.get_topic(): PASS unless the topic is "bad"."""
+    """Drop-in for PubSubClient.get_topic() with missing and non-subscribable topics."""
 
     def __init__(self, cfg: Any, tokens: Any, *, metrics: Any = None) -> None:
         self.closed = False
         self.requested_topics: list[str] = []
 
-    async def get_topic(self, topic: str) -> None:
+    async def get_topic(self, topic: str) -> pb.TopicInfo:
         self.requested_topics.append(topic)
         if "bad" in topic.lower():
             raise RuntimeError("NOT_FOUND: no RTEM entitlement for this channel")
+        return pb.TopicInfo(
+            topic_name=topic,
+            can_subscribe=topic != "/event/NoSubscribeEvent",
+            tenant_guid="synthetic-response-tenant",
+        )
 
     async def aclose(self) -> None:
         self.closed = True
@@ -429,6 +435,43 @@ async def test_pubsub_per_topic_grpc_error_fails_only_that_topic(
     assert "PASS" in good_line
     assert "FAIL" in bad_line
     assert "NOT_FOUND" in bad_line
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_pubsub_subscription_denied_in_successful_response_fails_doctor_json(
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    denied = "/event/NoSubscribeEvent"
+    allowed = "/event/GoodEventStream"
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": True, "topics": [denied, allowed]},
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg), json_output=True)
+    output = capsys.readouterr().out
+    payload = json.loads(output)
+    rows = {row["name"]: row for row in payload["checks"]}
+
+    denied_row = rows[f"pubsub:{denied}"]
+    assert denied_row["status"] == "FAIL"
+    assert "subscribe permissions" in denied_row["detail"]
+    assert "integration user" in denied_row["detail"]
+    assert rows[f"pubsub:{allowed}"] == {
+        "name": f"pubsub:{allowed}",
+        "status": "PASS",
+        "detail": "topic reachable",
+    }
+    assert payload["exit_code"] == rc == 1
+    assert "synthetic-response-tenant" not in output
 
 
 # ---------------------------------------------------------------------------
