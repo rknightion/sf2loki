@@ -9,6 +9,7 @@ against a real in-process gRPC servicer.
 
 from __future__ import annotations
 
+import base64
 import errno
 import fcntl
 import io
@@ -1272,6 +1273,113 @@ async def test_telemetry_unreachable_fails(base_config: Callable[..., Config]) -
     result = await doctor_module._check_telemetry(cfg)
     assert result.status == "FAIL"
     assert "unreachable" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("http_status", "expected_detail"),
+    [
+        (None, "unreachable"),
+        (401, "HTTP 401"),
+        (500, "HTTP 500"),
+        (200, "reachable and authorized"),
+    ],
+)
+@respx.mock
+async def test_doctor_redacts_telemetry_url_userinfo(
+    base_config: Callable[..., Config],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    http_status: int | None,
+    expected_detail: str,
+) -> None:
+    from sf2loki.obs import metrics as metrics_module
+
+    # The doctor config check constructs an App. Keep its background OTel reader offline;
+    # the HTTPX requests made by the actual doctor checks are all handled by respx.
+    monkeypatch.setattr(
+        metrics_module,
+        "PeriodicExportingMetricReader",
+        lambda *_args, **_kwargs: metrics_module.InMemoryMetricReader(),
+    )
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    endpoint = str(
+        httpx.URL(OTLP_URL).copy_with(username="sample-otlp-user", password="sample-otlp-pass")
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == OTLP_URL
+        auth = base64.b64encode(b"sample-otlp-user:sample-otlp-pass").decode("ascii")
+        assert request.headers["Authorization"] == f"Basic {auth}"
+        message = f"diagnostic at {endpoint}"
+        if http_status is None:
+            raise httpx.ConnectError(message, request=request)
+        return httpx.Response(http_status, text=message)
+
+    respx.post(endpoint).mock(side_effect=respond)
+    cfg = base_config(
+        service={"telemetry": {"enabled": True, "endpoint": endpoint, "auth": "none"}}
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text(cfg.model_dump_json())
+
+    rc = await run_doctor(path)
+    captured = capsys.readouterr()
+
+    assert rc == (0 if http_status == 200 else 1)
+    row = next(line for line in captured.out.splitlines() if line.startswith("telemetry "))
+    assert row.split()[1] == ("PASS" if http_status == 200 else "FAIL")
+    assert OTLP_URL in row and expected_detail in row
+    assert "sample-otlp-user" not in captured.out + captured.err
+    assert "sample-otlp-pass" not in captured.out + captured.err
+
+
+# ---------------------------------------------------------------------------
+# Inline URL credential warnings
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("inline", [True, False], ids=["inline", "split"])
+@respx.mock
+async def test_doctor_url_userinfo_warnings(
+    base_config: Callable[..., Config],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    inline: bool,
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    userinfo = "sample-url-user:sample-url-pass@" if inline else ""
+    loki_url = f"http://{userinfo}loki.example/loki/api/v1/push"
+    respx.post(loki_url).mock(return_value=httpx.Response(204))
+    cfg = base_config(
+        sink={"loki": {"url": loki_url, "tenant_id": "sample-tenant", "auth_token": "stub"}},
+        service={
+            "telemetry": {
+                "enabled": False,
+                "endpoint": f"https://{userinfo}otlp.example/v1/metrics",
+                "basic_auth_user": "sample-otlp-account",
+                "basic_auth_token": "stub",
+            }
+        },
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text(cfg.model_dump_json())
+
+    rc = await run_doctor(path, json_output=True)
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == payload["exit_code"] == 0
+    warnings = [row for row in payload["checks"] if row["status"] == "WARN"]
+    fields = [row["detail"].split()[0] for row in warnings]
+    assert fields == (["sink.loki.url", "service.telemetry.endpoint"] if inline else [])
+    for value in ("loki.example", "otlp.example", "sample-url-user", "sample-url-pass"):
+        assert value not in repr(warnings)
+    assert all("auth_token(_file)" in row["detail"] for row in warnings)
 
 
 # ---------------------------------------------------------------------------
