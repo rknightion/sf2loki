@@ -4,6 +4,21 @@ Common operational issues and their fixes. Start with [`sf2loki doctor`](referen
 for anything that smells like an auth, permissions, or connectivity problem — it isolates which
 layer is failing before you go digging.
 
+## Dashboards are dark but the daemon is running
+
+From the daemon's network, start with `curl --fail http://127.0.0.1:8080/statusz` on your
+configured probe port. The snapshot separates standby, Salesforce auth trouble, a backed-up
+ingestion lane and an egress pause without needing a working collector or a checkpoint-store
+connection. Org flags report cached authentication in configuration order. Missing lanes are
+`null`, and failure time is elapsed seconds, not a timestamp. Queued bytes are approximate;
+they are zero when queue byte accounting is disabled. Checkpoint times are the most recent
+acknowledged commits per key (up to 128, newest first), without the keys, cursors or source
+watermarks. They are held in memory and start empty after a restart.
+
+Use `/healthz` for liveness and `/readyz` for readiness. A status response can be useful even
+when the daemon is not ready; do not use it as a probe or publish the listener outside its
+[trusted network](security.md#health-endpoints).
+
 ## Pub/Sub subscription permissions
 
 If `doctor` reports `FAIL` for a `pubsub:<topic>` row with `can_subscribe=false`, Salesforce

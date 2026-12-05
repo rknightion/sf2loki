@@ -21,7 +21,8 @@ import os
 import signal
 import socket
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -42,7 +43,7 @@ from sf2loki.coordinate.base import Coordinator, NoopCoordinator, StateFenceErro
 from sf2loki.coordinate.file_lease import FileLeaseCoordinator
 from sf2loki.egress import EgressGovernor
 from sf2loki.model import Batch, LogEntry
-from sf2loki.obs.health import Health
+from sf2loki.obs.health import Health, StatusCheckpoint, StatusLane, StatusLanes, StatusSnapshot
 from sf2loki.obs.logging import (
     configure_logging,
     get_logger,
@@ -71,6 +72,7 @@ from sf2loki.state import build_store
 from sf2loki.state.org_view import split_org_key
 
 if TYPE_CHECKING:
+    from sf2loki.obs.health import StatusEgress
     from sf2loki.obs.limits_poller import LimitsPoller
     from sf2loki.sinks.base import Sink
     from sf2loki.sources.base import Source
@@ -89,6 +91,9 @@ _RETRY_BACKOFF_MAX = 30.0
 # accounting shared by batch flushing and the queue byte budget (labels,
 # timestamps, object headers — cheap to compute, close enough to bound memory).
 _QUEUE_ENTRY_OVERHEAD = 64
+
+# Retain only the most recently acknowledged checkpoint keys, for anonymous status slots.
+_STATUS_CHECKPOINT_LIMIT = 128
 
 # Source classes get separate lanes so a bulk drain (a Daily ELF / big-object
 # cycle of millions of rows) can't head-of-line-block realtime streaming
@@ -193,6 +198,7 @@ class Pipeline:
         queue_maxsize: int | None = None,
         governor: EgressGovernor | None = None,
         tracing: Tracing | None = None,
+        observe_checkpoints: bool = False,
     ) -> None:
         self._tracing = tracing if tracing is not None else Tracing()
         self._sources = list(sources)
@@ -211,6 +217,10 @@ class Pipeline:
         # Last-observed qsize per lane name; the unlabelled queue_depth gauge is
         # their sum (the operationally meaningful "how much is buffered now").
         self._lane_depths: dict[str, int] = {}
+        # Keys are only for replacing a prior observation. Do not keep cursor values.
+        self._checkpoint_times: OrderedDict[str, float] | None = (
+            OrderedDict() if observe_checkpoints else None
+        )
 
     @property
     def sink_failing_since(self) -> float | None:
@@ -243,6 +253,32 @@ class Pipeline:
         """Record *lane*'s current depth and publish the sum across all lanes."""
         self._lane_depths[lane.name] = lane.queue.qsize()
         self._metrics.queue_depth.set(sum(self._lane_depths.values()))
+
+    def status_lanes(self, now: float) -> StatusLanes:
+        """Read the current queue counters and failure durations for the two fixed lanes."""
+        lanes = {
+            lane.name: StatusLane(
+                queue_depth=lane.queue.qsize(),
+                queued_bytes=lane.queued_bytes,
+                n_producers=lane.n_producers,
+                failing_since_seconds=(
+                    now - lane.failing_since if lane.failing_since is not None else None
+                ),
+            )
+            for lane in self._lanes
+        }
+        return StatusLanes(streaming=lanes.get("streaming"), bulk=lanes.get("bulk"))
+
+    def status_checkpoints(self) -> tuple[StatusCheckpoint, ...]:
+        """Report anonymous, process-local commit times, newest observation first."""
+        times = self._checkpoint_times
+        if times is None:
+            return ()
+        return tuple(StatusCheckpoint(committed_ts=ts) for ts in reversed(times.values()))
+
+    def status_egress(self) -> StatusEgress | None:
+        """Report current cached governor state, if configured."""
+        return self._governor.snapshot() if self._governor is not None else None
 
     def set_static_labels(self, labels: Mapping[str, str]) -> None:
         """Set the deployment-wide labels merged into every entry (job/org/env)."""
@@ -314,6 +350,7 @@ class Pipeline:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, producers_done, consumers_done, return_exceptions=True)
+            self._lanes.clear()
 
     async def _produce(self, source: Source, lane: _LaneState, stop: asyncio.Event) -> None:
         async with closing_events(source.events(self._state, stop)) as events:
@@ -532,11 +569,25 @@ class Pipeline:
         if commit_many is not None:
             with self._tracing.span("checkpoint.commit_many", attributes={"key_count": len(last)}):
                 await commit_many(last)
+            self._observe_checkpoint_commits(last)
         else:
             for key, value in last.items():
                 await self._state.commit(key, value)
+                # A later per-key write may fail. Keep this acknowledged observation.
+                self._observe_checkpoint_commits((key,))
         for key, value in last.items():
             self._record_commit_metric(key, value)
+
+    def _observe_checkpoint_commits(self, keys: Iterable[str]) -> None:
+        times = self._checkpoint_times
+        if times is None:
+            return
+        now = datetime.now(UTC).timestamp()
+        for key in keys:
+            times[key] = now
+            times.move_to_end(key)
+            if len(times) > _STATUS_CHECKPOINT_LIMIT:
+                times.popitem(last=False)
 
     def reset_state(self) -> None:
         """Invalidate the checkpoint store's cached document (on leadership loss).
@@ -986,6 +1037,22 @@ class App:
         # readiness check wired in build().
         self._degraded_orgs = degraded_orgs if degraded_orgs is not None else {}
         self._startup = startup
+        self._leader = False
+        self._started_at = time.monotonic()
+        if cfg.service.status_endpoint:
+            self._health.set_status_provider(self._status_snapshot)
+
+    def _status_snapshot(self) -> StatusSnapshot:
+        now = time.monotonic()
+        return StatusSnapshot(
+            uptime_seconds=now - self._started_at,
+            leader=self._leader,
+            ready=self._health.effectively_ready(),
+            orgs=tuple(org.tokens.has_token() for org in self._orgs),
+            lanes=self._pipeline.status_lanes(now),
+            checkpoints=self._pipeline.status_checkpoints(),
+            egress=self._pipeline.status_egress(),
+        )
 
     @classmethod
     def build(cls, cfg: Config) -> App:
@@ -1187,6 +1254,7 @@ class App:
             metrics=metrics,
             governor=governor,
             tracing=tracing,
+            observe_checkpoints=cfg.service.status_endpoint,
         )
 
         # Readiness degradation: a composite of independent predicates, first
@@ -1276,6 +1344,7 @@ class App:
             await self._run()
         finally:
             try:
+                self._leader = False
                 self._metrics.leader.set(0)
                 self._health.set_not_ready()
                 with contextlib.suppress(TimeoutError):
@@ -1340,6 +1409,7 @@ class App:
         current: _Acquisition | None = None
 
         def _mark_standby() -> None:
+            self._leader = False
             self._metrics.leader.set(0)
             self._health.set_not_ready("standby")
 
@@ -1376,6 +1446,7 @@ class App:
 
         async def on_acquire() -> None:
             nonlocal current
+            self._leader = True
             self._metrics.leader.set(1)
             self._health.set_ready()
             log.info("sf2loki ready — streaming to Loki")
@@ -1405,8 +1476,9 @@ class App:
         try:
             await self._coordinator.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
         finally:
-            # Drain the active acquisition (if any) even when the coordinator
-            # returns without an on_lose (e.g. NoopCoordinator on global stop).
+            # A coordinator can exit without on_lose (e.g. NoopCoordinator on
+            # global stop). It no longer confirms leadership during the drain.
+            self._leader = False
             await _stop_acquisition()
 
         # Surface a pipeline crash after clean resource shutdown so the process

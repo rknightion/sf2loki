@@ -623,6 +623,9 @@ compose `stop_grace_period`) if you raise `shutdown_grace`.
 > the Docker `HEALTHCHECK` on an HA replica) use `/healthz` instead, exactly the same trap the
 > Kubernetes readinessProbe-vs-livenessProbe warning below describes.
 
+For diagnostics rather than probes, use [`/statusz`](docs/troubleshooting.md#dashboards-are-dark-but-the-daemon-is-running)
+on the same listener.
+
 **Run exactly one ACTIVE replica** (stop-then-start rollout, not overlapping) — the Pub/Sub API
 delivers events independently per subscriber connection, so a second active instance
 double-delivers. For automatic failover, choose a [file, Kubernetes or object-store

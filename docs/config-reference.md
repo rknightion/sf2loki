@@ -288,6 +288,7 @@
 | `log_level` | `Literal['debug', 'info', 'warning', 'warn', 'error', 'critical']` | info | no | Application log level: debug \| info \| warning \| error \| critical (case-insensitive). |
 | `log_format` | `Literal['json', 'logfmt']` | json | no | Application log output format. |
 | `health_addr` | `str` | ":8080" | no | Address to bind the health-check HTTP server. |
+| `status_endpoint` | `bool` | true | no | Serve the runtime summary at /statusz on the existing health listener. Set false to disable it without changing the health probes. |
 | `shutdown_grace` | `Duration` | 25s | no | Grace period allowed for in-flight work to finish on shutdown. |
 | `unready_after_sink_failing` | `Duration` | 15m | no | /readyz reports 503 when Loki pushes have been failing continuously for this long (data is retried and safe, but the instance is degraded and an orchestrator should surface it). 0 disables the readiness degradation. |
 | `telemetry` | `TelemetryConfig` |  | no | OTLP metrics and optional stage traces. |
