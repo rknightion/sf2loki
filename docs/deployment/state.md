@@ -56,11 +56,28 @@ legacy unprefixed key as a migration fallback). Run `sf2loki state show` (option
 with `--key 'org=<name>:*'`) to see the exact key as it actually exists in the
 configured store rather than guessing the prefix.
 
-Backfill runs (`sf2loki backfill`) use a *separate* state file
-(`<state file>-backfill<suffix>`) with keys shaped `backfill:{interval}:{event_type}`
-(or `backfill:org={name}:{interval}:{event_type}`) — point `--config` at a config whose
-`state.file.path` resolves to that file (or just inspect the file directly) if a
-backfill run itself is stuck; it never shares state with the live daemon.
+## Backfill checkpoints
+
+`sf2loki backfill` uses the configured backend but keeps its checkpoint document
+separate from the daemon's. The file lock or conditional object write applies to the
+whole document, not just to one checkpoint key.
+
+| `state.store` | Backfill target |
+| --- | --- |
+| `file` | Sibling of `state.file.path`, named `<stem>-backfill<suffix>` (for example, `state-backfill.json`). |
+| `s3` | Same bucket, with `-backfill` appended to `state.s3.key`. |
+| `gcs` | Same bucket, with `-backfill` appended to `state.gcs.object_name`. |
+
+Backfill keys are shaped `backfill:{interval}:{event_type}` or
+`backfill:org={name}:{interval}:{event_type}`. To inspect them with `sf2loki state show`,
+use a separate config that points directly to the backfill target in the table.
+
+File-backed deployments keep resuming from the existing sibling file. Earlier versions
+wrote that local file even with `s3` or `gcs` configured. Remote deployments now need
+read and write access to the suffixed object. Copy any retained backfill file to that
+object before resuming if it does not already exist. Without that checkpoint, backfill
+resumes from the supplied `--since` date and can push duplicate rows. Leave the daemon's
+checkpoint document untouched.
 
 ## `set` vs `delete`, and the duplicate-window consequence
 
