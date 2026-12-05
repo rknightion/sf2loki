@@ -258,6 +258,9 @@ a sawtooth on `sf2loki_pubsub_reconnects` and `sf2loki_auth_refreshes` roughly e
 session-timeout interval is your org's timeout at work, not a fault. To reduce the churn, raise the
 integration user's session timeout (a profile-level Session Settings override works) and set
 `salesforce.token_ttl` to match so proactive re-mints land before Salesforce kills the session.
+The minimum is `2m`. If an earlier override was below `2m`, use an explicit duration such as
+`15m` when it matches your session timeout, or remove the override if the `1h` default is
+appropriate. Check both YAML and `SF2LOKI_SALESFORCE__TOKEN_TTL` in the environment.
 
 ## Configuration
 
@@ -306,6 +309,9 @@ What sf2loki needs from your Grafana Cloud stack, and where to find it:
   same stack. `service.telemetry.basic_auth_user` defaults to the Loki `tenant_id` when unset,
   which 401s on Grafana Cloud; set it explicitly (see
   [`config.docker.yaml`](config.docker.yaml)'s `GC_OTLP_USER` vs `GC_LOKI_USER`).
+
+Keep credentials in the separate fields above, not in the URL. See
+[Loki and OTLP URL credentials](docs/configuration/index.md#loki-and-otlp-url-credentials).
 
 ### Verify your setup
 
@@ -372,6 +378,17 @@ Set **either** top-level `salesforce:` (single-org) **or** `orgs:` (multi-org), 
 names must be unique (letters, digits, `_`, `-`). Every entry gets an `org` stream label plus its own
 `sf_org_id` and `environment` labels (they can differ per org); the overlap guard runs per org, so the
 same category on two *different* orgs is fine. Single-org configs are unchanged and bit-identical.
+
+Before upgrading an existing `orgs:` deployment or switching from `salesforce:` to `orgs:`, remove
+`org`, `environment` and `sf_org_id` from `sink.loki.labels`, including values supplied by
+`SF2LOKI_SINK__LOKI__LABELS` or its nested environment variables. The config now rejects them
+rather than assigning the same identity to every org. Use `orgs[].name` for `org` (this also names
+the checkpoint prefix). Set `orgs[].salesforce.environment` to
+`production` or `sandbox` as appropriate. `sf_org_id` comes from `orgs[].salesforce.org_id` when
+set, or from Salesforce userinfo using that org's token. Use `job` or `service_name` for shared
+labels. A custom single-org `environment` label such as `prod-eu` is not a per-org Salesforce
+environment. Update queries that relied on such an override; the fix does not relabel existing Loki
+streams.
 
 Operational notes:
 
@@ -499,11 +516,13 @@ sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
 
-`--since`/`--until` are `YYYY-MM-DD` (UTC); `--until` defaults to now. `--event-types` defaults to
-the types configured under `sources.eventlogfile.event_types` (or discovers all types the org
-produces if only `["*"]` is configured). `--concurrency` (default 2) bounds concurrent file
-downloads. Configured `sources.eventlogfile.transforms` (PII redaction) apply to backfilled rows
-too; sampling does not.
+`--since`/`--until` are `YYYY-MM-DD` (UTC); `--until` defaults to now. Pass comma-separated bare
+EventType names (ASCII letters, digits and underscores), or pass `--event-types '*'` on its own
+to discover all types for the selected interval, even if the config names specific types. Without
+the flag, backfill uses the named types in `sources.eventlogfile.event_types` and falls back to
+discovery if there are none. See the [CLI reference](docs/reference/cli.md#sf2loki-backfill).
+`--concurrency` (default 2) bounds concurrent file downloads. Configured
+`sources.eventlogfile.transforms` (PII redaction) apply to backfilled rows too; sampling does not.
 
 Loki rejects samples with timestamps older than its out-of-order window
 (`reject_old_samples_max_age`, default 168h/7d), so there are two strategies for pushing history:

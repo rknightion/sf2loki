@@ -14,18 +14,15 @@ import httpx
 import jwt
 import tenacity
 
-from sf2loki.config import SalesforceConfig
+from sf2loki.config import REFRESH_SKEW, SalesforceConfig
 from sf2loki.obs.metrics import Metrics
 
 # JWT assertion lifetime — Salesforce rejects exp > 3 minutes in the future.
 _JWT_LIFETIME: timedelta = timedelta(seconds=180)
 
-# Proactive refresh skew: re-mint when less than this time remains on the token.
-_REFRESH_SKEW: timedelta = timedelta(seconds=60)
-
 
 class AuthError(Exception):
-    """Raised when the Salesforce token endpoint returns a non-retryable error."""
+    """Raised when Salesforce authentication or userinfo resolution fails."""
 
 
 def _should_retry(exc: BaseException) -> bool:
@@ -45,6 +42,26 @@ class _TokenEndpointError(Exception):
         self.status_code = status_code
 
 
+def _userinfo_rejects_token(response: httpx.Response) -> bool:
+    if response.status_code == 401:
+        return True
+    if response.status_code != 403:
+        return False
+
+    # A missing openid scope can also give 403. Match codes, not descriptions.
+    markers = ("Bad_OAuth_Token", "INVALID_SESSION_ID")
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text.strip() in markers
+    entries = body if isinstance(body, list) else [body]
+    return any(
+        isinstance(entry, dict)
+        and (entry.get("error") in markers or entry.get("errorCode") in markers)
+        for entry in entries
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class AccessToken:
     """A Salesforce access token with its associated metadata."""
@@ -59,7 +76,8 @@ class TokenProvider:
 
     Tokens are cached in memory; the cache is cleared either reactively via
     :meth:`invalidate` (called by callers that receive a 401) or proactively
-    when the token is within :data:`_REFRESH_SKEW` of expiry.
+    when the remaining lifetime reaches a quarter of the configured TTL,
+    capped at :data:`~sf2loki.config.REFRESH_SKEW`.
 
     Thread-/task-safety: an :class:`asyncio.Lock` ensures that concurrent
     ``await token()`` calls do not double-mint.
@@ -76,7 +94,9 @@ class TokenProvider:
         self._client = client
         self._cached: AccessToken | None = None
         self._org_id_cached: str | None = None
+        self._org_id_lock = asyncio.Lock()
         self._lock: asyncio.Lock = asyncio.Lock()
+        self._rejected_during_mint: str | None = None
         self._metrics = metrics if metrics is not None else Metrics()
 
     # ------------------------------------------------------------------
@@ -100,8 +120,16 @@ class TokenProvider:
             cached = self._cached
             if self._is_valid(cached):
                 return cached
-            self._cached = await self._mint_token()
-        return self._cached
+            try:
+                minted = await self._mint_token()
+                # A refresh can reissue the same bearer value. Do not put it
+                # back if a caller saw it rejected while the mint was pending.
+                if minted.value == self._rejected_during_mint:
+                    raise AuthError("token endpoint reissued a rejected access token")
+                self._cached = minted
+                return minted
+            finally:
+                self._rejected_during_mint = None
 
     async def org_id(self) -> str:
         """Return the Salesforce organisation ID.
@@ -116,39 +144,58 @@ class TokenProvider:
         if self._org_id_cached is not None:
             return self._org_id_cached
 
+        # Separate from the mint lock: this resolution may itself mint a token.
+        async with self._org_id_lock:
+            if self._org_id_cached is None:
+                self._org_id_cached = await self._resolve_org_id()
+            return self._org_id_cached
+
+    async def _resolve_org_id(self) -> str:
         tok = await self.token()
-        userinfo_url = f"{tok.instance_url}/services/oauth2/userinfo"
+        response = await self._fetch_userinfo(tok)
+        if _userinfo_rejects_token(response):
+            self.invalidate(tok)
+            tok = await self.token()
+            response = await self._fetch_userinfo(tok)
+            if _userinfo_rejects_token(response):
+                # Do not report the rejected replacement as ready or reuse it later.
+                self.invalidate(tok)
 
-        async def _fetch() -> str:
-            response = await self._client.get(
-                userinfo_url,
-                headers={"Authorization": f"Bearer {tok.value}"},
-            )
-            if not response.is_success:
-                raise _TokenEndpointError(response.status_code, response.text, "userinfo endpoint")
-            organization_id: str = response.json()["organization_id"]
-            return organization_id
+        if not response.is_success:
+            # This error is logged by callers. Omit the raw response and URL.
+            raise AuthError(f"userinfo endpoint HTTP {response.status_code}")
+        organization_id: str = response.json()["organization_id"]
+        return organization_id
 
-        # Same policy as token minting: transient 5xx/transport blips at
-        # startup are retried; 4xx fails fast (a network hiccup here used to
-        # crash the whole process).
+    async def _fetch_userinfo(self, tok: AccessToken) -> httpx.Response:
+        # Keep transient retries separate from the single session recovery attempt.
         try:
             async for attempt in self._retry_policy():
                 with attempt:
-                    self._org_id_cached = await _fetch()
-                    return self._org_id_cached
-        except tenacity.RetryError as exc:
-            cause = exc.last_attempt.exception()
-            raise AuthError(f"userinfo endpoint unreachable after retries: {cause}") from cause
-        except _TokenEndpointError as exc:
-            # 4xx: not retried; surface immediately.
-            raise AuthError(str(exc)) from exc
+                    response = await self._client.get(
+                        f"{tok.instance_url}/services/oauth2/userinfo",
+                        headers={"Authorization": f"Bearer {tok.value}"},
+                    )
+                    if response.status_code >= 500:
+                        raise _TokenEndpointError(response.status_code, "server error", "userinfo")
+                    return response
+        except tenacity.RetryError:
+            raise AuthError("userinfo endpoint unreachable after retries") from None
 
-        # Defensive fallback if the retry iterator ends without a result.
         raise AuthError("userinfo fetch failed unexpectedly")  # pragma: no cover
 
-    def invalidate(self) -> None:
-        """Clear the cached token (call when a downstream caller receives a 401)."""
+    def invalidate(self, failed: AccessToken | None = None) -> None:
+        """Clear the cache if it still holds the rejected bearer value.
+
+        Pass the token sent with the failed request. Without it, clear the
+        cache unconditionally. A different cached token may still be rejected
+        on retry; this does not change the caller's retry budget.
+        """
+        if failed is not None:
+            if self._cached is None or self._cached.value != failed.value:
+                return
+            if self._lock.locked():
+                self._rejected_during_mint = failed.value
         self._cached = None
 
     def has_token(self) -> bool:
@@ -163,12 +210,12 @@ class TokenProvider:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_valid(token: AccessToken | None) -> TypeGuard[AccessToken]:
+    def _is_valid(self, token: AccessToken | None) -> TypeGuard[AccessToken]:
         """Return True if *token* is present and not near expiry."""
         if token is None:
             return False
-        return datetime.now(UTC) < token.expires_at - _REFRESH_SKEW
+        skew = min(REFRESH_SKEW, self._cfg.token_ttl / 4)
+        return datetime.now(UTC) < token.expires_at - skew
 
     def _mint_jwt(self) -> str:
         """Mint a signed RS256 JWT assertion for the token endpoint."""

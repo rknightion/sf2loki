@@ -10,10 +10,11 @@ from importlib.metadata import version as _pkg_version
 from pathlib import Path
 
 import uvloop
+from pydantic import ValidationError
 
 from sf2loki import __version__, configdoc
 from sf2loki.app import App
-from sf2loki.config import ConfigError, load
+from sf2loki.config import EVENT_TYPE_WILDCARD, ConfigError, EventLogFileTypeConfig, load
 from sf2loki.sinks.loki.labels import (
     ALLOWED_LABELS,
     RESERVED_STATIC_LABELS,
@@ -53,6 +54,21 @@ _CONFIG_ERROR_EXIT_CODE = 2
 _STATIC_LABEL_ERROR = "sf2loki: invalid sink.loki.labels; supported static keys: " + ", ".join(
     sorted(ALLOWED_LABELS - RESERVED_STATIC_LABELS)
 )
+
+
+def _parse_backfill_event_types(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    try:
+        names = [EventLogFileTypeConfig(name=part.strip()).name for part in value.split(",")]
+    except ValidationError as exc:
+        message = exc.errors(include_url=False)[0]["msg"]
+        raise ConfigError(f"--event-types: {message}") from exc
+    if EVENT_TYPE_WILDCARD in names and len(names) != 1:
+        raise ConfigError(
+            f"--event-types: {EVENT_TYPE_WILDCARD!r} cannot be combined with other entries"
+        )
+    return names
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -126,7 +142,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     backfill_parser.add_argument(
         "--event-types",
         default=None,
-        help="Comma-separated ELF EventTypes to backfill (default: the configured types).",
+        help="Comma-separated ELF EventType names, or '*' alone to discover types for "
+        "the selected interval (default: use config).",
     )
     backfill_parser.add_argument(
         "--interval",
@@ -144,7 +161,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--concurrency",
         type=int,
         default=2,
-        help="Concurrent file downloads (each spools up to 8 MiB).",
+        help=(
+            "Maximum open files, including the file being pushed (spools roll to disk after "
+            "8 MiB each; rows stream into one batch at a time)."
+        ),
     )
     backfill_parser.add_argument(
         "--org",
@@ -159,6 +179,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "docs/deployment/state.md for stuck-watermark recovery).",
     )
     state_subparsers = state_parser.add_subparsers(dest="state_command", required=True)
+    state_force_help = (
+        "Bypass the exclusive state-file lock and the HA refusal. "
+        "Use only after stopping all daemons that share the state store."
+    )
 
     state_show_parser = state_subparsers.add_parser(
         "show", help="Pretty-print checkpoints from the configured store (nothing is redacted)."
@@ -169,36 +193,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="*",
         help="fnmatch glob to filter checkpoint keys (default: show all).",
     )
-    state_show_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_show_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     state_set_parser = state_subparsers.add_parser(
         "set", help="CAS-safe write of a single checkpoint key."
     )
     state_set_parser.add_argument("key")
     state_set_parser.add_argument("value")
-    state_set_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_set_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     state_delete_parser = state_subparsers.add_parser(
         "delete",
         help="Remove a checkpoint key so its source restarts from its preset/lookback.",
     )
     state_delete_parser.add_argument("key")
-    state_delete_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Bypass the file store's exclusive lock (unsafe if the daemon is "
-        "actually still running against the same state file).",
-    )
+    state_delete_parser.add_argument("--force", action="store_true", help=state_force_help)
 
     args = parser.parse_args(argv)
 
@@ -218,6 +227,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             since = parse_backfill_date(args.since)
             until = parse_backfill_date(args.until) if args.until else None
+            event_types = _parse_backfill_event_types(args.event_types)
             cfg = load(args.config)
             org, note = select_org(cfg, args.org)
             # Capture the org identity BEFORE as_single_org_view drops org.name,
@@ -239,11 +249,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _CONFIG_ERROR_EXIT_CODE
         if note:
             print(f"sf2loki: {note}", file=sys.stderr)
-        event_types = (
-            [t.strip() for t in args.event_types.split(",") if t.strip()]
-            if args.event_types
-            else None
-        )
         return uvloop.run(
             run_backfill(
                 cfg,

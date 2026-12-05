@@ -1,8 +1,8 @@
 """Configuration: pydantic models loaded from YAML and/or env, with file-injected secrets.
 
 Precedence (highest first): environment (``SF2LOKI_*`` with ``__`` nesting) >
-YAML file > model defaults. Secrets come from ``*_file`` paths or inline; a
-missing/unreadable secret file is fatal at load time (no silent blanks).
+YAML file > model defaults. A nonblank inline secret takes precedence over its
+``*_file`` path. Otherwise, a configured secret file must be readable and nonblank.
 """
 
 from __future__ import annotations
@@ -22,12 +22,19 @@ from pydantic import (
     Field,
     SecretStr,
     ValidationError,
+    field_validator,
     model_validator,
 )
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
+)
+
+from sf2loki.sinks.loki.labels import (
+    MULTI_ORG_RESERVED_STATIC_LABELS,
+    LabelGuardError,
+    guard_static_labels,
 )
 
 
@@ -78,6 +85,10 @@ def _parse_duration(value: object) -> object:
 
 
 Duration = Annotated[timedelta, BeforeValidator(_parse_duration)]
+
+# Maximum time before the assumed expiry at which the provider refreshes a token.
+REFRESH_SKEW = timedelta(seconds=60)
+_MIN_TOKEN_TTL = 2 * REFRESH_SKEW
 
 
 # ---------------------------------------------------------------------------
@@ -216,12 +227,23 @@ class SalesforceConfig(StrictModel):
             "Assumed access-token lifetime (Salesforce returns no expires_in for "
             "these flows; the real lifetime is the org's session timeout, which "
             "can be as short as 15m). Refresh is also reactive on 401, so this "
-            "only tunes proactive re-mint cadence."
+            "only tunes proactive re-mint cadence. Minimum: 2m."
         ),
     )
     limits: SalesforceLimitsConfig = Field(
         default_factory=SalesforceLimitsConfig, description="Org-limits metric poller settings."
     )
+
+    @field_validator("token_ttl")
+    @classmethod
+    def _validate_token_ttl(cls, ttl: timedelta) -> timedelta:
+        if ttl < _MIN_TOKEN_TTL:
+            raise ValueError(
+                f"salesforce.token_ttl of {ttl.total_seconds()}s is below the "
+                f"{_MIN_TOKEN_TTL.total_seconds() / 60:g}m minimum (twice the "
+                f"{REFRESH_SKEW.total_seconds():g}s proactive refresh skew)"
+            )
+        return ttl
 
     @model_validator(mode="after")
     def _resolve_login_url_and_validate_mode(self) -> SalesforceConfig:
@@ -427,7 +449,17 @@ class EventLogObjectConfig(StrictModel):
     )
     lookback: Duration = Field(
         default=timedelta(hours=1),
-        description="Initial window to fetch on first run (no checkpoint).",
+        description="Initial history to fetch without a checkpoint, measured back from the cutoff.",
+    )
+    settle_window: Duration = Field(
+        default=timedelta(0),
+        ge=timedelta(0),
+        description=(
+            "Poll only timestamps strictly before local UTC now minus this duration. "
+            "Adds ingest delay to reduce the risk of missing late-visible rows. "
+            "Defaults to 5m for big_object: true and 0 for standard and custom objects. "
+            "Set explicitly to 0 to disable."
+        ),
     )
     sample: SampleRate = Field(
         default=1.0,
@@ -460,6 +492,12 @@ class EventLogObjectConfig(StrictModel):
             "ASC path (streamed page-by-page, already bounded)."
         ),
     )
+
+    @model_validator(mode="after")
+    def _default_big_object_settle_window(self) -> EventLogObjectConfig:
+        if self.big_object and "settle_window" not in self.model_fields_set:
+            self.settle_window = timedelta(minutes=5)
+        return self
 
 
 class EventLogObjectsConfig(StrictModel):
@@ -966,9 +1004,11 @@ class LokiConfig(StrictModel):
     labels: dict[str, str] = Field(
         default_factory=dict,
         description=(
-            "Static stream labels merged onto every push (job + sf_org_id are added automatically)."
+            "Static stream labels merged onto every push. With `orgs`, only `job` and "
+            "`service_name` may be set here; `org`, `environment` and `sf_org_id` belong "
+            "to each org. Single-org overrides are unchanged."
         ),
-        examples=[{"environment": "prod"}],
+        examples=[{"service_name": "salesforce"}],
     )
     structured_metadata_fields: list[str] = Field(
         default_factory=list,
@@ -1418,6 +1458,29 @@ class Config(BaseSettings):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _validate_multi_org_static_labels(self) -> Config:
+        if self.orgs:
+            try:
+                guard_static_labels(
+                    self.sink.loki.labels, reserved=MULTI_ORG_RESERVED_STATIC_LABELS
+                )
+            except LabelGuardError as exc:
+                # The guard reports unknown keys first. Include any reserved keys
+                # in the remedy so users can fix both problems in one edit.
+                reserved = sorted(self.sink.loki.labels.keys() & MULTI_ORG_RESERVED_STATIC_LABELS)
+                if not reserved:
+                    raise ValueError(f"Invalid sink.loki.labels: {exc}") from exc
+                raise ValueError(
+                    f"{exc}. With 'orgs', remove these keys from sink.loki.labels: "
+                    f"{', '.join(reserved)}. "
+                    "Per-org labels: org comes from orgs[].name; environment comes from "
+                    "orgs[].salesforce.environment (production or sandbox); sf_org_id comes "
+                    "from orgs[].salesforce.org_id if set, otherwise from Salesforce userinfo "
+                    "using that org's token."
+                ) from exc
+        return self
+
     def resolved_orgs(self) -> list[OrgConfig]:
         """Normalise single-org and multi-org configs into one org list.
 
@@ -1478,12 +1541,12 @@ def as_single_org_view(cfg: Config, org: OrgConfig) -> Config:
 def _resolve_secret_file(
     file: Path | None, existing: SecretStr | None, what: str
 ) -> SecretStr | None:
-    if existing is not None:
+    if existing is not None and existing.get_secret_value().strip():
         return existing
     if file is None:
         return None
     try:
-        return SecretStr(file.read_text().strip())
+        value = file.read_text().strip()
     except PermissionError as exc:
         raise ConfigError(
             f"cannot read {what} from {file}: permission denied. The service runs "
@@ -1494,6 +1557,9 @@ def _resolve_secret_file(
         ) from exc
     except OSError as exc:
         raise ConfigError(f"cannot read {what} from {file}: {exc}") from exc
+    if not value:
+        raise ConfigError(f"{what} file {file} is empty or contains only whitespace")
+    return SecretStr(value)
 
 
 def _resolve_salesforce_secrets(sf: SalesforceConfig, *, where: str = "") -> None:

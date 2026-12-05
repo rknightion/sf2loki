@@ -296,7 +296,7 @@ class EventLogFileClient:
             async with self._client.stream("GET", url, headers=headers) as response:
                 self._record_server_date(response)
                 if response.status_code == 401 and attempt == 0:
-                    self._tokens.invalidate()
+                    self._tokens.invalidate(tok)
                     tok = await self._tokens.token()
                     continue
 

@@ -33,6 +33,15 @@ services:
       # (770 + chown, not a permissive 777 — matches `sf2loki doctor`'s own hint).
       - ./state:/var/lib/sf2loki
     command: ["--config", "/etc/sf2loki/config.yaml"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      # eventlogfile_client.py spools EventLogFile bodies above 8 MiB to /tmp.
+      # Spilled bytes count towards the container memory limit on tmpfs.
+      - /tmp:uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec
     ports:
       # Loopback-only by default: the health endpoints are unauthenticated, so
       # don't expose them to the network. Change to "8080:8080" if an external
@@ -43,12 +52,16 @@ services:
     # SIGKILLs mid-drain (default stop_grace_period is only 10s). 35s = 25s +
     # 5s + margin. Raise this if you raise shutdown_grace.
     stop_grace_period: 35s
-    # Bounds worst-case memory: the Loki sink queue (sink.loki.batch.queue_max_bytes,
-    # default 256 MiB) plus the Pub/Sub bridge queue (sources.pubsub.bridge_max_bytes,
-    # default 128 MiB) can both fill during a sink outage, plus Python/uv runtime
-    # overhead. 512m gives headroom above the ~384 MiB queue ceiling without
-    # inviting a much larger straggler batch to OOM the host; raise it if you
-    # raise either queue's byte budget.
+    # Queue budget during a sink outage: sink.loki.batch.queue_max_bytes times
+    # the number of active lane classes, plus sources.pubsub.bridge_max_bytes
+    # for each org with Pub/Sub. config.docker.yaml enables streaming (Pub/Sub)
+    # and bulk (EventLogFile), and sets 128 MiB per lane to keep this limit at 512m.
+    # The derived budget is 2 x 128 MiB + 128 MiB = 384 MiB, leaving 128 MiB
+    # nominal headroom. queue_maxsize also caps entries per lane, so smaller
+    # entries can hit the count bound before the byte budget.
+    # This is not a total memory bound: allow for queue overshoot, Python and
+    # client runtime, in-flight batches, and decoded or encoded copies. Recheck
+    # the limit if you add orgs or raise the queue budgets.
     mem_limit: 512m
     mem_reservation: 128m
     # Note: Docker does NOT restart a container because its HEALTHCHECK fails —

@@ -18,6 +18,16 @@ shape, versions, logs with secrets redacted.
 | `main` (edge container tag, `:main`) | yes — fixes land here first |
 | Older releases | no — upgrade to the latest release |
 
+## Container runtime privileges
+
+The shipped Compose service and Helm chart run as non-root UID `10001`, with a
+read-only root filesystem, all Linux capabilities dropped and privilege escalation
+disabled. The image also keeps `/app` root-owned, independently of those runtime
+settings. In both deployments, checkpoint state and `/tmp` need writable mounts;
+config and secrets do not. See [deployment guidance](deployment/index.md#docker--docker-compose)
+for spool sizing and migration. Removing these protections is an operator decision,
+not a requirement for EventLogFile ingestion.
+
 ## Data handling
 
 ### Credentials and tokens

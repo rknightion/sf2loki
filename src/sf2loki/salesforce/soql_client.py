@@ -5,6 +5,7 @@ Ref: docs/sources/eventlog-objects.md.
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
@@ -48,6 +49,16 @@ def _malformed_response(response: httpx.Response, reason: str) -> SoqlError:
         f"SOQL response {reason} "
         f"(HTTP {response.status_code}, content-type {media_type}, {len(response.content)} bytes)"
     )
+
+
+def escape_soql_string(value: str) -> str:
+    """Escape the contents of a single-quoted SOQL string literal."""
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def is_salesforce_id(value: str) -> bool:
+    """Check the ASCII shape of a 15- or 18-character Salesforce record Id."""
+    return re.fullmatch(r"[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?", value) is not None
 
 
 def to_soql_datetime_literal(value: str) -> str:
@@ -121,8 +132,8 @@ class SoqlClient:
                 response = await self._client.get(url, params=params, headers=headers)
 
                 if response.status_code == 401:
-                    # Invalidate and retry exactly once with a fresh token.
-                    self._tokens.invalidate()
+                    # Retry once without discarding another caller's replacement token.
+                    self._tokens.invalidate(tok)
                     tok = await self._tokens.token()
                     headers = {"Authorization": f"Bearer {tok.value}"}
                     response = await self._client.get(url, params=params, headers=headers)

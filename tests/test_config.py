@@ -94,6 +94,150 @@ def test_missing_secret_file_is_fatal(tmp_path: Path) -> None:
         load(cfg_path)
 
 
+def _write_client_secret_config(tmp_path: Path, inline_yaml: str, secret_file: Path | None) -> Path:
+    cfg_path = tmp_path / "config.yaml"
+    file_field = f"  client_secret_file: {secret_file}\n" if secret_file is not None else ""
+    cfg_path.write_text(
+        "salesforce:\n"
+        "  client_id: cid\n"
+        "  auth_mode: client_credentials\n"
+        "  login_url: https://salesforce.invalid\n"
+        f"  client_secret: {inline_yaml}\n"
+        f"{file_field}"
+        "sink:\n"
+        "  loki:\n"
+        "    url: http://loki.invalid/loki/api/v1/push\n"
+    )
+    return cfg_path
+
+
+@pytest.mark.parametrize(
+    ("inline_yaml", "env_override", "expected"),
+    [
+        ("${TEST_CLIENT_SECRET}", None, "file-placeholder"),
+        ('"   "', None, "file-placeholder"),
+        ("inline-placeholder", "", "file-placeholder"),
+        ("inline-placeholder", " \t", "file-placeholder"),
+        ('" inline-placeholder "', None, " inline-placeholder "),
+        ("inline-placeholder", " env-placeholder ", " env-placeholder "),
+    ],
+    ids=["interpolated", "yaml-blank", "env-empty", "env-blank", "yaml-wins", "env-wins"],
+)
+def test_client_secret_file_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inline_yaml: str,
+    env_override: str | None,
+    expected: str,
+) -> None:
+    secret_file = tmp_path / "client-secret"
+    if expected == "file-placeholder":
+        secret_file.write_text("file-placeholder\n")
+    # In the nonblank cases a missing file proves it was not read.
+    monkeypatch.setenv("TEST_CLIENT_SECRET", "")
+    if env_override is not None:
+        monkeypatch.setenv("SF2LOKI_SALESFORCE__CLIENT_SECRET", env_override)
+    cfg_path = _write_client_secret_config(tmp_path, inline_yaml, secret_file)
+    sf = load(cfg_path).resolved_orgs()[0].salesforce
+    assert sf.client_secret is not None
+    assert sf.client_secret.get_secret_value() == expected
+
+
+@pytest.mark.parametrize("file_configured", [False, True], ids=["unset", "missing"])
+def test_blank_interpolated_client_secret_without_usable_file_is_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_configured: bool
+) -> None:
+    monkeypatch.setenv("TEST_CLIENT_SECRET", "")
+    secret_file = tmp_path / "missing-client-secret" if file_configured else None
+    cfg_path = _write_client_secret_config(tmp_path, "${TEST_CLIENT_SECRET}", secret_file)
+    with pytest.raises(ConfigError) as excinfo:
+        load(cfg_path)
+    message = str(excinfo.value)
+    if secret_file is None:
+        assert "salesforce client secret required for auth_mode=client_credentials" in message
+    else:
+        assert "cannot read salesforce client secret" in message
+        assert str(secret_file) in message
+
+
+@pytest.mark.parametrize("content", ["", " \t\n"], ids=["empty", "whitespace"])
+@pytest.mark.parametrize(
+    ("file_setting", "label"),
+    [
+        ("SALESFORCE__PRIVATE_KEY_FILE", "salesforce private key"),
+        ("SALESFORCE__CLIENT_SECRET_FILE", "salesforce client secret"),
+        ("SINK__LOKI__AUTH_TOKEN_FILE", "loki auth token"),
+        ("SERVICE__TELEMETRY__BASIC_AUTH_TOKEN_FILE", "telemetry basic auth token"),
+        ("SOURCES__TRANSFORM_SALT_FILE", "transform hash salt"),
+    ],
+)
+def test_blank_secret_file_is_fatal_without_echoing_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    content: str,
+    file_setting: str,
+    label: str,
+) -> None:
+    blank_file = tmp_path / "blank-secret"
+    blank_file.write_text(content)
+    monkeypatch.setenv(f"SF2LOKI_{file_setting}", str(blank_file))
+    if file_setting == "SALESFORCE__CLIENT_SECRET_FILE":
+        cfg_path = _write_client_secret_config(tmp_path, "''", None)
+    else:
+        key_file = tmp_path / "key"
+        key_file.write_text("private-key-placeholder")
+        cfg_path = _write_config(tmp_path, key_file)
+    if file_setting == "SERVICE__TELEMETRY__BASIC_AUTH_TOKEN_FILE":
+        monkeypatch.setenv("SF2LOKI_SERVICE__TELEMETRY__ENABLED", "true")
+        monkeypatch.setenv("SF2LOKI_SERVICE__TELEMETRY__AUTH", "basic")
+        monkeypatch.setenv("SF2LOKI_SERVICE__TELEMETRY__BASIC_AUTH_USER", "test-user")
+        monkeypatch.setenv(
+            "SF2LOKI_SERVICE__TELEMETRY__ENDPOINT", "https://otlp.invalid/v1/metrics"
+        )
+    with pytest.raises(ConfigError) as excinfo:
+        load(cfg_path)
+    message = str(excinfo.value)
+    assert label in message
+    assert str(blank_file) in message
+    assert "empty" in message
+    out, err = capsys.readouterr()
+    assert "private-key-placeholder" not in message + out + err + caplog.text
+
+
+def test_optional_blank_inline_secrets_without_files_are_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_file = tmp_path / "key"
+    key_file.write_text("private-key-placeholder")
+    monkeypatch.setenv("SF2LOKI_SINK__LOKI__AUTH_TOKEN", "")
+    monkeypatch.setenv("SF2LOKI_SERVICE__TELEMETRY__BASIC_AUTH_TOKEN", " \t")
+    monkeypatch.setenv("SF2LOKI_SOURCES__TRANSFORM_SALT", " \t")
+
+    cfg = load(_write_config(tmp_path, key_file))
+    assert cfg.sink.loki.auth_token is None
+    assert cfg.service.telemetry.basic_auth_token is None
+    assert cfg.sources.transform_salt is None
+
+
+def test_blank_jwt_private_key_without_file_is_fatal(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "salesforce:\n"
+        "  client_id: cid\n"
+        "  username: service@example.invalid\n"
+        '  private_key: "   "\n'
+        "sink:\n"
+        "  loki:\n"
+        "    url: http://loki.invalid/loki/api/v1/push\n"
+    )
+    with pytest.raises(
+        ConfigError, match="salesforce private key required for auth_mode=jwt_bearer"
+    ):
+        load(cfg_path)
+
+
 def test_missing_required_field_is_config_error(tmp_path: Path) -> None:
     p = tmp_path / "bad.yaml"
     p.write_text("sink:\n  loki:\n    url: http://x\n")  # no salesforce block
@@ -661,6 +805,19 @@ def test_telemetry_basic_auth_unresolvable_is_fatal_at_load(tmp_path: Path) -> N
         load(p)
 
 
+def test_telemetry_basic_auth_blank_inline_tokens_without_files_are_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = _write_telemetry_config(tmp_path, with_loki_creds=False)
+    monkeypatch.setenv("SF2LOKI_SERVICE__TELEMETRY__BASIC_AUTH_USER", "test-user")
+    monkeypatch.setenv("SF2LOKI_SERVICE__TELEMETRY__BASIC_AUTH_TOKEN", " \t")
+    monkeypatch.setenv("SF2LOKI_SINK__LOKI__AUTH_TOKEN", "")
+    with pytest.raises(
+        ConfigError, match=r"service\.telemetry\.auth is 'basic' but no credentials"
+    ):
+        load(p)
+
+
 def test_telemetry_basic_auth_falls_back_to_loki_creds_ok(tmp_path: Path) -> None:
     p = _write_telemetry_config(tmp_path, with_loki_creds=True)
     cfg = load(p)
@@ -701,9 +858,32 @@ def test_salesforce_token_ttl_defaults_to_one_hour() -> None:
     assert cfg.token_ttl == timedelta(hours=1)
 
 
-def test_salesforce_token_ttl_accepts_shorthand() -> None:
-    cfg = SalesforceConfig(client_id="cid", username="svc@example.com", token_ttl="15m")  # type: ignore[arg-type]
-    assert cfg.token_ttl == timedelta(minutes=15)
+@pytest.mark.parametrize(("raw", "minutes"), [("2m", 2), ("15m", 15)])
+def test_salesforce_token_ttl_accepts_shorthand(raw: str, minutes: int) -> None:
+    cfg = SalesforceConfig.model_validate(
+        {"client_id": "cid", "username": "svc@example.com", "token_ttl": raw}
+    )
+    assert cfg.token_ttl == timedelta(minutes=minutes)
+
+
+@pytest.mark.parametrize(
+    ("raw", "seconds"), [("60s", 60), ("30s", 30), ("30", 30), ("0", 0), ("-300", -300)]
+)
+def test_salesforce_token_ttl_rejects_below_floor(tmp_path: Path, raw: str, seconds: int) -> None:
+    key = tmp_path / "k.pem"
+    key.write_text("PK")
+    cfg_path = _write_config(tmp_path, key)
+    cfg_path.write_text(
+        cfg_path.read_text().replace("salesforce:\n", f"salesforce:\n  token_ttl: {raw}\n", 1)
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        load(cfg_path)
+    message = str(excinfo.value)
+    assert "salesforce.token_ttl" in message
+    assert f"{float(seconds)}s" in message
+    assert "2m" in message
+    assert "60s proactive refresh skew" in message
 
 
 def test_apexlog_config_defaults_and_user_validation() -> None:

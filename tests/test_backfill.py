@@ -9,11 +9,16 @@ seam to substitute fakes for.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import importlib.util
 import json
 import re
-from collections.abc import Callable
+import weakref
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -25,9 +30,19 @@ from pydantic import SecretStr
 
 from sf2loki import backfill as backfill_module
 from sf2loki.backfill import parse_backfill_date, run_backfill
+from sf2loki.cli import main
 from sf2loki.config import Config
-from sf2loki.salesforce.eventlogfile_client import EventLogFileMeta
+from sf2loki.model import Batch
+from sf2loki.salesforce.eventlogfile_client import (
+    EventLogFileClient,
+    EventLogFileError,
+    EventLogFileMeta,
+)
+from sf2loki.sinks.base import RetryableSinkError
 from sf2loki.sinks.loki import sink as sink_module
+from sf2loki.state.file_store import FileCheckpointStore
+from sf2loki.state.gcs_store import GcsCheckpointStore
+from sf2loki.state.s3_store import S3CheckpointStore
 
 # ---------------------------------------------------------------------------
 # Fixtures & constants
@@ -36,6 +51,7 @@ from sf2loki.sinks.loki import sink as sink_module
 LOGIN_URL = "https://login.salesforce.com"
 INSTANCE_URL = "https://myorg.my.salesforce.com"
 TOKEN_ENDPOINT = f"{LOGIN_URL}/services/oauth2/token"
+USERINFO_URL = f"{INSTANCE_URL}/services/oauth2/userinfo"
 QUERY_URL = f"{INSTANCE_URL}/services/data/v60.0/query"
 LOKI_URL = "http://loki:3100/loki/api/v1/push"
 
@@ -93,9 +109,12 @@ def _make_cfg(tmp_path, private_key_pem: str, **overrides: object) -> Config:
     return Config(**merged)
 
 
-def _mock_token() -> None:
+def _mock_token() -> respx.Route:
     respx.post(TOKEN_ENDPOINT).mock(
         return_value=httpx.Response(200, json={"access_token": "tok", "instance_url": INSTANCE_URL})
+    )
+    return respx.get(USERINFO_URL).mock(
+        return_value=httpx.Response(200, json={"organization_id": "synthetic-org-a"})
     )
 
 
@@ -318,6 +337,220 @@ async def test_files_pushed_oldest_file_first(tmp_path, private_key_pem: str) ->
     assert second_labels == ["new-row"]
 
 
+class _TrackedRow(dict[str, str]):
+    """A CSV row whose lifetime can be observed without retaining it."""
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+@respx.mock
+async def test_slow_push_bounds_download_lookahead_and_row_retention(
+    tmp_path, private_key_pem: str, monkeypatch: pytest.MonkeyPatch, concurrency: int
+) -> None:
+    cfg = _make_cfg(
+        tmp_path, private_key_pem, sink={"loki": {"batch": {"max_entries": 3, "max_bytes": 200}}}
+    )
+    _mock_token()
+    files = [_file(f"f{i:02}", "Login", _created(1)) for i in range(12)]
+    _mock_list_files({"Login": files})
+    yielded: dict[str, list[weakref.ReferenceType[_TrackedRow]]] = {}
+    oversized = "x" * 65_536
+    first_packets = ["a", "b", "c", oversized, "x" * 120, "y" * 120, "d"]
+
+    async def download(
+        _client: EventLogFileClient, file_meta: EventLogFileMeta
+    ) -> AsyncIterator[dict[str, str]]:
+        refs = yielded[file_meta.id] = []
+        packets = first_packets if file_meta == files[0] else [file_meta.id]
+        for packet in packets:
+            row = _TrackedRow(ROW=packet)
+            refs.append(weakref.ref(row))
+            yield row
+
+    pushes: list[list[str]] = []
+    before_first_push_finishes: tuple[int, int] | None = None
+    live_rows_during_pushes: list[int] = []
+    retained_first_file_rows: list[int] = []
+    state_path = tmp_path / "state-backfill.json"
+
+    async def push(_sink: sink_module.LokiSink, batch: Batch) -> None:
+        nonlocal before_first_push_finishes
+        packets = [_row_label(entry.line) for entry in batch.entries]
+        if not pushes:
+            # Suspend the sink while immediately runnable downloads get a turn.
+            gate = asyncio.Event()
+            asyncio.get_running_loop().call_soon(gate.set)
+            await gate.wait()
+            before_first_push_finishes = (len(yielded), len(yielded[files[0].id]))
+        live_rows_during_pushes.append(
+            sum(ref() is not None for refs in yielded.values() for ref in refs)
+        )
+        if packets == [files[1].id]:
+            retained_first_file_rows.append(sum(ref() is not None for ref in yielded[files[0].id]))
+            saved = json.loads(state_path.read_text())
+            assert json.loads(saved["backfill:Daily:Login"])["done_ids"] == [files[0].id]
+        elif not retained_first_file_rows:
+            assert not state_path.exists()
+        pushes.append(packets)
+        assert len(batch.entries) <= 3
+        assert sum(len(e.line.encode("utf-8")) for e in batch.entries) <= 200 or packets == [
+            oversized
+        ]
+
+    monkeypatch.setattr(EventLogFileClient, "download", download)
+    monkeypatch.setattr(sink_module.LokiSink, "push", push)
+    assert (
+        await run_backfill(
+            cfg,
+            since=datetime(2026, 6, 1, tzinfo=UTC),
+            until=None,
+            event_types=None,
+            interval="Daily",
+            ingest_timestamps=False,
+            concurrency=concurrency,
+        )
+        == 0
+    )
+
+    assert before_first_push_finishes is not None
+    files_ahead, rows_yielded = before_first_push_finishes
+    assert files_ahead == concurrency
+    assert 0 < rows_yielded < len(first_packets)
+    assert max(live_rows_during_pushes) <= concurrency + 1
+    assert retained_first_file_rows == [0]
+    assert pushes == [
+        ["a", "b", "c"],
+        [oversized],
+        first_packets[4:5],
+        first_packets[5:7],
+        *[[file.id] for file in files[1:]],
+    ]
+
+
+@pytest.mark.parametrize("interruption", ["retry_exhaustion", "cancel", "parse_error"])
+@respx.mock
+async def test_interrupted_file_closes_prefetch_without_committing(
+    tmp_path, private_key_pem: str, monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem, sink={"loki": {"batch": {"max_entries": 1}}})
+    _mock_token()
+    files = [_file(f"f{i}", "Login", _created(1)) for i in range(4)]
+    _mock_list_files({"Login": files})
+    streaming: set[str] = set()
+    closed: set[str] = set()
+    pending_fetch_started = asyncio.Event()
+
+    async def download(
+        _client: EventLogFileClient, file_meta: EventLogFileMeta
+    ) -> AsyncIterator[dict[str, str]]:
+        file_id = file_meta.id
+        streaming.add(file_id)
+        try:
+            if file_id == "f2":
+                pending_fetch_started.set()
+                await asyncio.Event().wait()
+            yield {"ROW": file_id}
+            if file_id == "f0" and interruption == "parse_error":
+                raise EventLogFileError("synthetic late CSV parse failure")
+            yield {"ROW": f"{file_id}-second"}
+        finally:
+            if file_id == "f2":
+                # Cancellation must settle the in-flight download, not merely signal it.
+                gate = asyncio.Event()
+                asyncio.get_running_loop().call_soon(gate.set)
+                await gate.wait()
+            closed.add(file_id)
+
+    attempts: list[str] = []
+    closed_during_push: list[set[str]] = []
+
+    async def push(_sink: sink_module.LokiSink, batch: Batch) -> None:
+        await pending_fetch_started.wait()
+        attempts.extend(_row_label(entry.line) for entry in batch.entries)
+        closed_during_push.append(closed.copy())
+        if interruption == "retry_exhaustion":
+            raise RetryableSinkError("synthetic outage")
+        if interruption == "cancel":
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(EventLogFileClient, "download", download)
+    monkeypatch.setattr(sink_module.LokiSink, "push", push)
+    monkeypatch.setattr(backfill_module, "_RETRY_BACKOFF_BASE", 0.0)
+    run = asyncio.create_task(
+        run_backfill(
+            cfg,
+            since=datetime(2026, 6, 1, tzinfo=UTC),
+            until=None,
+            event_types=None,
+            interval="Daily",
+            ingest_timestamps=False,
+            concurrency=3,
+        )
+    )
+    async with asyncio.timeout(5):
+        if interruption == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        else:
+            assert await run == (1 if interruption == "retry_exhaustion" else 0)
+
+    expected_attempts = (
+        backfill_module._MAX_CONSECUTIVE_PUSH_FAILURES if interruption == "retry_exhaustion" else 1
+    )
+    assert attempts == ["f0"] * expected_attempts
+    assert not any(closed_during_push)
+    assert streaming == closed == {"f0", "f1", "f2"}
+    assert not (tmp_path / "state-backfill.json").exists()
+
+
+@respx.mock
+async def test_empty_and_filtered_files_do_not_advance_checkpoint(
+    tmp_path, private_key_pem: str
+) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        sources={
+            "eventlogfile": {"transforms": [{"action": "drop_row", "match": {"ROW": "drop"}}]}
+        },
+    )
+    _mock_token()
+    files = [_file(file_id, "Login", _created(1)) for file_id in ["a", "b", "c", "d"]]
+    _mock_list_files({"Login": files})
+    _mock_downloads(
+        {
+            "a": CSV_HEADER,
+            "b": _csv([(_ts(1), "drop")]),
+            "c": _csv([(_ts(1), "keep")]),
+            "d": CSV_HEADER,
+        }
+    )
+    route = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    assert (
+        await run_backfill(
+            cfg,
+            since=datetime(2026, 6, 1, tzinfo=UTC),
+            until=None,
+            event_types=None,
+            interval="Daily",
+            ingest_timestamps=False,
+            concurrency=2,
+        )
+        == 0
+    )
+
+    values = _all_values(_decode_pushes(route))
+    assert [_row_label(value[1]) for value in values] == ["keep"]  # type: ignore[arg-type]
+    saved = json.loads((tmp_path / "state-backfill.json").read_text())
+    assert json.loads(saved["backfill:Daily:Login"]) == {
+        "last_created": files[2].created_date,
+        "done_ids": ["c"],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Backfill label vs --ingest-timestamps
 # ---------------------------------------------------------------------------
@@ -327,8 +560,8 @@ async def test_files_pushed_oldest_file_first(tmp_path, private_key_pem: str) ->
 async def test_default_strategy_adds_backfill_label_and_true_timestamps(
     tmp_path, private_key_pem: str
 ) -> None:
-    cfg = _make_cfg(tmp_path, private_key_pem)
-    _mock_token()
+    cfg = _make_cfg(tmp_path, private_key_pem, salesforce={"environment": "sandbox"})
+    userinfo = _mock_token()
     f1 = _file("f1", "Login", _created(1))
     _mock_list_files({"Login": [f1]})
     row_ts = _ts(1)
@@ -348,9 +581,16 @@ async def test_default_strategy_adds_backfill_label_and_true_timestamps(
     assert code == 0
     body = _decode_pushes(route)[0]
     stream = body["streams"][0]  # type: ignore[index]
-    assert stream["stream"]["backfill"] == "true"  # type: ignore[index]
-    assert stream["stream"]["source"] == "eventlogfile"  # type: ignore[index]
-    assert stream["stream"]["event_type"] == "Login"  # type: ignore[index]
+    assert stream["stream"] == {  # type: ignore[index]
+        "job": "sf2loki",
+        "service_name": "sf2loki",
+        "environment": "sandbox",
+        "sf_org_id": "synthetic-org-a",
+        "source": "eventlogfile",
+        "event_type": "Login",
+        "backfill": "true",
+    }
+    assert userinfo.call_count == 1
     pushed_ts_ns = int(stream["values"][0][0])  # type: ignore[index]
     expected = datetime.strptime(row_ts, "%Y%m%d%H%M%S.%f").replace(tzinfo=UTC)
     assert abs(pushed_ts_ns - int(expected.timestamp() * 1_000_000_000)) < 1_000_000_000
@@ -360,7 +600,7 @@ async def test_default_strategy_adds_backfill_label_and_true_timestamps(
 async def test_ingest_timestamps_mode_preserves_event_time_no_backfill_label_monotonic(
     tmp_path, private_key_pem: str
 ) -> None:
-    cfg = _make_cfg(tmp_path, private_key_pem)
+    cfg = _make_cfg(tmp_path, private_key_pem, salesforce={"environment": "sandbox"})
     _mock_token()
     f1 = _file("f1", "Login", _created(1))
     _mock_list_files({"Login": [f1]})
@@ -384,7 +624,14 @@ async def test_ingest_timestamps_mode_preserves_event_time_no_backfill_label_mon
     assert code == 0
     body = _decode_pushes(route)[0]
     stream = body["streams"][0]  # type: ignore[index]
-    assert "backfill" not in stream["stream"]  # type: ignore[index]
+    assert stream["stream"] == {  # type: ignore[index]
+        "job": "sf2loki",
+        "service_name": "sf2loki",
+        "environment": "sandbox",
+        "sf_org_id": "synthetic-org-a",
+        "source": "eventlogfile",
+        "event_type": "Login",
+    }
     values = stream["values"]  # type: ignore[index]
     ts_values = [int(v[0]) for v in values]
     assert ts_values == sorted(ts_values)
@@ -406,7 +653,9 @@ async def test_static_sink_labels_are_merged_onto_every_stream(
     tmp_path, private_key_pem: str
 ) -> None:
     cfg = _make_cfg(
-        tmp_path, private_key_pem, sink={"loki": {"labels": {"environment": "bf-test"}}}
+        tmp_path,
+        private_key_pem,
+        sink={"loki": {"labels": {"service_name": "salesforce", "environment": "bf-test"}}},
     )
     _mock_token()
     f1 = _file("f1", "Login", _created(1))
@@ -426,7 +675,94 @@ async def test_static_sink_labels_are_merged_onto_every_stream(
 
     assert code == 0
     body = _decode_pushes(route)[0]
-    assert body["streams"][0]["stream"]["environment"] == "bf-test"  # type: ignore[index]
+    assert body["streams"][0]["stream"] == {  # type: ignore[index]
+        "job": "sf2loki",
+        "service_name": "salesforce",
+        "environment": "bf-test",
+        "sf_org_id": "synthetic-org-a",
+        "source": "eventlogfile",
+        "event_type": "Login",
+        "backfill": "true",
+    }
+
+
+@respx.mock
+async def test_named_orgs_push_to_distinct_streams(tmp_path, private_key_pem: str) -> None:
+    cfg = _make_cfg(
+        tmp_path, private_key_pem, sink={"loki": {"labels": {"service_name": "salesforce"}}}
+    )
+    userinfo = _mock_token()
+    userinfo.side_effect = [
+        httpx.Response(200, json={"organization_id": "synthetic-org-a"}),
+        httpx.Response(200, json={"organization_id": "synthetic-org-b"}),
+    ]
+    _mock_list_files({"Login": [_file("f1", "Login", _created(1))]})
+    _mock_downloads({"f1": _csv([(_ts(1), "row")])})
+    route = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    for name in ("a", "b"):
+        assert (
+            await run_backfill(
+                cfg,
+                since=datetime(2026, 6, 1, tzinfo=UTC),
+                until=None,
+                event_types=["Login"],
+                interval="Daily",
+                ingest_timestamps=False,
+                concurrency=1,
+                org_name=name,
+            )
+            == 0
+        )
+
+    assert [body["streams"][0]["stream"] for body in _decode_pushes(route)] == [  # type: ignore[index]
+        {
+            "job": "sf2loki",
+            "service_name": "salesforce",
+            "environment": "production",
+            "sf_org_id": f"synthetic-org-{name}",
+            "org": name,
+            "source": "eventlogfile",
+            "event_type": "Login",
+            "backfill": "true",
+        }
+        for name in ("a", "b")
+    ]
+    assert userinfo.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(403, "synthetic response body"), (200, "{}"), (200, '{"organization_id": ""}')],
+)
+@respx.mock
+async def test_failed_userinfo_aborts_before_listing_or_push(
+    tmp_path, private_key_pem: str, capsys: pytest.CaptureFixture[str], status: int, body: str
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    userinfo = _mock_token()
+    userinfo.return_value = httpx.Response(status, text=body)
+    listings = _mock_list_files({"Login": [_file("f1", "Login", _created(1))]})
+    _mock_downloads({"f1": _csv([(_ts(1), "row")])})
+    route = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "could not resolve the Salesforce org ID" in err
+    assert body not in err
+    assert userinfo.call_count == 1
+    assert not listings
+    assert not route.called
 
 
 # ---------------------------------------------------------------------------
@@ -486,6 +822,67 @@ async def test_resume_skips_already_done_files_and_uses_separate_state_file(
     saved = json.loads(json.loads(backfill_state_path.read_text())["backfill:Daily:Login"])
     assert saved["last_created"] == newer.created_date
     assert saved["done_ids"] == ["newer"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "query_since", "rows"),
+    [
+        ("{not json", "2026-06-01T00:00:00.000Z", ["older", "newer"]),
+        (
+            '{"last_created": "invalid-watermark-marker", "done_ids": ["older"]}',
+            "2026-06-01T00:00:00.000Z",
+            ["older", "newer"],
+        ),
+        ("2026-06-14T00:00:00Z", "2026-06-14T00:00:00.000Z", ["newer"]),
+    ],
+    ids=["invalid-json", "invalid-watermark", "bare-timestamp"],
+)
+@respx.mock
+async def test_backfill_guards_stored_checkpoint(
+    tmp_path,
+    private_key_pem: str,
+    capsys: pytest.CaptureFixture[str],
+    raw: str,
+    query_since: str,
+    rows: list[str],
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    state_path = tmp_path / "state-backfill.json"
+    store = FileCheckpointStore(state_path)
+    key = "backfill:Daily:Login"
+    await store.commit(key, raw)
+    store.close()
+    _mock_token()
+    older = _file("older", "Login", _created(2))
+    newer = _file("newer", "Login", _created(1))
+    queries = _mock_list_files({"Login": [older, newer]})
+    _mock_downloads({"older": _csv([(_ts(2), "older")]), "newer": _csv([(_ts(1), "newer")])})
+    push = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert code == 0
+    (query,) = queries
+    assert f"CreatedDate >= {query_since} " in query.url.params["q"]
+    assert [_row_label(str(entry[1])) for entry in _all_values(_decode_pushes(push))] == rows
+    saved = await FileCheckpointStore(state_path).load(key)
+    assert saved is not None
+    assert json.loads(saved) == {"last_created": newer.created_date, "done_ids": [newer.id]}
+    warning = capsys.readouterr().err
+    if len(rows) == 2:
+        assert key in warning and "--since" in warning
+    else:
+        assert key not in warning
+    assert raw not in warning
+    assert "invalid-watermark-marker" not in warning
 
 
 @respx.mock
@@ -750,12 +1147,14 @@ async def test_retryable_error_then_success(
     assert route.call_count == 2
 
 
+@pytest.mark.parametrize("raw", [None, "{not json"], ids=["no-checkpoint", "poison-checkpoint"])
 @respx.mock
 async def test_exit_code_1_after_exhausting_consecutive_push_failures(
     tmp_path,
     private_key_pem: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    raw: str | None,
 ) -> None:
     monkeypatch.setattr(sink_module, "_MAX_ATTEMPTS", 1)
     monkeypatch.setattr(sink_module, "_WAIT_MIN", 0.0)
@@ -765,6 +1164,12 @@ async def test_exit_code_1_after_exhausting_consecutive_push_failures(
     monkeypatch.setattr(backfill_module, "_MAX_CONSECUTIVE_PUSH_FAILURES", 2)
 
     cfg = _make_cfg(tmp_path, private_key_pem)
+    state_path = tmp_path / "state-backfill.json"
+    key = "backfill:Daily:Login"
+    if raw is not None:
+        store = FileCheckpointStore(state_path)
+        await store.commit(key, raw)
+        store.close()
     _mock_token()
     f1 = _file("f1", "Login", _created(1))
     _mock_list_files({"Login": [f1]})
@@ -784,6 +1189,7 @@ async def test_exit_code_1_after_exhausting_consecutive_push_failures(
     assert code == 1
     err = capsys.readouterr().err
     assert "aborting after 2 consecutive Loki push failures" in err
+    assert await FileCheckpointStore(state_path).load(key) == raw
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +1244,41 @@ async def test_wildcard_only_config_triggers_discovery(tmp_path, private_key_pem
     )
 
     assert code == 0
+
+
+@pytest.mark.parametrize(
+    ("event_types", "expected_listings"),
+    [("*", ["API"]), ("Login, API", ["Login", "API"]), (None, ["Report"])],
+    ids=["force-discovery", "named-types", "use-config"],
+)
+@respx.mock
+def test_cli_backfill_resolves_event_types_for_selected_interval(
+    tmp_path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    event_types: str | None,
+    expected_listings: list[str],
+) -> None:
+    cfg = _make_cfg(
+        tmp_path, private_key_pem, sources={"eventlogfile": {"event_types": ["Report"]}}
+    )
+    monkeypatch.setattr("sf2loki.cli.load", lambda _path: cfg)
+    _mock_token()
+    requests = _mock_list_files({"API": []})
+    argv = ["backfill", "--since", "2026-06-01", "--interval", "Hourly"]
+    if event_types is not None:
+        argv += ["--event-types", event_types]
+
+    assert main(argv) == 0
+
+    queries = [request.url.params["q"] for request in requests]
+    assert all("Interval='Hourly'" in query for query in queries)
+    discovery = [query for query in queries if "GROUP BY EventType" in query]
+    assert len(discovery) == (1 if event_types == "*" else 0)
+    listings = [query for query in queries if "GROUP BY EventType" not in query]
+    assert len(listings) == len(expected_listings)
+    for query, event_type in zip(listings, expected_listings, strict=True):
+        assert f"WHERE EventType='{event_type}'" in query
 
 
 # ---------------------------------------------------------------------------
@@ -988,20 +1429,23 @@ async def test_multi_org_checkpoint_keys_are_isolated(tmp_path, private_key_pem:
     assert "backfill:org=orgB:Daily:Login" in saved
 
 
+@pytest.mark.parametrize("stem", ["state", "custom.state"])
 @respx.mock
-async def test_first_org_resumes_from_legacy_unprefixed_key(tmp_path, private_key_pem: str) -> None:
+async def test_first_org_resumes_from_legacy_unprefixed_key(
+    tmp_path: Path, private_key_pem: str, stem: str
+) -> None:
     """The first configured org falls back to a pre-existing UNPREFIXED legacy
     checkpoint key on a load miss for its prefixed key (mirrors the transparent
     migration in state/org_view.py), so a deployment upgraded from single-org to
     multi-org resumes without re-downloading already-processed files. The next
     commit migrates forward by writing the prefixed key."""
-    backfill_state_path = tmp_path / "state-backfill.json"
+    backfill_state_path = tmp_path / f"{stem}-backfill.json"
     older = _file("older", "Login", _created(2))
     newer = _file("newer", "Login", _created(1))
     legacy_watermark = json.dumps({"last_created": older.created_date, "done_ids": ["older"]})
     backfill_state_path.write_text(json.dumps({"backfill:Daily:Login": legacy_watermark}))
 
-    cfg = _make_cfg(tmp_path, private_key_pem)
+    cfg = _make_cfg(tmp_path, private_key_pem, state={"file": {"path": tmp_path / f"{stem}.json"}})
     _mock_token()
     _mock_list_files({"Login": [older, newer]})
     download_calls = _mock_downloads(
@@ -1036,3 +1480,108 @@ async def test_first_org_resumes_from_legacy_unprefixed_key(tmp_path, private_ke
     migrated = json.loads(saved["backfill:org=orgA:Daily:Login"])
     assert migrated["last_created"] == newer.created_date
     assert migrated["done_ids"] == ["newer"]
+
+
+@pytest.mark.parametrize("backend", ["s3", "gcs"])
+@pytest.mark.parametrize("abort", [False, True], ids=["success", "abort"])
+@respx.mock
+async def test_backfill_uses_remote_checkpoint_and_closes_client(
+    tmp_path: Path, private_key_pem: str, monkeypatch: pytest.MonkeyPatch, backend: str, abort: bool
+) -> None:
+    local_dir = tmp_path / "unused-local-state"
+    bucket = "test-bucket"
+    forward_key = "prefix/state.json"
+    backfill_key = f"{forward_key}-backfill"
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        state={
+            "store": backend,
+            "file": {"path": local_dir / "state.json"},
+            "s3": {"bucket": bucket, "key": forward_key},
+            "gcs": {"bucket": bucket, "object_name": forward_key},
+        },
+    )
+    _mock_token()
+    older = _file("older", "Login", _created(2))
+    newer = _file("newer", "Login", _created(1))
+    _mock_list_files({"Login": [older, newer]})
+    downloads = _mock_downloads(
+        {"older": _csv([(_ts(2), "old-row")]), "newer": _csv([(_ts(1), "new-row")])}
+    )
+    push = respx.post(LOKI_URL).mock(return_value=httpx.Response(503 if abort else 204))
+    monkeypatch.setattr(sink_module, "_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(backfill_module, "_MAX_CONSECUTIVE_PUSH_FAILURES", 1)
+
+    # Run the real store, stubbing only optional package discovery and the cloud SDK client.
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args: (
+            object() if name in {"aiobotocore", "gcloud"} else find_spec(name, *args)
+        ),
+    )
+    key = "backfill:Daily:Login"
+    saved = json.dumps(
+        {key: json.dumps({"last_created": older.created_date, "done_ids": [older.id]})}
+    )
+    sdk = AsyncMock()
+    session = AsyncMock()
+    session.__aenter__.return_value = sdk
+    if backend == "s3":
+        monkeypatch.setattr(S3CheckpointStore, "_default_client_factory", lambda _self: session)
+        sdk.get_object.return_value = {
+            "Body": AsyncMock(read=AsyncMock(return_value=saved.encode())),
+            "ETag": "etag-1",
+        }
+        sdk.put_object.return_value = {"ETag": "etag-2"}
+    else:
+        monkeypatch.setattr(GcsCheckpointStore, "_default_client_factory", lambda _self: session)
+        sdk.download_metadata.return_value = {"generation": 1}
+        sdk.download.return_value = saved.encode()
+        sdk.upload.return_value = {"generation": 2}
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert not local_dir.exists()
+    assert code == (1 if abort else 0)
+    assert downloads == {"older": 0, "newer": 1}
+    assert push.call_count == 1
+    session.__aexit__.assert_awaited_once()
+    if backend == "s3":
+        sdk.get_object.assert_awaited_once_with(Bucket=bucket, Key=backfill_key)
+        if abort:
+            sdk.put_object.assert_not_awaited()
+            return
+        sdk.put_object.assert_awaited_once()
+        kwargs = sdk.put_object.await_args.kwargs
+        assert (kwargs["Bucket"], kwargs["Key"], kwargs["IfMatch"]) == (
+            bucket,
+            backfill_key,
+            "etag-1",
+        )
+        written = kwargs["Body"]
+    else:
+        sdk.download_metadata.assert_awaited_once_with(bucket, backfill_key)
+        sdk.download.assert_awaited_once_with(bucket, backfill_key)
+        if abort:
+            sdk.upload.assert_not_awaited()
+            return
+        sdk.upload.assert_awaited_once()
+        args, kwargs = sdk.upload.await_args
+        assert args[:2] == (bucket, backfill_key)
+        assert kwargs["parameters"] == {"ifGenerationMatch": "1"}
+        written = args[2]
+    assert json.loads(json.loads(written)[key]) == {
+        "last_created": newer.created_date,
+        "done_ids": [newer.id],
+    }

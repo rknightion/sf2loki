@@ -1,9 +1,8 @@
 """`sf2loki backfill`: one-shot historical EventLogFile backfill into Loki.
 
-Separate from the daemon: its own state file (the daemon holds an exclusive
-flock on the main one) with a ``backfill:`` checkpoint namespace, so it is
-resumable and safe to run while the service is up. Solves Loki's out-of-order
-window explicitly — either distinct ``backfill="true"`` streams (default) or
+Resumable and safe to run alongside the daemon: uses the configured state
+backend with a separate checkpoint document and a ``backfill:`` key namespace.
+Solves Loki's out-of-order window with distinct ``backfill="true"`` streams (default) or
 ingest-time timestamps with the true event time in structured metadata.
 
 Checkpoint format (JSON, per ``backfill:{interval}:{event_type}`` key —
@@ -19,32 +18,44 @@ file at exactly the watermark boundary is skipped only if its id is in
 filtered out) never advances the checkpoint — mirrors the daemon's own
 "nothing to lose, safe to re-list" behavior (see eventlogfile_source.py).
 
-Ordering: EventLogFileClient.list_files already orders ``(CreatedDate, Id)``
-ascending; this module defensively re-sorts client-side after the
-``until``/resume filters (which can reorder nothing but keeps the invariant
-explicit). Concurrent file DOWNLOADS are bounded by a semaphore, but the
-downloaded rows are always shaped and pushed to Loki in strict file order —
-concurrency only overlaps network I/O, never emission order. Because a
-backfill window can exceed the SOQL ``LIMIT`` used for one listing call, each
-event type is listed repeatedly (checkpointing between pages) until a short
-page (or the ``until`` cutoff) signals the window is exhausted.
+Files are pushed oldest first by ``(CreatedDate, Id)``, regardless of download
+completion order. A sliding window holds at most ``concurrency`` spooled
+files (8 MiB per spool before rollover to disk), including the file being
+pushed. Prefetch reads only the first row; remaining rows are shaped into
+one batch at a time, with at most one entry carried across a byte boundary.
+Label mode sorts timestamps within each batch, not across an entire file;
+Loki's out-of-order window must cover any regression between batches.
+Ingest timestamps remain monotonic across batches. Each event type is listed
+in pages until a short page or the ``until`` cutoff exhausts the window.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import os
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
-from sf2loki.auth.jwt_auth import TokenProvider
-from sf2loki.config import EVENT_TYPE_WILDCARD, Config, EventLogFileTypeConfig
+# Reuse the daemon's label policy rather than duplicating it. app does not import backfill.
+from sf2loki.app import build_static_labels, deployment_static_labels
+from sf2loki.auth.jwt_auth import AuthError, TokenProvider
+from sf2loki.config import (
+    EVENT_TYPE_WILDCARD,
+    Config,
+    ConfigError,
+    EventLogFileTypeConfig,
+    StateConfig,
+)
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics
@@ -56,12 +67,17 @@ from sf2loki.salesforce.eventlogfile_client import (
 from sf2loki.shaping import extract_timestamp_checked, promote_labels, route_fields
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
-from sf2loki.state.file_store import FileCheckpointStore
+from sf2loki.sources.eventlogfile_source import _parse_checkpoint
+from sf2loki.state import build_store
+from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
 
 log = get_logger(__name__)
 
 _LOG_PREFIX = "sf2loki backfill"
+
+# Same bad-config exit code as the CLI's other entry points.
+_CONFIG_ERROR_EXIT_CODE = 2
 
 # Same shared-client timeout as the daemon (app.py._HTTP_TIMEOUT) — large ELF
 # blobs and slow Loki pushes churn as transport errors under httpx's 5s default.
@@ -229,14 +245,15 @@ async def _resolve_event_types(
     event_types: list[str] | None,
     interval: str,
 ) -> list[str]:
-    """Resolve which ELF EventTypes to backfill (see module docstring §1)."""
-    if event_types:
-        return list(event_types)
-    configured = [
-        t.name for t in cfg.sources.eventlogfile.event_types if t.name != EVENT_TYPE_WILDCARD
-    ]
-    if configured:
-        return configured
+    """Resolve which ELF EventTypes to backfill for the selected interval."""
+    if event_types != [EVENT_TYPE_WILDCARD]:
+        if event_types:
+            return list(event_types)
+        configured = [
+            t.name for t in cfg.sources.eventlogfile.event_types if t.name != EVENT_TYPE_WILDCARD
+        ]
+        if configured:
+            return configured
     try:
         return await client.list_event_types(interval)
     except EventLogFileError as exc:
@@ -260,88 +277,46 @@ def _resolve_type_overrides(cfg: Config, event_type: str) -> tuple[Sequence[str]
     return sm_fields, label_fields
 
 
-def _shape_file_rows(
-    rows: list[dict[str, str]],
+def _shape_row(
+    raw_row: dict[str, str],
     *,
     event_type: str,
     key: str,
-    file_meta: EventLogFileMeta,
+    created: datetime | None,
     timestamp_column: str,
     sm_fields: Sequence[str],
     label_fields: Sequence[str],
     static_labels: Mapping[str, str],
     ingest_timestamps: bool,
     ingest_clock: _IngestClock,
-    row_filter: RowFilter = _apply_row_filters,
-) -> list[LogEntry]:
-    """Filter + shape one file's rows into LogEntry objects, ready to batch/push.
-
-    Default (label) strategy: true event timestamps, ``backfill="true"``
-    label. ``--ingest-timestamps``: monotonically ticking ingest-time
-    timestamps, true event time preserved in structured metadata
-    ``event_time``, no backfill label. Entries are sorted by timestamp in
-    label mode only — rows within one ELF CSV are "approximately"
-    time-ordered, so this guarantees per-stream ordering for that file's
-    push(es); ingest-timestamps mode is already non-decreasing by
-    construction (the clock only ticks forward).
-    """
-    created = _parse_created(file_meta.created_date)
-    entries: list[LogEntry] = []
-    for raw_row in rows:
-        row = row_filter(dict(raw_row))
-        if row is None:
-            continue
-        line, sm = route_fields(row, sm_fields)
-        labels: dict[str, str] = {
-            **promote_labels(row, label_fields),
-            **static_labels,
-            "source": "eventlogfile",
-            "event_type": event_type,
-        }
-        if ingest_timestamps:
-            event_ts, _ = extract_timestamp_checked(
-                row, field_names=(timestamp_column, "TIMESTAMP"), fallback=created
-            )
-            sm = {**sm, "event_time": event_ts.isoformat()}
-            ts = ingest_clock.next()
-        else:
-            labels["backfill"] = "true"
-            ts, _ = extract_timestamp_checked(
-                row, field_names=(timestamp_column, "TIMESTAMP"), fallback=created
-            )
-        entries.append(
-            LogEntry(
-                timestamp=ts,
-                labels=labels,
-                line=line,
-                structured_metadata=sm,
-                checkpoint=CheckpointToken(key=key, value=""),
-            )
-        )
-    if not ingest_timestamps:
-        entries.sort(key=lambda e: e.timestamp)
-    return entries
-
-
-def _chunk_entries(
-    entries: list[LogEntry], *, max_entries: int, max_bytes: int
-) -> list[list[LogEntry]]:
-    """Greedily split *entries* into pushable chunks respecting the batch config."""
-    chunks: list[list[LogEntry]] = []
-    current: list[LogEntry] = []
-    current_bytes = 0
-    for entry in entries:
-        entry_bytes = len(entry.line.encode("utf-8"))
-        over_count = max_entries > 0 and len(current) >= max_entries
-        over_bytes = max_bytes > 0 and current and current_bytes + entry_bytes > max_bytes
-        if current and (over_count or over_bytes):
-            chunks.append(current)
-            current, current_bytes = [], 0
-        current.append(entry)
-        current_bytes += entry_bytes
-    if current:
-        chunks.append(current)
-    return chunks
+    row_filter: RowFilter,
+) -> LogEntry | None:
+    """Filter and shape a single CSV row, preserving true event time in either mode."""
+    row = row_filter(dict(raw_row))
+    if row is None:
+        return None
+    line, sm = route_fields(row, sm_fields)
+    labels: dict[str, str] = {
+        **promote_labels(row, label_fields),
+        **static_labels,
+        "source": "eventlogfile",
+        "event_type": event_type,
+    }
+    ts, _ = extract_timestamp_checked(
+        row, field_names=(timestamp_column, "TIMESTAMP"), fallback=created
+    )
+    if ingest_timestamps:
+        sm = {**sm, "event_time": ts.isoformat()}
+        ts = ingest_clock.next()
+    else:
+        labels["backfill"] = "true"
+    return LogEntry(
+        timestamp=ts,
+        labels=labels,
+        line=line,
+        structured_metadata=sm,
+        checkpoint=CheckpointToken(key=key, value=""),
+    )
 
 
 async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bool:
@@ -385,27 +360,24 @@ async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bo
             return True
 
 
-async def _download_file(
-    client: EventLogFileClient, file_meta: EventLogFileMeta, stats: _RunStats
-) -> tuple[EventLogFileMeta, list[dict[str, str]], EventLogFileError | None]:
-    """Download one file's rows. Each call is exactly one metered blob GET."""
+async def _prime_download(
+    rows: AsyncGenerator[dict[str, str]], stats: _RunStats
+) -> dict[str, str] | None:
+    """Fetch the body to the spool and read just its first row, if any."""
     stats.api_calls += 1
-    try:
-        rows = [row async for row in client.download(file_meta)]
-    except EventLogFileError as exc:
-        return file_meta, [], exc
-    return file_meta, rows, None
+    return await anext(rows, None)
 
 
 async def _process_file(
     *,
     file_meta: EventLogFileMeta,
-    rows: list[dict[str, str]],
+    rows: AsyncGenerator[dict[str, str]],
+    first_row: dict[str, str] | None,
     event_type: str,
     key: str,
     cfg: Config,
     sink: LokiSink,
-    store: FileCheckpointStore,
+    store: CheckpointStore,
     metrics: Metrics,
     sm_fields: Sequence[str],
     label_fields: Sequence[str],
@@ -423,37 +395,63 @@ async def _process_file(
     still a "success" from this file's point of view: it was disposed of and
     the checkpoint can safely advance past it.
     """
-    stats.files_processed += 1
-    entries = _shape_file_rows(
-        rows,
-        event_type=event_type,
-        key=key,
-        file_meta=file_meta,
-        timestamp_column=cfg.sources.eventlogfile.timestamp_column,
-        sm_fields=sm_fields,
-        label_fields=label_fields,
-        static_labels=static_labels,
-        ingest_timestamps=ingest_timestamps,
-        ingest_clock=ingest_clock,
-        row_filter=row_filter,
-    )
-    if not entries:
-        # Nothing to push (empty CSV, or every row filtered): the checkpoint is
-        # intentionally NOT advanced — harmless to re-list/re-download later,
-        # same convention as the daemon (eventlogfile_source.py docstring).
-        return True
 
-    batch_cfg = cfg.sink.loki.batch
-    for chunk in _chunk_entries(
-        entries, max_entries=batch_cfg.max_entries, max_bytes=batch_cfg.max_bytes
-    ):
+    async def push_chunk(chunk: list[LogEntry], size: int) -> bool:
+        if not ingest_timestamps:
+            chunk.sort(key=lambda entry: entry.timestamp)
         stats.rows_attempted += len(chunk)
-        stats.bytes_attempted += sum(len(e.line.encode("utf-8")) for e in chunk)
-        if not await _push_with_retry(sink, Batch(entries=chunk), metrics):
-            return False
+        stats.bytes_attempted += size
+        return await _push_with_retry(sink, Batch(entries=chunk), metrics)
 
-    cursor.advance(file_meta)
-    await store.commit(key, cursor.serialize())
+    created = _parse_created(file_meta.created_date)
+    batch_cfg = cfg.sink.loki.batch
+    max_bytes = batch_cfg.max_bytes
+    max_entries = batch_cfg.max_entries
+    if max_bytes <= 0 and max_entries <= 0:
+        max_entries = 1  # Never accumulate a whole file if both limits are disabled.
+
+    row = first_row
+    chunk: list[LogEntry] = []
+    size = 0
+    pushed = False
+    while row is not None:
+        entry = _shape_row(
+            row,
+            event_type=event_type,
+            key=key,
+            created=created,
+            timestamp_column=cfg.sources.eventlogfile.timestamp_column,
+            sm_fields=sm_fields,
+            label_fields=label_fields,
+            static_labels=static_labels,
+            ingest_timestamps=ingest_timestamps,
+            ingest_clock=ingest_clock,
+            row_filter=row_filter,
+        )
+        if entry is not None:
+            entry_bytes = len(entry.line.encode("utf-8"))
+            if chunk and max_bytes > 0 and size + entry_bytes > max_bytes:
+                if not await push_chunk(chunk, size):
+                    return False
+                pushed = True
+                chunk, size = [], 0
+            chunk.append(entry)
+            size += entry_bytes
+            # An oversized entry goes alone, leaving the sink's line handling intact.
+            if (0 < max_entries <= len(chunk)) or (0 < max_bytes <= size):
+                if not await push_chunk(chunk, size):
+                    return False
+                pushed = True
+                chunk, size = [], 0
+        row = await anext(rows, None)
+
+    if chunk and not await push_chunk(chunk, size):
+        return False
+    stats.files_processed += 1
+    if pushed or chunk:
+        # Commit only after the iterator has reached EOF and all batches are disposed of.
+        cursor.advance(file_meta)
+        await store.commit(key, cursor.serialize())
     return True
 
 
@@ -489,7 +487,7 @@ async def _process_files(
     cfg: Config,
     client: EventLogFileClient,
     sink: LokiSink,
-    store: FileCheckpointStore,
+    store: CheckpointStore,
     metrics: Metrics,
     sm_fields: Sequence[str],
     label_fields: Sequence[str],
@@ -502,48 +500,70 @@ async def _process_files(
     row_filter: RowFilter = _apply_row_filters,
 ) -> str:
     """Download (bounded concurrency) and push *files* in order; return an outcome."""
-    sem = asyncio.Semaphore(max(1, concurrency))
+    remaining = iter(files)
+    window: deque[
+        tuple[EventLogFileMeta, AsyncGenerator[dict[str, str]], asyncio.Task[dict[str, str] | None]]
+    ] = deque()
 
-    async def _bounded(
-        file_meta: EventLogFileMeta,
-    ) -> tuple[EventLogFileMeta, list[dict[str, str]], EventLogFileError | None]:
-        async with sem:
-            return await _download_file(client, file_meta, stats)
+    def start_download(file_meta: EventLogFileMeta) -> None:
+        # The concrete client's download is an async generator owning the spool.
+        rows = cast("AsyncGenerator[dict[str, str]]", client.download(file_meta))
+        task = asyncio.create_task(_prime_download(rows, stats))
+        window.append((file_meta, rows, task))
 
-    tasks = [asyncio.ensure_future(_bounded(fm)) for fm in files]
     try:
-        for task in tasks:
-            file_meta, rows, error = await task
-            if error is not None:
-                msg = f"{_LOG_PREFIX}: download of {file_meta.id} ({event_type}) failed: {error}"
+        for _ in range(max(1, concurrency)):
+            file_meta = next(remaining, None)
+            if file_meta is None:
+                break
+            start_download(file_meta)
+
+        while window:
+            file_meta, rows, task = window[0]
+            try:
+                ok = await _process_file(
+                    file_meta=file_meta,
+                    rows=rows,
+                    first_row=await task,
+                    event_type=event_type,
+                    key=key,
+                    cfg=cfg,
+                    sink=sink,
+                    store=store,
+                    metrics=metrics,
+                    sm_fields=sm_fields,
+                    label_fields=label_fields,
+                    static_labels=static_labels,
+                    ingest_timestamps=ingest_timestamps,
+                    ingest_clock=ingest_clock,
+                    stats=stats,
+                    cursor=cursor,
+                    row_filter=row_filter,
+                )
+            except EventLogFileError as exc:
+                msg = f"{_LOG_PREFIX}: download of {file_meta.id} ({event_type}) failed: {exc}"
                 log.error(msg)
                 print(msg, file=sys.stderr)
                 return _STOP_TYPE
-            ok = await _process_file(
-                file_meta=file_meta,
-                rows=rows,
-                event_type=event_type,
-                key=key,
-                cfg=cfg,
-                sink=sink,
-                store=store,
-                metrics=metrics,
-                sm_fields=sm_fields,
-                label_fields=label_fields,
-                static_labels=static_labels,
-                ingest_timestamps=ingest_timestamps,
-                ingest_clock=ingest_clock,
-                stats=stats,
-                cursor=cursor,
-                row_filter=row_filter,
-            )
             if not ok:
                 return _ABORT_RUN
+
+            await rows.aclose()
+            window.popleft()
+            del rows, task  # Drop the task's first-row result before starting a replacement.
+            next_file = next(remaining, None)
+            if next_file is not None:
+                start_download(next_file)
         return _CONTINUE
     finally:
-        for task in tasks:
+        for _, _, task in window:
             if not task.done():
                 task.cancel()
+        if window:
+            # Settle readers (including failed prefetches) before closing their generators.
+            await asyncio.gather(*(task for _, _, task in window), return_exceptions=True)
+        for _, rows, _ in window:
+            await rows.aclose()
 
 
 async def _process_event_type(
@@ -552,7 +572,7 @@ async def _process_event_type(
     cfg: Config,
     client: EventLogFileClient,
     sink: LokiSink,
-    store: FileCheckpointStore,
+    store: CheckpointStore,
     metrics: Metrics,
     since: datetime,
     until: datetime | None,
@@ -573,22 +593,31 @@ async def _process_event_type(
     listing or download failure just stops this type — see module docstring).
     """
     key = _backfill_checkpoint_key(interval, event_type, org_name)
-    raw = await store.load(key)
+    load_key = key
+    raw = await store.load(load_key)
     if raw is None and org_name and legacy_fallback:
         # Transparent migration, mirroring state/org_view.py's OrgCheckpointView:
         # the first configured org falls back to the pre-existing unprefixed
         # legacy key on a load miss. `key` (already the prefixed form) is what
         # gets committed below, so the next commit completes the migration.
-        raw = await store.load(f"backfill:{interval}:{event_type}")
-    if raw is not None:
-        parsed: dict[str, object] = json.loads(raw)
-        raw_ids = parsed.get("done_ids", [])
+        load_key = f"backfill:{interval}:{event_type}"
+        raw = await store.load(load_key)
+    checkpoint = _parse_checkpoint(raw) if raw is not None else None
+    cursor = _TypeCursor(last_created=None)
+    if checkpoint is not None:
+        last_created, parsed = checkpoint
+        raw_ids = parsed.get("done_ids")
         cursor = _TypeCursor(
-            last_created=(str(parsed["last_created"]) if parsed.get("last_created") else None),
+            last_created=last_created,
             done_ids=[str(i) for i in raw_ids] if isinstance(raw_ids, list) else [],
         )
-    else:
-        cursor = _TypeCursor(last_created=None, done_ids=[])
+    elif raw is not None:
+        msg = (
+            f"{_LOG_PREFIX}: invalid checkpoint {load_key}; restarting this type from --since "
+            "without completed ids. Check the backfill state file if this repeats"
+        )
+        log.warning(msg)
+        print(msg, file=sys.stderr)
 
     sm_fields, label_fields = _resolve_type_overrides(cfg, event_type)
     page_size = cfg.sources.eventlogfile.page_size
@@ -705,6 +734,28 @@ def _print_summary(stats: _RunStats, metrics: Metrics, elapsed: float) -> None:
     )
 
 
+def _backfill_state_config(state: StateConfig) -> StateConfig:
+    """Keep backend settings but isolate the document from the daemon's lock or CAS."""
+    if state.store == "s3":
+        s3 = state.s3.model_copy(update={"key": f"{state.s3.key}-backfill"})
+        return state.model_copy(update={"s3": s3})
+    if state.store == "gcs":
+        gcs = state.gcs.model_copy(update={"object_name": f"{state.gcs.object_name}-backfill"})
+        return state.model_copy(update={"gcs": gcs})
+    path = state.file.path
+    target = path.with_name(f"{path.stem}-backfill{path.suffix}")
+    return state.model_copy(update={"file": state.file.model_copy(update={"path": target})})
+
+
+async def _close_store(store: CheckpointStore) -> None:
+    # The file backend releases its flock synchronously; the cloud clients are async.
+    close = getattr(store, "close", None)
+    if close is not None:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+
+
 async def run_backfill(
     cfg: Config,
     *,
@@ -721,9 +772,11 @@ async def run_backfill(
 
     ``cfg`` must be a single-org view (see ``config.as_single_org_view``): the CLI
     resolves ``--org`` to one org before calling, so ``cfg.salesforce`` is set.
+    ``event_types`` is a validated list of names, ``["*"]`` to force discovery for
+    ``interval``, or ``None`` to use the configured types and their discovery fallback.
 
-    ``org_name`` namespaces the checkpoint key per org (issue #40) — the CLI
-    should pass the resolved org's ``name`` (``config.select_org``/
+    ``org_name`` labels the stream and namespaces the checkpoint key per org.
+    The CLI should pass the resolved org's ``name`` (``config.select_org``/
     ``resolved_orgs()``; empty for single-org configs, which keeps the legacy
     unprefixed key). ``legacy_fallback`` should be set only for the FIRST
     configured org (mirroring ``app.py``'s ``legacy_fallback=(index == 0)`` for
@@ -731,32 +784,85 @@ async def run_backfill(
     deployment resumes from its pre-existing unprefixed state.
     """
     assert cfg.salesforce is not None, "run_backfill needs a single-org config view"
-    _warn_retention(since, ingest_timestamps)
-
-    sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-    loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-    metrics = Metrics()
-    tokens = TokenProvider(cfg.salesforce, sf_http, metrics=metrics)
-    client = EventLogFileClient(cfg.salesforce, tokens, sf_http, metrics=metrics)
-    sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics)
-
-    state_path = cfg.state.file.path
-    backfill_state_path = state_path.with_name(f"{state_path.stem}-backfill{state_path.suffix}")
-    store = FileCheckpointStore(backfill_state_path)
-
-    stats = _RunStats()
-    ingest_clock = _IngestClock(datetime.now(UTC))
-    static_labels = dict(cfg.sink.loki.labels)
-    # Same redaction/filter rules the daemon's EventLogFile source applies —
-    # backfilled history must not leak fields the live path redacts.
-    salt = cfg.sources.transform_salt.get_secret_value() if cfg.sources.transform_salt else ""
-    pipeline = compile_rules(
-        cfg.sources.eventlogfile.transforms, salt=salt, source="eventlogfile", metrics=metrics
-    )
-    row_filter: RowFilter = pipeline.apply if pipeline else _apply_row_filters
-    t0 = time.monotonic()
-    exit_code = 0
+    state = _backfill_state_config(cfg.state)
     try:
+        store = build_store(state)
+    except ConfigError as exc:
+        print(
+            f"{_LOG_PREFIX}: {exc} "
+            f"(for pip, install the extra: pip install 'sf2loki[{state.store}]')",
+            file=sys.stderr,
+        )
+        return _CONFIG_ERROR_EXIT_CODE
+
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(_close_store, store)
+        if state.store == "file":
+            # Load the document and acquire the sidecar lock before any network I/O.
+            # This also keeps the OSError handler scoped to the file backend.
+            try:
+                await store.load("")
+            except OSError as exc:
+                print(
+                    f"{_LOG_PREFIX}: cannot use state directory {state.file.path.parent} "
+                    f"as uid {os.geteuid()}: {exc.strerror or exc}. "
+                    "Set state.file.path to a readable, writable location or fix its permissions.",
+                    file=sys.stderr,
+                )
+                return _CONFIG_ERROR_EXIT_CODE
+
+        _warn_retention(since, ingest_timestamps)
+        sf_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
+        loki_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
+        metrics = Metrics()
+        tokens = TokenProvider(cfg.salesforce, sf_http, metrics=metrics)
+        client = EventLogFileClient(cfg.salesforce, tokens, sf_http, metrics=metrics)
+        sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics)
+        stack.push_async_callback(sink.aclose)
+
+        stats = _RunStats()
+        ingest_clock = _IngestClock(datetime.now(UTC))
+        try:
+            # TokenProvider uses the configured ID when set, otherwise Salesforce userinfo.
+            org_id: object = await tokens.org_id()
+        except AuthError, KeyError, TypeError, ValueError:
+            org_id = None
+        if not isinstance(org_id, str) or not org_id.strip():
+            # AuthError can include a raw OAuth response. Print the remedy, not the body.
+            msg = (
+                f"{_LOG_PREFIX}: could not resolve the Salesforce org ID; "
+                "check Salesforce authentication and the openid scope, "
+                "or configure salesforce.org_id for the selected org"
+            )
+            log.error(msg)
+            print(msg, file=sys.stderr)
+            return 1
+
+        operator_labels = cfg.sink.loki.labels
+        if org_name:
+            # The original multi-org config forbids static per-org identity labels.
+            # Keep the selected org authoritative even in a derived config view.
+            static_labels = {
+                **deployment_static_labels(operator_labels),
+                "org": org_name,
+                "environment": cfg.salesforce.environment,
+                "sf_org_id": org_id,
+            }
+        else:
+            static_labels = build_static_labels(
+                environment=cfg.salesforce.environment,
+                org_id=org_id,
+                operator_labels=operator_labels,
+            )
+        # Same redaction/filter rules the daemon's EventLogFile source applies —
+        # backfilled history must not leak fields the live path redacts.
+        salt = cfg.sources.transform_salt.get_secret_value() if cfg.sources.transform_salt else ""
+        pipeline = compile_rules(
+            cfg.sources.eventlogfile.transforms, salt=salt, source="eventlogfile", metrics=metrics
+        )
+        row_filter: RowFilter = pipeline.apply if pipeline else _apply_row_filters
+        t0 = time.monotonic()
+        exit_code = 0
         resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
         for event_type in resolved_types:
             ok = await _process_event_type(
@@ -781,11 +887,6 @@ async def run_backfill(
             if not ok:
                 exit_code = 1
                 break
-    finally:
-        store.close()
-        await sink.aclose()
-        await sf_http.aclose()
-        await loki_http.aclose()
 
     _print_summary(stats, metrics, time.monotonic() - t0)
     return exit_code

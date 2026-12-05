@@ -10,6 +10,7 @@ from sf2loki.sources.overlap import (
     category_of_pubsub,
     category_of_stored_object,
     check_overlap,
+    check_wildcard_overlap,
 )
 
 # --- normalization ----------------------------------------------------------
@@ -97,6 +98,23 @@ def test_category_of_login_history_aliases_to_login() -> None:
 
 
 # --- check_overlap ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("pubsub_wildcard", "elf_discover", "allow_overlap"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, True, True)],
+)
+def test_wildcard_overlap_allows_unambiguous_or_opted_in_configs(
+    pubsub_wildcard: bool, elf_discover: bool, allow_overlap: bool
+) -> None:
+    check_wildcard_overlap(
+        pubsub_wildcard=pubsub_wildcard, elf_discover=elf_discover, allow_overlap=allow_overlap
+    )
+
+
+def test_wildcard_overlap_rejects_two_active_wildcards_by_default() -> None:
+    with pytest.raises(OverlapError, match="Dual wildcard overlap"):
+        check_wildcard_overlap(pubsub_wildcard=True, elf_discover=True, allow_overlap=False)
 
 
 def test_stream_plus_stored_object_same_category_raises() -> None:

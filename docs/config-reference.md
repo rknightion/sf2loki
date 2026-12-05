@@ -27,7 +27,7 @@
 | `private_key` | `SecretStr` | *(secret)* | no | jwt_bearer private key, inline (alternative to private_key_file). |
 | `api_version` | `str` | "60.0" | no | Salesforce REST/SOAP API version to target. |
 | `org_id` | `str` | null | no | Set this to keep the app on the `api` scope alone; left null it is auto-resolved via /services/oauth2/userinfo (which then needs the `openid` scope). |
-| `token_ttl` | `Duration` | 1h | no | Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence. |
+| `token_ttl` | `Duration` | 1h | no | Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence. Minimum: 2m. |
 | `limits` | `SalesforceLimitsConfig` |  | no | Org-limits metric poller settings. |
 
 ## SalesforceLimitsConfig
@@ -99,7 +99,8 @@
 | `name` | `str` | "" | yes | The event object API name to poll (e.g. LoginEvent). |
 | `timestamp_field` | `str` | EventDate | no | The field used as the per-row event time for polling/checkpointing. |
 | `poll_interval` | `Duration` | 5m | no | How often to poll this object. |
-| `lookback` | `Duration` | 1h | no | Initial window to fetch on first run (no checkpoint). |
+| `lookback` | `Duration` | 1h | no | Initial history to fetch without a checkpoint, measured back from the cutoff. |
+| `settle_window` | `Duration` | 0s | no | Poll only timestamps strictly before local UTC now minus this duration. Adds ingest delay to reduce the risk of missing late-visible rows. Defaults to 5m for big_object: true and 0 for standard and custom objects. Set explicitly to 0 to disable. |
 | `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic by record Id hash (replay-stable). 1.0 keeps everything. |
 | `big_object` | `bool` | false | no | Set true for Salesforce Big Objects (the stored RTEM event family: LoginEvent, ApiEvent, FileEventStore, *EventStore, ...). Big Objects reject ORDER BY ASC, so the source drains them newest-first (ORDER BY timestamp_field DESC) with a ratcheting upper bound and re-sorts each cycle's window ascending before emitting. Leave false for standard and custom objects (LoginHistory, MyAudit__c), which use the ASC path. |
 | `max_catchup_records` | `int` | 200000 | no | Cap on records collected into memory per big_object DESC drain cycle. The drain buffers a cycle's window in memory to re-sort it ascending; a post-outage catch-up over a large gap would otherwise be unbounded and can OOM. When the cap is hit the drain emits that (internally sorted) segment and ratchets its upper bound down so catch-up proceeds in bounded chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the ASC path (streamed page-by-page, already bounded). |
@@ -161,7 +162,7 @@
 | `compression` | `Literal['snappy', 'gzip', 'none']` | snappy | no | Compression: snappy (protobuf) \| gzip (json) \| none. |
 | `batch` | `LokiBatchConfig` |  | no | Push batching settings. |
 | `egress` | `EgressConfig` |  | no | Egress guardrails: rate caps + daily byte budget (all off by default). |
-| `labels` | `dict[str, str]` | {environment: prod} | no | Static stream labels merged onto every push (job + sf_org_id are added automatically). |
+| `labels` | `dict[str, str]` | {service_name: salesforce} | no | Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged. |
 | `structured_metadata_fields` | `list[str]` | [replay_id, UserId, Username, SourceIp, SessionKey] | no | Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name. |
 
 ## LokiBatchConfig

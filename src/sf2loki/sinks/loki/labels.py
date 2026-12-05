@@ -13,6 +13,13 @@ ALLOWED_LABELS: frozenset[str] = frozenset(
 # separation, so these may never appear in the static label set.
 RESERVED_STATIC_LABELS: frozenset[str] = frozenset({"source", "event_type"})
 
+# OrgSource sets these additional identity labels per entry in multi-org mode.
+MULTI_ORG_RESERVED_STATIC_LABELS: frozenset[str] = RESERVED_STATIC_LABELS | {
+    "org",
+    "sf_org_id",
+    "environment",
+}
+
 
 class LabelGuardError(ValueError):
     """Raised when a label key is not in the allowed set."""
@@ -38,9 +45,9 @@ def guard_static_labels(
 ) -> None:
     """Validate operator-supplied static labels (``sink.loki.labels``).
 
-    On top of :func:`guard_labels`, rejects per-entry identity keys
-    (``source``/``event_type``): merged as static labels they would override
-    every entry's own value and collapse all stream separation.
+    On top of :func:`guard_labels`, rejects the given per-entry identity keys:
+    merged as static labels they would override every entry's own value and
+    collapse stream separation.
     """
     guard_labels(labels, allowed)
     bad = sorted(k for k in labels if k in reserved)

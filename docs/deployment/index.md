@@ -25,7 +25,7 @@ docker compose --env-file .env.dev up -d
 It mounts three things into the container (uid `10001`, non-root):
 
 - [`config.docker.yaml`](https://github.com/rknightion/sf2loki/blob/main/config.docker.yaml)
-  at `/etc/sf2loki/config.yaml` — no secrets, `${VAR}` interpolation only.
+  at `/etc/sf2loki/config.yaml` (read-only) - no secrets, `${VAR}` interpolation only.
 - `./secrets` at `/etc/sf2loki/secrets`, read-only — the Salesforce private key and Loki
   token. These files must be *readable* by uid `10001` or the service crash-loops at
   startup: `chmod 640 secrets/*` (a root-owned `chmod 0600` key is the trap).
@@ -36,6 +36,24 @@ It mounts three things into the container (uid `10001`, non-root):
 Non-secret config values (login URL, consumer key, Loki URL/tenant) are interpolated
 from an env file named exactly `.env.dev` — that's the filename the documented
 `--env-file .env.dev` commands expect.
+
+Compose mounts the container root read-only (`read_only: true`), drops all Linux
+capabilities (`cap_drop: [ALL]`), and prevents processes from gaining new privileges
+(`no-new-privileges:true` in `security_opt`). The image's `/app` tree belongs to root,
+not to the service user. The local-build override keeps these defaults.
+
+Compose mounts a writable `tmpfs` at `/tmp` for EventLogFile bodies that spill past
+8 MiB. This keeps downloads working with a read-only root, but spilled bytes on
+`tmpfs` still count against the container memory limit. Allow for all concurrent
+spools, queue usage and the application itself. If spools are too large for that
+budget, replace the `/tmp` tmpfs with a dedicated writable disk-backed mount owned
+by UID `10001`, rather than making the root filesystem writable again.
+
+**Upgrading to 2.0:** If you previously wrote files elsewhere in the container,
+move them to `/var/lib/sf2loki` for persistent state or `/tmp` for temporary files.
+Mount custom config read-only instead of editing `/app` at runtime. Existing config,
+secret and state mounts keep their access modes; UID `10001` still needs to be able
+to read the config and secrets and write the state.
 
 ## ECS / Fargate
 
@@ -51,6 +69,12 @@ with a `startPeriod` of ~20s covering normal startup, and the container marked
 `essential: true` so a fast-fail (e.g. bad Salesforce credentials) restarts the task.
 Set `stopTimeout` to at least 35s (`service.shutdown_grace` default 25s + the app's own
 ~5s closer budget + margin) — ECS's own default (30s) is borderline.
+
+Set `readonlyRootFilesystem: true` and `linuxParameters.capabilities.drop: ["ALL"]`
+in the container definition. Keep checkpoint state writable by UID `10001`. On
+ECS with EC2, use `linuxParameters.tmpfs` for `/tmp`; size it for concurrent
+EventLogFile spools and let UID `10001` write to it. Fargate does not support
+`linuxParameters.tmpfs`; mount a writable task-local scratch volume at `/tmp` instead.
 
 !!! danger "Never point an ECS/Docker task-level health check at `/readyz` on an HA replica"
     `/readyz` on a standby in an active-passive pair returns `503 standby` **forever, by

@@ -17,22 +17,38 @@ checkpoint is stuck.
 ## Command surface
 
 ```bash
-sf2loki state show   [--key GLOB] --config config.yaml   # pretty-print checkpoints
-sf2loki state set    KEY VALUE     --config config.yaml   # CAS-safe write of one key
-sf2loki state delete  KEY          --config config.yaml   # remove a key
+sf2loki --config config.yaml state show [--key GLOB]  # pretty-print checkpoints
+sf2loki --config config.yaml state set KEY VALUE      # write one key
+sf2loki --config config.yaml state delete KEY         # remove a key
 ```
 
 All three operate through the same `build_store` factory the daemon itself uses, so
-they work identically against every backend. `--key` on `show` is an `fnmatch` glob
+they work with every backend. `--key` on `show` is an `fnmatch` glob
 (default `*`, every key); values are never redacted — checkpoint state is not secret.
 
 ## Backend behavior
 
 | Backend | Concurrency control | Failure mode |
 | --- | --- | --- |
-| `file` | Exclusive `flock` held for the daemon's lifetime | `state show/set/delete` refuses to run while the daemon holds the lock, failing fast with an actionable error ("stop the daemon or pass `--force`") rather than reading stale data or racing a write. Pass `--force` only when you're certain the daemon isn't actually running against that state file. |
+| `file` | Exclusive `flock` with `coordinate.type: noop` only | In standalone mode, `state show/set/delete` refuses while another process holds the lock. In HA, the daemon does not take the flock, so the CLI refuses based on the configured coordinator instead. |
 | `s3` | Conditional write (`If-Match` ETag, or `If-None-Match: *` for the first write) | No lock file to hold — a concurrent writer (the live daemon, or a second operator) racing the CLI gets a clear "another writer raced; retry" error instead of silently losing data. |
 | `gcs` | Conditional write via generation precondition (`ifGenerationMatch`) | Same fail-fast shape as `s3`, using GCS's generation number instead of an ETag. |
+
+## Repairing checkpoints in an HA pair
+
+With `file_lease` or `k8s_lease`, all three state commands refuse by default, regardless
+of the store backend. An expired or missing lease does not prove that no replica can
+write. Even an object store's conditional writes cannot stop a running leader from
+replacing a successful repair on its next commit.
+
+1. Stop the leader **and all standbys** that share the store. Stopping only the leader
+   lets a standby take over. Prevent automatic restarts during the repair.
+2. Use the deployment config and pass `--force` to `state show`, `state set` or
+   `state delete` as needed. Inspect the result before restarting any replica.
+3. Restart the replicas and verify that ingestion resumes from the intended checkpoint.
+
+`--force` bypasses both the state-file lock and the HA refusal. It does not disable
+object-store conditional writes. Use it only after confirming all replicas are stopped.
 
 For the file backend, run `state set` and `state delete` as the same user as the service.
 These commands replace the checkpoint file, so repairing it as root can leave a file the
@@ -52,22 +68,40 @@ SOQL-polling progress. Its labels map directly to checkpoint keys:
 | `eventlogfile` | the EventLogFile `EventType` (e.g. `ApiTotalUsage`) | `eventlogfile:ApiTotalUsage` |
 | `apexlog` | `apexlog` | `apexlog` (fixed key) |
 
-Pub/Sub streaming checkpoints aren't covered by `sf2loki_watermark_timestamp_seconds`
-(that gauge only tracks SOQL-polling watermarks) — their checkpoint key is
-`pubsub:<topic path>` (e.g. `pubsub:/event/LoginEventStream`); a stuck Pub/Sub stream
-instead shows up in the `sf2loki_last_push_success_timestamp_seconds`-based alerts.
+For Pub/Sub, use `sf2loki_last_replay_commit_timestamp_seconds`. Its `topic` label
+maps to `pubsub:<topic path>` (e.g. `pubsub:/event/LoginEventStream`). This gauge
+shows when the replay ID was last committed, not the timestamp of the event.
 
-In a **multi-org** deployment, every key above is additionally prefixed
-`org=<name>:` for every org except the first configured one (which also keeps the
-legacy unprefixed key as a migration fallback). Run `sf2loki state show` (optionally
-with `--key 'org=<name>:*'`) to see the exact key as it actually exists in the
-configured store rather than guessing the prefix.
+In a **multi-org** deployment, commits for every org add `org=<name>:` to the
+keys above. Both gauges show that configured name as `org="<name>"`; their other
+labels still map to the part of the key after the prefix. In a single-org
+deployment, the keys are unprefixed and neither gauge carries an `org` label.
+Only the first configured org falls back to the legacy unprefixed key on a load
+miss. Run `sf2loki state show` (optionally with `--key 'org=<name>:*'`) to see the
+exact key in the configured store.
 
-Backfill runs (`sf2loki backfill`) use a *separate* state file
-(`<state file>-backfill<suffix>`) with keys shaped `backfill:{interval}:{event_type}`
-(or `backfill:org={name}:{interval}:{event_type}`) — point `--config` at a config whose
-`state.file.path` resolves to that file (or just inspect the file directly) if a
-backfill run itself is stuck; it never shares state with the live daemon.
+## Backfill checkpoints
+
+`sf2loki backfill` uses the configured backend but keeps its checkpoint document
+separate from the daemon's. The file lock or conditional object write applies to the
+whole document, not just to one checkpoint key.
+
+| `state.store` | Backfill target |
+| --- | --- |
+| `file` | Sibling of `state.file.path`, named `<stem>-backfill<suffix>` (for example, `state-backfill.json`). |
+| `s3` | Same bucket, with `-backfill` appended to `state.s3.key`. |
+| `gcs` | Same bucket, with `-backfill` appended to `state.gcs.object_name`. |
+
+Backfill keys are shaped `backfill:{interval}:{event_type}` or
+`backfill:org={name}:{interval}:{event_type}`. To inspect them with `sf2loki state show`,
+use a separate config that points directly to the backfill target in the table.
+
+File-backed deployments keep resuming from the existing sibling file. Earlier versions
+wrote that local file even with `s3` or `gcs` configured. Remote deployments now need
+read and write access to the suffixed object. Copy any retained backfill file to that
+object before resuming if it does not already exist. Without that checkpoint, backfill
+resumes from the supplied `--since` date and can push duplicate rows. Leave the daemon's
+checkpoint document untouched.
 
 ## `set` vs `delete`, and the duplicate-window consequence
 

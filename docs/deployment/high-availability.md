@@ -46,8 +46,8 @@ coordinate:
   without releasing). Takeover uses an atomic tmp-then-rename write plus a brief
   pause-and-re-read after a contested rename, so two standbys racing an expired lease
   never both win.
-- The shared checkpoint store re-reads the lease fresh at commit time (bypassing its
-  own cache) — see [Fencing](#fencing) below.
+- The shared checkpoint store checks the last committed lease epoch before writing.
+  See [Fencing](#fencing) below.
 
 ### `k8s_lease` — Kubernetes `coordination.k8s.io/v1` Lease
 
@@ -77,6 +77,9 @@ coordinate:
   or delayed takeover.
 - The pod's ServiceAccount needs `get`/`create`/`update` on `leases` in the coordinator's
   namespace — see [Kubernetes](kubernetes.md) for the full RBAC + Deployment example.
+  Without a separate `kubeconfig`, the coordinator also needs the mounted Kubernetes API
+  token. Helm enables that mount for `k8s_lease` by default. Do not set
+  `serviceAccount.automount: false` for an in-cluster Lease client.
 
 ## Shared state, regardless of coordinator
 
@@ -88,7 +91,10 @@ shared** so the standby resumes exactly where the leader left off:
 - `k8s_lease` — use `state.store: s3` or `gcs` (no shared volume available/needed on
   Kubernetes).
 
-See [State & Checkpoints](state.md) for backend detail.
+See [State & Checkpoints](state.md) for backend detail. Do not repair checkpoints
+while a leader or standby is running. Follow the
+[HA checkpoint repair runbook](state.md#repairing-checkpoints-in-an-ha-pair) to take
+all replicas offline before using `sf2loki state`.
 
 ## Fencing
 
@@ -101,13 +107,16 @@ a bounded re-ingest after the new leader resumes. Semantics throughout are
 **at-least-once**: expect duplicate log lines around a takeover (Loki's per-stream
 reject window dedupes exact duplicates), never gaps.
 
-For the `file_lease` coordinator specifically, the shared-file checkpoint store
-re-reads the lease fresh at commit time (bypassing its own cache) and compares an
-`epoch` fence token that increments on every winning acquire — this catches a stale
-leader even before its own local "am I still the leader?" flag has caught up (which
-only refreshes once per `renew_interval`). The S3/GCS state stores don't need the epoch
-mechanism: their own ETag/generation-preconditioned compare-and-swap already rejects a
-losing writer independently.
+For the `file_lease` coordinator, the lease's `epoch` increases on each successful
+acquisition. At commit time, the file checkpoint store reads the checkpoint document
+from disk and rejects a writer whose epoch is older than the one already committed.
+This catches a stale leader before its next lease check. The S3/GCS state stores
+instead use their own ETag or generation preconditions to reject a losing writer.
+
+A fenced commit moves the replica to standby without exiting. The leader gauge drops
+to `0` and `/readyz` reports `503 standby`, even if the coordinator has not yet seen
+the loss. `/healthz` stays live. Work resumes from fresh checkpoints only when the
+coordinator confirms a new acquisition.
 
 ## Observability
 

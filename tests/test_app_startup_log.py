@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 import structlog.testing
 
 from sf2loki.app import App
@@ -47,6 +48,67 @@ def test_startup_log_lists_enabled_sources() -> None:
     assert entry["pubsub_topics"] == ["/event/LoginEventStream"]
     assert entry["eventlogfile_event_types"] == ["Report"]
     assert "loki:3100" in entry["sink"]
+
+
+@pytest.mark.parametrize(
+    ("authority", "display_url"),
+    [
+        ("loki.example:3100", "https://loki.example:3100/loki/api/v1/push"),
+        ("loki.example:invalid", "<unparseable url>"),
+    ],
+)
+async def test_startup_log_redacts_url_userinfo(
+    authority: str, display_url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    user, password = "sample-loki-user", "sample-loki-pass"
+    url = f"https://{user}:{password}@{authority}/loki/api/v1/push"
+    app = App.build(_cfg(sink={"loki": {"url": url}}))
+    try:
+        app._emit_startup_log()
+    finally:
+        await app._shutdown()
+
+    captured = capsys.readouterr()
+    assert "sf2loki starting" in captured.out
+    assert display_url in captured.out
+    assert user not in captured.out + captured.err
+    assert password not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("inline", [True, False], ids=["inline", "split"])
+async def test_startup_url_userinfo_warnings(inline: bool) -> None:
+    userinfo = "sample-url-user:sample-url-pass@" if inline else ""
+    app = App.build(
+        _cfg(
+            sink={
+                "loki": {
+                    "url": f"https://{userinfo}loki.example/loki/api/v1/push",
+                    "tenant_id": "sample-tenant",
+                    "auth_token": "sample-loki-token",
+                }
+            },
+            service={
+                "telemetry": {
+                    "enabled": False,
+                    "endpoint": f"https://{userinfo}otlp.example/v1/metrics",
+                    "basic_auth_user": "sample-otlp-account",
+                    "basic_auth_token": "sample-otlp-token",
+                }
+            },
+        )
+    )
+    try:
+        with structlog.testing.capture_logs() as captured:
+            app._emit_startup_log()
+    finally:
+        await app._shutdown()
+
+    warnings = [entry for entry in captured if entry["log_level"] == "warning"]
+    fields = [entry["event"].split()[0] for entry in warnings]
+    assert fields == (["sink.loki.url", "service.telemetry.endpoint"] if inline else [])
+    for value in ("loki.example", "otlp.example", "sample-url-user", "sample-url-pass"):
+        assert value not in repr(warnings)
+    assert all("auth_token(_file)" in entry["event"] for entry in warnings)
 
 
 def test_startup_log_reports_no_sources() -> None:

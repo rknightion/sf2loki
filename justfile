@@ -110,11 +110,34 @@ gen-check:
     done
     echo "generated artifacts are up to date"
 
-# check the Helm chart's replica and HA ServiceAccount contracts
+# check the Helm chart's replica, security context and ServiceAccount contracts
 [group('infra')]
 [script('bash')]
 helm-render-guard:
     set -euo pipefail
+    # Check each security-context diagnostic without emitting the rendered manifests.
+    opt_out=unsafeAllowPrivilegedSecurityContext
+    failed=0
+    for override in securityContext.privileged=true securityContext.allowPrivilegeEscalation=true \
+        podSecurityContext.runAsNonRoot=false podSecurityContext.runAsUser=0; do
+        if diagnostic=$(helm template sf2loki deploy/helm --set "$override" 2>&1 >/dev/null); then
+            echo "security-context render guard did not reject $override" >&2
+            failed=1
+        elif [[ "$diagnostic" != *"$override"*"$opt_out=true"* ]]; then
+            printf 'Expected the security-context diagnostic for %s, got:\n%s\n' "$override" "$diagnostic" >&2
+            failed=1
+        else
+            grep -F "$override" <<< "$diagnostic"
+            helm template sf2loki deploy/helm --set "$override" --set "$opt_out=true" >/dev/null
+        fi
+    done
+    (( failed == 0 ))
+
+    helm template sf2loki deploy/helm --set securityContext.readOnlyRootFilesystem=false >/dev/null
+    helm template sf2loki deploy/helm --set podSecurityContext.runAsUser=10002 \
+        --set 'securityContext.capabilities.add={NET_BIND_SERVICE}' >/dev/null
+    echo "security-context render checks passed"
+
     if helm template sf2loki deploy/helm --set replicaCount=2 >/dev/null 2>&1; then
         echo "render guard did not fire: replicaCount>1 without ha.enabled must fail" >&2
         exit 1
@@ -160,6 +183,45 @@ helm-render-guard:
     fi
     echo "HA ServiceAccount render checks passed"
 
+    assert_automount() {
+        local expected=$1 account=$2 manifest
+        shift 2
+        manifest=$(helm template sf2loki deploy/helm "$@")
+        if ! grep -Fxq "      automountServiceAccountToken: $expected" <<< "$manifest"; then
+            echo "expected automountServiceAccountToken: $expected in the pod spec ($*)" >&2
+            return 1
+        fi
+        if [[ "$account" == created ]]; then
+            if ! grep -Fxq "automountServiceAccountToken: $expected" <<< "$manifest"; then
+                echo "expected automountServiceAccountToken: $expected on the ServiceAccount ($*)" >&2
+                return 1
+            fi
+        elif grep -Fxq 'kind: ServiceAccount' <<< "$manifest"; then
+            echo "expected no chart-managed ServiceAccount ($*)" >&2
+            return 1
+        fi
+    }
+    assert_automount false created
+    assert_automount true created "${ha[@]}"
+    assert_automount true created --set config.coordinate.type=k8s_lease
+    assert_automount true external --set config.coordinate.type=k8s_lease \
+        --set serviceAccount.create=false --set serviceAccount.name=sf2loki-external
+    assert_automount true created --set-string 'configOverride=service: {}'
+    assert_automount true created --set serviceAccount.automount=true
+    assert_automount false created "${ha[@]}" --set serviceAccount.automount=false
+    assert_automount false created --set-string 'configOverride=service: {}' --set serviceAccount.automount=false
+    assert_automount false external --set serviceAccount.create=false --set serviceAccount.name=sf2loki-external
+    assert_automount false created --set serviceAccount.automount=null
+
+    if diagnostic=$(helm template sf2loki deploy/helm --set-string serviceAccount.automount=false 2>&1 >/dev/null); then
+        echo "expected a string serviceAccount.automount to be rejected" >&2
+        exit 1
+    elif [[ "$diagnostic" != *'serviceAccount.automount must be a boolean or null'* ]]; then
+        printf 'Expected the ServiceAccount automount diagnostic, got:\n%s\n' "$diagnostic" >&2
+        exit 1
+    fi
+    echo "ServiceAccount automount render checks passed"
+
 # lint the Helm chart and kubeconform-validate every CI permutation with CRD schemas
 [group('infra')]
 [script('bash')]
@@ -180,6 +242,7 @@ helm-lint: helm-render-guard
     validate
     validate --set ha.enabled=true --set replicaCount=2 --set networkPolicy.enabled=true
     validate --set ha.enabled=true --set replicaCount=2 --set serviceAccount.create=false --set serviceAccount.name=sf2loki-external
+    validate --set config.coordinate.type=k8s_lease
     validate --set externalSecrets.enabled=true --set externalSecrets.aws.region=eu-west-1 --set serviceAccount.esoName=sf2loki-eso --set secrets.create=true
 
 # build the sdist and wheel into dist/

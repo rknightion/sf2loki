@@ -52,10 +52,17 @@ sf2loki --check --config config.yaml
 
 Live end-to-end preflight: authenticates for real, checks the integration user's permissions,
 probes Pub/Sub topic reachability, reports which configured EventLogFile types the org has
-produced files for, and pushes exactly **one** test line to Loki (labelled
-`source=sf2loki-doctor`) to confirm the write path. Prints a PASS/WARN/FAIL table and exits `1`
-if anything FAILed, `0` otherwise (WARNs are fine). Checks run in dependency order; a check whose
-dependency FAILed reports SKIP instead of failing confusingly.
+produced files for, and pushes a synthetic test line to Loki. The probe uses deployment labels
+for the selected org (omitting an unknown `sf_org_id`) and `source=sf2loki-doctor`. The probe
+carries a sample metadata field when a source is enabled or the config selects metadata fields.
+Enabled sources can send built-in metadata, such as log level, even without explicit field
+routing. The probe checks backend acceptance, not Salesforce field mapping.
+If Loki returns HTTP 400 for a probe with structured metadata, `doctor` tries the same line once
+without metadata. A bare line that succeeds in this case still produces a Loki FAIL.
+
+`doctor` prints a PASS/WARN/FAIL table and exits `1` if anything FAILed, `0` otherwise (WARNs are
+fine). Checks that need a failed dependency report SKIP; the Loki check still runs if Salesforce
+authentication fails.
 
 Run `doctor` as the service user with the same mounts. For file-backed state and file leases,
 it uses scratch files to test the directories and checks that the service can open the
@@ -73,27 +80,58 @@ normal on first boot.
 sf2loki doctor --config config.yaml
 ```
 
-See [Troubleshooting](../troubleshooting.md) for how to read specific WARN/FAIL rows.
+An explicit Pub/Sub topic can report `FAIL` even when Salesforce finds it. See
+[Pub/Sub subscription permissions](../troubleshooting.md#pubsub-subscription-permissions)
+for what to check, or [Troubleshooting](../troubleshooting.md) for other WARN/FAIL rows.
 
 ## `sf2loki backfill`
 
-One-shot, resumable historical EventLogFile backfill into Loki. Uses its own checkpoint file (a
-`-backfill` sibling of the daemon's state file), so it's safe to run alongside the running service.
+One-shot, resumable historical EventLogFile backfill into Loki. Uses the configured checkpoint
+backend, but writes to a separate target: a `-backfill` sibling file (before the extension),
+an S3 key ending in `-backfill`, or a GCS object name ending in `-backfill`. See the
+[backfill checkpoint runbook](../deployment/state.md#backfill-checkpoints) for upgrade guidance.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--since DATE` | *(required)* | Start of the backfill window, `YYYY-MM-DD` (UTC, inclusive). |
 | `--until DATE` | now | End of the backfill window, `YYYY-MM-DD` (UTC, exclusive). |
-| `--event-types LIST` | configured types | Comma-separated ELF EventTypes to backfill. |
+| `--event-types LIST` | named types in config, or discovery if none | Comma-separated ELF EventType names (ASCII letters, digits and underscores), or `'*'` alone to discover types for the selected interval even if names are configured. |
 | `--interval {Daily,Hourly}` | `Daily` | Which ELF interval to backfill (Daily is complete per Salesforce docs). |
 | `--ingest-timestamps` | off | Push at ingest time instead of true event time (event time preserved in structured metadata key `event_time`); skips the default `backfill="true"` label strategy. |
-| `--concurrency N` | `2` | Concurrent file downloads (each spools up to 8 MiB). |
+| `--concurrency N` | `2` | Maximum open EventLogFiles, including the file being pushed. Each spool rolls to disk after 8 MiB. |
 | `--org NAME` | first configured org | For a multi-org config, which org to backfill. Ignored for single-org configs. |
+
+Each lookahead file holds only its first parsed row. The active file streams into one batch,
+plus at most one entry carried to the next batch. Batches follow `sink.loki.batch.max_entries`
+and `max_bytes`; a single oversized entry goes to the sink on its own. If both limits are
+non-positive, backfill sends one entry per batch.
+
+Files are pushed oldest first. In the default label mode, timestamps are sorted within each
+batch rather than across the file. Loki's out-of-order window must allow any regression between
+batches. Use `--ingest-timestamps` for monotonically increasing timestamps instead.
 
 ```bash
 sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
+
+An invalid name or a wildcard mixed with any other entry exits with code `2` before making any
+requests. Quote `'*'` so the shell passes it as a wildcard argument instead of expanding it to
+filenames.
+
+Backfilled streams carry `job=sf2loki`, `service_name=sf2loki`, the selected Salesforce
+`environment` and `sf_org_id`, plus `source=eventlogfile` and the `event_type`. Multi-org
+backfills also carry `org` with the selected org name. Single-org deployments can override
+the identity defaults with `sink.loki.labels`. In multi-org deployments, keep `org`,
+`environment` and `sf_org_id` per org rather than setting them in `sink.loki.labels`.
+Event-time backfills add `backfill="true"`; `--ingest-timestamps` does not. If the org ID is
+not configured, backfill resolves it through Salesforce userinfo (requires the `openid`
+scope) and stops before pushing if the lookup fails.
+
+Older backfills that lacked these identity labels remain in their original Loki streams.
+Upgrading does not relabel those records or reset backfill checkpoints. If you deliberately
+replay that history, new pushes use the new label set and can duplicate records across
+streams.
 
 Prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls used,
 elapsed time).
@@ -117,8 +155,9 @@ sf2loki config example > config.yaml
 Inspects and repairs checkpoints in the configured state store. See the
 [state runbook](../deployment/state.md) for stuck-watermark recovery walkthroughs.
 
-All three subcommands share `--force`, which bypasses the file store's exclusive lock — unsafe if
-the daemon is still running against the same state file.
+All three subcommands refuse by default when the config selects an HA coordinator.
+`--force` bypasses that refusal and the file store's exclusive lock. Stop the leader
+and all standbys before using it.
 
 ### `state show`
 
@@ -127,10 +166,10 @@ Pretty-prints checkpoints from the configured store. Nothing is redacted.
 | Flag | Default | Description |
 |---|---|---|
 | `--key GLOB` | `*` | `fnmatch` glob to filter checkpoint keys. |
-| `--force` | off | Bypass the exclusive lock. |
+| `--force` | off | Bypass the exclusive state-file lock and the HA refusal. |
 
 ```bash
-sf2loki state show --config config.yaml --key 'pubsub:*'
+sf2loki --config config.yaml state show --key 'pubsub:*'
 ```
 
 ### `state set`
@@ -138,7 +177,7 @@ sf2loki state show --config config.yaml --key 'pubsub:*'
 CAS-safe write of a single checkpoint key.
 
 ```bash
-sf2loki state set --config config.yaml 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
+sf2loki --config config.yaml state set 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
 ```
 
 ### `state delete`
@@ -146,5 +185,5 @@ sf2loki state set --config config.yaml 'pubsub:/event/LoginEventStream' '{"repla
 Removes a checkpoint key so its source restarts from its preset/lookback.
 
 ```bash
-sf2loki state delete --config config.yaml 'pubsub:/event/LoginEventStream'
+sf2loki --config config.yaml state delete 'pubsub:/event/LoginEventStream'
 ```
