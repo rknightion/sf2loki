@@ -398,7 +398,10 @@ the relevant keys into your `config.yaml` alongside sink/state/service — see
 - [`multi-org.yaml`](examples/presets/multi-org.yaml) — ingest two Salesforce orgs (prod + emea) from
   one process into one shared sink via the `orgs:` list.
 - [`custom-object-polling.yaml`](examples/presets/custom-object-polling.yaml) — SOQL-poll an
-  arbitrary custom object (e.g. `MyAudit__c`) via `sources.eventlog_objects`.
+  arbitrary custom object (e.g. `MyAudit__c`), its field history (`MyAudit__History`) and a standard
+  history object via `sources.eventlog_objects`. Each object needs its own entry, and Salesforce only
+  records history for fields with tracking on - see
+  [Custom objects and field history](docs/sources/eventlog-objects.md#custom-objects-and-field-history).
 - [`event-log-objects.yaml`](examples/presets/event-log-objects.yaml) — SOQL-poll Salesforce Big
   Objects (the stored RTEM `*Event`/`*EventStore` family, e.g. `LoginEvent`, `ApiEvent`) via
   `sources.eventlog_objects` with `big_object: true`. Big Objects reject `ORDER BY ASC`, so this flag

@@ -33,16 +33,17 @@ Org names must be unique (letters, digits, `_`, `-`). See
 
 Demonstrates that `sources.eventlog_objects` isn't limited to Salesforce's
 built-in Event Monitoring objects — it polls **any** queryable sObject on a
-timestamp watermark, so it doubles as general-purpose custom-object log
-collection. The preset polls a custom object `MyAudit__c` on
-`LastModifiedDate`.
+timestamp watermark, so it doubles as general-purpose custom-object and
+audit-history collection. The preset polls a custom object `MyAudit__c` on
+`LastModifiedDate`, its field history `MyAudit__History` and the standard
+`OpportunityFieldHistory` on `CreatedDate`, with Change Data Capture shown as
+a commented alternative.
 
-**How to use:** swap in your own object and field names.
-`timestamp_field` must be a monotonically increasing field
-(`CreatedDate`/`LastModifiedDate` are the usual picks) — custom objects have
-no `EventDate` default, so this must be set explicitly. See
-[event-log objects](../sources/eventlog-objects.md) for the query shape and
-caveats.
+**How to use:** swap in your own object and field names, one entry per object.
+Before you rely on it, read
+[Custom objects and field history](../sources/eventlog-objects.md#custom-objects-and-field-history):
+it covers turning on history tracking in Salesforce, the watermark to pick,
+deletes, field access and choosing between polling and Change Data Capture.
 
 ## event-log-objects
 

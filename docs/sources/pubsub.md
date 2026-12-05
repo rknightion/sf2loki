@@ -86,4 +86,6 @@ sources:
 
 Custom-event and CDC categories are orthogonal to the RTEM/ELF categories — `Order_Shipped__e`
 normalizes to `order_shipped__e`, `AccountChangeEvent` to `accountchange` — so they never trip
-the [either/or overlap guard](index.md#one-category-one-source).
+the [either/or overlap guard](index.md#one-category-one-source). The guard also does not link a CDC
+channel to SOQL polling of the same object, so choose one per object; see
+[Polling or Change Data Capture](eventlog-objects.md#polling-or-change-data-capture).

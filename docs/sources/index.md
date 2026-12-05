@@ -63,7 +63,8 @@ orthogonal to the RTEM/ELF categories and never collide with them — see
 
 - Use `pubsub` for low-latency, real-time categories that have a streaming topic.
 - Use `eventlog_objects` for categories you'd rather poll than stream, or that have no streaming
-  channel — including your own custom objects.
+  channel — including your own custom objects and field history. Each object is listed by name;
+  see [Custom objects and field history](eventlog-objects.md#custom-objects-and-field-history).
 - Use `eventlogfile` for the ~70 EventType CSVs that aren't exposed as either a stream or a
   stored object (most Event Monitoring data).
 
