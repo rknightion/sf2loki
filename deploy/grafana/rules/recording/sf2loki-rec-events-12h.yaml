@@ -7,12 +7,12 @@ apiVersion: rules.alerting.grafana.app/v0alpha1
 kind: RecordingRule
 metadata:
   # Keep the original UID so upgrades replace the existing rule.
-  name: sf2loki-rec-api-usage-5m
+  name: sf2loki-rec-events-5m
   annotations:
     grafana.app/folder: sf2loki
 spec:
-  title: sf2loki API usage by family (6h)
-  metric: sf2loki_api_usage:count6h
+  title: sf2loki events by source/type (12h)
+  metric: sf2loki_events:count12h
   targetDatasourceUID: grafanacloud-prom
   trigger:
     interval: 60s
@@ -22,11 +22,11 @@ spec:
       datasourceUID: grafanacloud-logs
       queryType: instant
       relativeTimeRange:
-        from: 6h
+        from: 12h
         to: 0s
       model:
         refId: A
-        expr: sum by (API_FAMILY)(count_over_time({job="sf2loki", event_type="ApiTotalUsage", source="eventlogfile"} | json API_FAMILY="API_FAMILY" [6h]))
+        expr: sum by (source, event_type)(count_over_time({job="sf2loki"}[12h]))
         queryType: instant
         datasource:
           type: loki
