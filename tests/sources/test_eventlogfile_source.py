@@ -12,6 +12,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -74,6 +75,7 @@ class FakeEventLogFileClient:
     mid-file). ``list_error`` / ``discover_error`` raise on listing/discovery —
     the real client wraps everything (incl. inner SOQL failures) into the
     EventLogFileError family, so that is what the fake raises too.
+    ``discover_throttled`` yields control before raising a discovery throttle.
 
     ``files_by_type`` overrides ``files`` per event type (falls back to
     ``files`` when a type has no entry) — lets a concurrency test give
@@ -94,6 +96,7 @@ class FakeEventLogFileClient:
     list_error: Exception | None = None
     discovered_types: list[str] = field(default_factory=list)
     discover_error: bool = False
+    discover_throttled: bool = False
     skew: timedelta | None = None
     files_by_type: dict[str, list[EventLogFileMeta]] = field(default_factory=dict)
     probe: _ConcurrencyProbe | None = None
@@ -122,6 +125,9 @@ class FakeEventLogFileClient:
 
     async def list_event_types(self, interval: str) -> list[str]:
         self.discover_calls.append(interval)
+        if self.discover_throttled:
+            await asyncio.sleep(0)  # suspend like the real request, with no wall-clock delay
+            raise EventLogFileThrottledError("HTTP 403 REQUEST_LIMIT_EXCEEDED")
         if self.discover_error:
             raise EventLogFileError("discovery failed")
         return list(self.discovered_types)
@@ -1129,6 +1135,63 @@ async def test_discovery_failure_falls_back_to_explicit(tmp_path) -> None:
     _ = [e async for e in source.events(store, asyncio.Event())]  # must not raise
     assert client.discover_calls == ["Hourly"]
     assert sorted({c[0] for c in client.list_calls}) == ["API"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listing_throttled", [True, False], ids=["throttled", "healthy"])
+async def test_throttled_discovery_skips_cycle_then_recovers(
+    tmp_path: Path, listing_throttled: bool
+) -> None:
+    state_path = tmp_path / "state.json"
+    store = FileCheckpointStore(state_path, exclusive_lock=False)
+    explicit_types = ["Login", "API", "Report", "ApexExecution", "URI"]
+    discovered_type = "Search"
+    all_types = {*explicit_types, discovered_type}
+    created_date = _created_ago(timedelta(hours=1))
+    files = {
+        name: make_file_meta(id=f"file-{name}", event_type=name, created_date=created_date)
+        for name in all_types
+    }
+    client = FakeEventLogFileClient(
+        files=[],
+        files_by_type={name: [file] for name, file in files.items()},
+        rows_by_id={
+            file.id: [{"TIMESTAMP_DERIVED": "20260630010000.000"}] for file in files.values()
+        },
+        discovered_types=[discovered_type],
+        discover_throttled=True,
+        list_error=(
+            EventLogFileThrottledError("HTTP 403 REQUEST_LIMIT_EXCEEDED")
+            if listing_throttled
+            else None
+        ),
+        # A real suspension without a timer: on the unfixed source, sibling
+        # workers enter list_files before the first worker can report a throttle.
+        probe=_ConcurrencyProbe(),
+        probe_delay=0,
+    )
+    cfg = make_elf_cfg(event_types=["*", *explicit_types], concurrency=4)
+    source = EventLogFileSource(cfg, client, sm_fields=[], poll_once=True)
+
+    skipped = await _run_cycle(source, store)
+
+    assert client.discover_calls == ["Hourly"]
+    assert client.list_calls == []
+    assert client.download_calls == []
+    assert skipped == []  # includes checkpoint-only entries
+    assert not state_path.exists()
+
+    client.discover_throttled = False
+    client.list_error = None
+    entries = [entry async for entry in source.events(store, asyncio.Event())]
+
+    assert client.discover_calls == ["Hourly", "Hourly"]
+    assert sorted(call[0] for call in client.list_calls) == sorted(all_types)
+    assert sorted(client.download_calls) == sorted(file.id for file in files.values())
+    assert sorted(entry.checkpoint.key for entry in entries) == sorted(
+        f"eventlogfile:{name}" for name in all_types
+    )
+    assert not any(entry.checkpoint_only for entry in entries)
 
 
 @pytest.mark.asyncio
