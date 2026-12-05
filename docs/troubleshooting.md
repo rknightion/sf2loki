@@ -68,6 +68,19 @@ This is almost always the OpenTelemetry→Prometheus metric-name suffix, not a b
     silently blank. See [Metrics Reference](observability/metrics.md) for the full instrument
     list and which name each expects.
 
+## `sf2loki doctor` says Loki rejected structured metadata
+
+The probe uses the deployment's labels and a sample metadata field, not real event fields. If
+Loki rejects it with HTTP 400, `doctor` tries once more without the metadata. A successful bare
+probe means Loki accepted the line without metadata, but `doctor` still reports FAIL because the
+configured sources may send it. If both probes fail, `doctor` reports the first rejection instead
+of guessing which part of the payload Loki rejected.
+
+Check for Loki schema v13 with TSDB and `allow_structured_metadata: true`. If the backend cannot
+accept metadata, clear `sink.loki.structured_metadata_fields` and any EventLogFile per-type
+`structured_metadata_fields` overrides. ApexLog always sends metadata when enabled, so it needs
+a backend that accepts it. See the [probe limits](reference/cli.md#sf2loki-doctor).
+
 ## `sf2loki doctor` reports a short EventLogFile menu / no Hourly files
 
 Expected on an org without the Shield/Event Monitoring add-on.

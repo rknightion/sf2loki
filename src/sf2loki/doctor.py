@@ -1,6 +1,6 @@
 """`sf2loki doctor`: live end-to-end preflight diagnostics.
 
-Runs a sequenced, read-only-except-one-test-write check of the whole path —
+Runs a sequenced preflight with a Loki test write and a conditional bare probe:
 config, auth, Salesforce permissions/entitlements, Pub/Sub reachability, the
 Loki write path, and the state directory — and prints a PASS/WARN/FAIL table
 so first-run problems surface in one command instead of one at a time at
@@ -24,14 +24,14 @@ import tempfile
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 
-from sf2loki.app import App
+from sf2loki.app import App, build_static_labels
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
@@ -358,17 +358,55 @@ async def _check_traceflags(
 # ---------------------------------------------------------------------------
 
 
-async def _check_loki(cfg: Config) -> CheckResult:
-    """Push exactly one test line to the sink — the only write this command performs."""
+def _emits_structured_metadata(cfg: Config) -> bool:
+    """Whether the selected config can send entries with structured metadata."""
+    return (
+        bool(cfg.sink.loki.structured_metadata_fields)
+        or any(t.structured_metadata_fields for t in cfg.sources.eventlogfile.event_types)
+        # ApexLog promotes its own fields even with no configured mapping.
+        or cfg.sources.apexlog.enabled
+    )
+
+
+async def _loki_rejection(sink: LokiSink, entry: LogEntry, exc: PermanentSinkError) -> CheckResult:
+    if exc.reason != "bad_request" or not entry.structured_metadata:
+        return CheckResult("loki", "FAIL", str(exc))
+
+    try:
+        await sink.push(Batch(entries=[replace(entry, structured_metadata={})]))
+    except PermanentSinkError, RetryableSinkError:
+        # The bare probe failed too, so we cannot isolate structured metadata.
+        return CheckResult("loki", "FAIL", str(exc))
+
+    return CheckResult(
+        "loki",
+        "FAIL",
+        "Loki accepted a bare line but rejected structured metadata (HTTP 400). "
+        "Check that the backend uses schema v13 with TSDB and allows structured metadata "
+        "(allow_structured_metadata: true). To avoid sending it, clear the global and any "
+        "EventLogFile structured_metadata_fields; ApexLog always sends it when enabled.",
+    )
+
+
+async def _check_loki(cfg: Config, sf: SalesforceConfig, org_id: str | None) -> CheckResult:
+    """Push a synthetic line using deployment labels and, if needed, sample metadata."""
     loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
     try:
         sink = LokiSink(cfg.sink.loki, loki_http, metrics=Metrics())
+        labels = build_static_labels(
+            environment=sf.environment,
+            org_id=org_id or sf.org_id or "",
+            operator_labels=cfg.sink.loki.labels,
+        )
+        if not labels.get("sf_org_id"):
+            labels.pop("sf_org_id", None)
+        labels["source"] = "sf2loki-doctor"
         now = datetime.now(UTC)
         entry = LogEntry(
             timestamp=now,
-            labels={"source": "sf2loki-doctor"},
+            labels=labels,
             line=json.dumps({"msg": "sf2loki doctor test write", "ts": now.isoformat()}),
-            structured_metadata={},
+            structured_metadata={"sf2loki_doctor": "1"} if _emits_structured_metadata(cfg) else {},
             checkpoint=CheckpointToken(key="doctor", value="doctor"),
         )
         batch = Batch(entries=[entry])
@@ -385,13 +423,9 @@ async def _check_loki(cfg: Config) -> CheckResult:
                 )
             return CheckResult("loki", "FAIL", f"{exc}{hint}")
         except PermanentSinkError as exc:
-            return CheckResult("loki", "FAIL", str(exc))
+            return await _loki_rejection(sink, entry, exc)
         latency_ms = (time.monotonic() - t0) * 1000
-        return CheckResult(
-            "loki",
-            "PASS",
-            f"pushed 1 test line in {latency_ms:.0f}ms (the only write this command performs)",
-        )
+        return CheckResult("loki", "PASS", f"pushed 1 test line in {latency_ms:.0f}ms")
     finally:
         await loki_http.aclose()
 
@@ -947,7 +981,7 @@ async def run_doctor(
     sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
     try:
         tokens = TokenProvider(sf, sf_http, metrics=metrics)
-        tok, _, auth_result = await _check_auth(sf, tokens)
+        tok, org_id, auth_result = await _check_auth(sf, tokens)
         results.append(auth_result)
 
         if tok is None:
@@ -960,7 +994,7 @@ async def run_doctor(
             results.append(await _check_entitlement(cfg, sf, tokens, sf_http, metrics))
             results.append(await _check_traceflags(cfg, sf, tokens, sf_http, metrics))
 
-        results.append(await _check_loki(cfg))
+        results.append(await _check_loki(cfg, sf, org_id))
         results.append(_check_transforms(cfg))
         results.append(await _check_telemetry(cfg))
         results.append(await _check_state(cfg))
