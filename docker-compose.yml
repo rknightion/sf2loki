@@ -33,6 +33,15 @@ services:
       # (770 + chown, not a permissive 777 — matches `sf2loki doctor`'s own hint).
       - ./state:/var/lib/sf2loki
     command: ["--config", "/etc/sf2loki/config.yaml"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      # eventlogfile_client.py spools EventLogFile bodies above 8 MiB to /tmp.
+      # Spilled bytes count towards the container memory limit on tmpfs.
+      - /tmp:uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec
     ports:
       # Loopback-only by default: the health endpoints are unauthenticated, so
       # don't expose them to the network. Change to "8080:8080" if an external

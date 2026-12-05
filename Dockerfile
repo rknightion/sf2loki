@@ -55,7 +55,8 @@ RUN groupadd --system --gid 10001 sf2loki \
     && useradd --system --uid 10001 --gid sf2loki --no-create-home sf2loki
 
 WORKDIR /app
-COPY --from=builder --chown=sf2loki:sf2loki /app /app
+# Keep code and dependencies root-owned even when the container root is writable.
+COPY --from=builder /app /app
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
