@@ -51,12 +51,14 @@ from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.sources.eventlogfile_source import EventLogFileSource
 from sf2loki.sources.org_adapter import OrgSource
 from sf2loki.sources.overlap import (
+    OverlapError,
     category_of_elf,
     category_of_pubsub,
     category_of_stored_object,
     check_overlap,
+    check_wildcard_overlap,
 )
-from sf2loki.sources.pubsub_source import PubSubSource
+from sf2loki.sources.pubsub_source import TOPIC_WILDCARD, PubSubSource
 from sf2loki.state import build_store
 
 if TYPE_CHECKING:
@@ -696,6 +698,36 @@ class _OrgSources:
     elf_event_types: list[str]
 
 
+def _check_org_wildcard_overlap(orgs: Sequence[OrgConfig]) -> None:
+    """Check each org before wiring any clients or opening the state store."""
+    conflicts: list[str] = []
+    other_orgs: list[str] = []
+    detail = ""
+    for org in orgs:
+        pubsub = org.sources.pubsub
+        elf = org.sources.eventlogfile
+        try:
+            check_wildcard_overlap(
+                pubsub_wildcard=pubsub.enabled and TOPIC_WILDCARD in pubsub.topics,
+                elf_discover=elf.enabled and elf.discover,
+                allow_overlap=org.sources.allow_overlap,
+            )
+        except OverlapError as exc:
+            if not org.name:
+                raise  # Legacy single-org config has no alias to report.
+            conflicts.append(repr(org.name))
+            detail = str(exc)
+        else:
+            other_orgs.append(repr(org.name))
+
+    if conflicts:
+        scope = "org" if len(conflicts) == 1 else "orgs"
+        sibling_note = (
+            f" No dual-wildcard conflict in {', '.join(other_orgs)}." if other_orgs else ""
+        )
+        raise OverlapError(f"{scope} {', '.join(conflicts)}: {detail}{sibling_note}")
+
+
 def _build_org_sources(
     org: OrgConfig,
     *,
@@ -916,6 +948,8 @@ class App:
     @classmethod
     def build(cls, cfg: Config) -> App:
         """Composition root — construct every wired-up implementation (no network)."""
+        resolved = cfg.resolved_orgs()
+        _check_org_wildcard_overlap(resolved)
         configure_logging(cfg.service.log_level, cfg.service.log_format)
         metrics = Metrics(
             telemetry=cfg.service.telemetry,
@@ -979,7 +1013,6 @@ class App:
         # One TokenProvider + client set + source set per org. Single-org (legacy)
         # resolves to a single empty-name org: sources are used raw, no org label,
         # unprefixed checkpoints — bit-identical to pre-multi-org behaviour.
-        resolved = cfg.resolved_orgs()
         sources: list[Source] = []
         closers: list[Callable[[], Awaitable[None]]] = []
         org_auths: list[_OrgAuth] = []

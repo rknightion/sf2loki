@@ -45,15 +45,24 @@ sources:
   allow_overlap: true
 ```
 
-**Wildcard discovery is filtered at runtime, not caught by the startup guard.** Identifiers
-discovered at runtime aren't visible to the startup check, so both wildcard sources filter
-themselves against the categories owned by other configured sources: ELF discovery
-(`event_types: ["*"]`) skips a discovered type whose category another source already owns, and
-wildcard Pub/Sub topics (`topics: ["*"]`) are checked the same way — at startup and on every
-periodic rediscovery pass (`sources.pubsub.rediscovery_interval`). Each skip is logged at INFO.
-Two gaps remain: explicit-vs-explicit collisions are caught only by the startup guard, and an
-**explicitly listed** Pub/Sub topic is never runtime-filtered — it either trips the guard at
-startup or, under `allow_overlap: true`, is knowingly double-ingested.
+**Use at most one discovery wildcard per org.** A wildcard source filters its discoveries
+against only the categories explicitly configured on the other enabled sources. For example,
+Pub/Sub discovery skips the Login stream if EventLogFile explicitly lists `Login`. EventLogFile
+also skips discovered types whose categories another source explicitly owns. These filters run
+on every discovery pass; they do not remove explicit entries. Startup checks explicit entries
+for collisions, and `sources.allow_overlap: true` turns off both the guard and the automatic
+category filters.
+
+If enabled Pub/Sub and EventLogFile both contain `"*"` in `sources.pubsub.topics` and
+`sources.eventlogfile.event_types`, neither discovery filter knows what the other source will
+find. Startup refuses this configuration unless `sources.allow_overlap: true` explicitly
+accepts duplicate ingestion. `exclude` lists do not bypass the guard: they cannot prove that
+future discoveries will be disjoint.
+
+**Upgrading a dual-wildcard configuration:** Replace either wildcard with an explicit list, or
+disable a source you do not need. Keep both wildcards only if you intend to ingest shared
+categories twice and set `sources.allow_overlap: true`. Run `sf2loki --check` before restarting
+to see the remedies and any affected configuration aliases without connecting to Salesforce.
 
 Custom platform events (`/event/*__e`) and Change Data Capture (`/data/*ChangeEvent`) are
 separate from RTEM and EventLogFile categories. Single-object CDC topics are checked against
