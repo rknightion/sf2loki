@@ -73,18 +73,22 @@ normal on first boot.
 sf2loki doctor --config config.yaml
 ```
 
-See [Troubleshooting](../troubleshooting.md) for how to read specific WARN/FAIL rows.
+An explicit Pub/Sub topic can report `FAIL` even when Salesforce finds it. See
+[Pub/Sub subscription permissions](../troubleshooting.md#pubsub-subscription-permissions)
+for what to check, or [Troubleshooting](../troubleshooting.md) for other WARN/FAIL rows.
 
 ## `sf2loki backfill`
 
-One-shot, resumable historical EventLogFile backfill into Loki. Uses its own checkpoint file (a
-`-backfill` sibling of the daemon's state file), so it's safe to run alongside the running service.
+One-shot, resumable historical EventLogFile backfill into Loki. Uses the configured checkpoint
+backend, but writes to a separate target: a `-backfill` sibling file (before the extension),
+an S3 key ending in `-backfill`, or a GCS object name ending in `-backfill`. See the
+[backfill checkpoint runbook](../deployment/state.md#backfill-checkpoints) for upgrade guidance.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--since DATE` | *(required)* | Start of the backfill window, `YYYY-MM-DD` (UTC, inclusive). |
 | `--until DATE` | now | End of the backfill window, `YYYY-MM-DD` (UTC, exclusive). |
-| `--event-types LIST` | configured types | Comma-separated ELF EventTypes to backfill. |
+| `--event-types LIST` | named types in config, or discovery if none | Comma-separated ELF EventType names (ASCII letters, digits and underscores), or `'*'` alone to discover types for the selected interval even if names are configured. |
 | `--interval {Daily,Hourly}` | `Daily` | Which ELF interval to backfill (Daily is complete per Salesforce docs). |
 | `--ingest-timestamps` | off | Push at ingest time instead of true event time (event time preserved in structured metadata key `event_time`); skips the default `backfill="true"` label strategy. |
 | `--concurrency N` | `2` | Concurrent file downloads (each spools up to 8 MiB). |
@@ -94,6 +98,10 @@ One-shot, resumable historical EventLogFile backfill into Loki. Uses its own che
 sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
+
+An invalid name or a wildcard mixed with any other entry exits with code `2` before making any
+requests. Quote `'*'` so the shell passes it as a wildcard argument instead of expanding it to
+filenames.
 
 Backfilled streams carry `job=sf2loki`, `service_name=sf2loki`, the selected Salesforce
 `environment` and `sf_org_id`, plus `source=eventlogfile` and the `event_type`. Multi-org
