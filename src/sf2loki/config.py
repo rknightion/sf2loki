@@ -13,6 +13,7 @@ import re
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -1087,14 +1088,39 @@ class GcsStateConfig(StrictModel):
     )
 
 
+class AzureStateConfig(StrictModel):
+    """Azure Blob checkpoints, authenticated by Azure Identity or a mounted secret."""
+
+    account_url: str = Field(
+        default="",
+        description=(
+            "HTTPS storage account URL without credentials or a SAS query; "
+            "required unless connection_string_file is set."
+        ),
+    )
+    container: str = Field(
+        default="",
+        description="Existing container name (required when state.store is azure).",
+    )
+    blob_name: str = Field(
+        default="sf2loki/state.json",
+        description="Blob name holding the checkpoint document.",
+    )
+    connection_string_file: Path | None = Field(
+        default=None,
+        description="Path to a mounted connection string; omit to use DefaultAzureCredential.",
+    )
+
+
 class StateConfig(StrictModel):
-    store: Literal["file", "s3", "gcs"] = Field(
+    store: Literal["file", "s3", "gcs", "azure"] = Field(
         default="file",
         description=(
             "State backend: file (local JSON, needs a persistent volume) | s3 "
             "(S3-compatible object storage, for stateless deployments; needs the "
             "sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless "
-            "deployments; needs the sf2loki[gcs] extra)."
+            "deployments; needs the sf2loki[gcs] extra) | azure (Azure Blob Storage, "
+            "for stateless deployments; needs the sf2loki[azure] extra)."
         ),
     )
     file: FileStateConfig = Field(
@@ -1107,13 +1133,44 @@ class StateConfig(StrictModel):
         default_factory=GcsStateConfig, description="GCS-backed state store settings."
     )
 
+    azure: AzureStateConfig = Field(
+        default_factory=AzureStateConfig, description="Azure Blob state store settings."
+    )
+
     @model_validator(mode="after")
-    def _require_bucket_for_remote(self) -> StateConfig:
+    def _require_remote_location(self) -> StateConfig:
         if self.store == "s3" and not self.s3.bucket:
             raise ValueError("state.store is 's3' but state.s3.bucket is empty")
         if self.store == "gcs" and not self.gcs.bucket:
             raise ValueError("state.store is 'gcs' but state.gcs.bucket is empty")
+        if self.store == "azure":
+            if not self.azure.container.strip():
+                raise ValueError("state.store is 'azure' but state.azure.container is empty")
+            if not self.azure.blob_name.strip():
+                raise ValueError("state.store is 'azure' but state.azure.blob_name is empty")
+            if not self.azure.account_url and self.azure.connection_string_file is None:
+                raise ValueError(
+                    "set state.azure.account_url or state.azure.connection_string_file"
+                )
+            if self.azure.account_url and not _is_azure_account_url(self.azure.account_url):
+                raise ValueError(
+                    "state.azure.account_url must be an HTTPS account URL without a path, "
+                    "credentials, query or fragment; mount connection strings as files"
+                )
         return self
+
+
+def _is_azure_account_url(value: str) -> bool:
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return False
+    return (
+        url.scheme == "https"
+        and bool(url.hostname)
+        and url.path in ("", "/")
+        and not any(char.isspace() or char in "@?#" for char in value)
+    )
 
 
 class FileLeaseConfig(StrictModel):

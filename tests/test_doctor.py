@@ -1141,6 +1141,35 @@ async def test_check_state_object_gcs_passes(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
+async def test_check_state_object_azure_only_probes_separate_blob(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sf2loki.config import StateConfig
+
+    state = StateConfig(
+        store="azure", azure={"container": "checkpoints", "connection_string_file": "/mount/secret"}
+    )
+    fake_store = _FakeCheckpointStore()
+    seen: list[StateConfig] = []
+
+    def fake_build_store(cfg: StateConfig) -> _FakeCheckpointStore:
+        seen.append(cfg)
+        return fake_store
+
+    monkeypatch.setattr(doctor_module, "build_store", fake_build_store)
+    result = await doctor_module._check_state_object(state)
+
+    assert result.status == "PASS"
+    probe = seen[0].azure
+    assert probe.blob_name.startswith(state.azure.blob_name + ".")
+    assert probe.connection_string_file == state.azure.connection_string_file
+    assert f"azure://checkpoints/{probe.blob_name}" in result.detail
+    assert fake_store.loaded_keys == ["doctor"]
+    assert fake_store.committed[0][0] == "doctor"
+    assert fake_store.closed
+
+
+@pytest.mark.asyncio
 async def test_check_state_object_missing_extra_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     from sf2loki.config import ConfigError, S3StateConfig, StateConfig
 

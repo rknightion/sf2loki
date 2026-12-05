@@ -37,7 +37,7 @@ helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
 This installs a **single replica**, `coordinate.type: noop`, and
 `state.store: file` on an emptyDir — fine for one instance, but the state is
 lost if the pod is rescheduled onto a different node. Point `state.store` at
-`s3`/`gcs` even for a single-instance deployment if you want checkpoints to
+`s3`, `gcs` or `azure` even for a single-instance deployment if you want checkpoints to
 survive a pod replacement; it's required for HA regardless (see below).
 
 ## Configuration
@@ -136,7 +136,7 @@ config:
   single node/AZ failure can't take out both replicas.
 
 See [High Availability](high-availability.md) for the coordinator model and
-[State & Checkpoints](state.md) for the S3/GCS backend detail.
+[State & Checkpoints](state.md) for the remote backend details.
 
 ## Hardening & NetworkPolicy
 
@@ -190,7 +190,7 @@ helm uninstall sf2loki -n sf2loki
 ```
 
 There is no cleanup hook: the app-created `Lease` simply expires on its own
-(harmless), and a shared S3/GCS state store **persists on purpose** — delete
+(harmless), and a shared remote state store **persists on purpose** — delete
 it manually if you want to reset the watermark and re-ingest from scratch.
 
 ## The two sharp edges
@@ -214,7 +214,7 @@ it manually if you want to reset the watermark and re-ingest from scratch.
 ## See also
 
 - [High Availability](high-availability.md) — the coordinator model `ha.enabled` wires up.
-- [State & Checkpoints](state.md) — the S3/GCS backend the HA state store requires.
+- [State & Checkpoints](state.md) - the shared backend HA requires.
 - [Configuration reference](../config-reference.md) — `CoordinateConfig` /
   `K8sLeaseConfig` field details.
 - [Chart README](https://github.com/rknightion/sf2loki/tree/main/deploy/helm) —

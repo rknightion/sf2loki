@@ -32,7 +32,7 @@ from pydantic import SecretStr
 from sf2loki import backfill as backfill_module
 from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.cli import main
-from sf2loki.config import Config
+from sf2loki.config import AzureStateConfig, Config, StateConfig
 from sf2loki.model import Batch
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.eventlogfile_client import (
@@ -1554,6 +1554,23 @@ async def test_first_org_resumes_from_legacy_unprefixed_key(
     migrated = json.loads(saved["backfill:org=orgA:Daily:Login"])
     assert migrated["last_created"] == newer.created_date
     assert migrated["done_ids"] == ["newer"]
+
+
+def test_azure_backfill_checkpoint_target_is_separate() -> None:
+    forward = StateConfig(
+        store="azure",
+        azure=AzureStateConfig(
+            account_url="https://storage.example",
+            container="checkpoints",
+            blob_name="prefix/state.json",
+        ),
+    )
+
+    backfill = backfill_module._backfill_state_config(forward)
+
+    assert backfill.azure.blob_name == "prefix/state.json-backfill"
+    assert backfill.azure.container == forward.azure.container
+    assert forward.azure.blob_name == "prefix/state.json"
 
 
 @pytest.mark.parametrize("json_output", [False, True], ids=["table", "json"])

@@ -28,6 +28,7 @@ dependencies = [
 [project.optional-dependencies]
 s3 = ["aiobotocore>=2.21"]
 gcs = ["gcloud-aio-storage>=9.0"]
+azure = ["azure-storage-blob[aio]>=12.24", "azure-identity>=1.19"]
 k8s = ["kubernetes-asyncio>=31.1.0"]
 
 [project.scripts]

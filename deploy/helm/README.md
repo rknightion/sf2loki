@@ -101,7 +101,7 @@ config:
       name: sf2loki-leader
 
   state:
-    store: s3   # or gcs — a SHARED store; the local `file` store is per-pod and INVALID for HA
+    store: s3   # or gcs or azure; the local file store is per-pod and invalid for HA
     s3:
       bucket: my-sf2loki-state
 ```
@@ -111,9 +111,9 @@ exactly `ha.leaseName`, nothing cluster-wide) and add best-effort pod anti-affin
 host/zone topology spread, so the pair doesn't land on the same node or AZ. A 3rd replica only
 adds an idle standby — HA is 2 replicas, not N.
 
-The published image already carries the `sf2loki[k8s]` extra needed for `coordinate.type:
-k8s_lease`; a shared `state.store: s3` or `gcs` additionally needs the `sf2loki[s3]`/`[gcs]`
-extra (also already in the image).
+Use a derived image with the `k8s` extra and the extra for your shared state store (`s3`,
+`gcs` or `azure`). The published image does not include optional extras. For AKS credentials,
+see [Azure Blob Storage](../../docs/deployment/state.md#azure-blob-storage).
 
 ## ServiceAccount
 
@@ -202,7 +202,7 @@ ingress+egress, then permits: the health port (kubelet probes, from anywhere —
 portable selector for "the node"), DNS via a namespace+pod selector, Salesforce REST/SOAP
 (443), Salesforce Pub/Sub (7443, a **distinct** port from REST), Loki push (443), OTLP metrics
 (443, reuses the Loki CIDR when `otlpCIDR` is empty), the shared state store (443, only
-relevant with `state.store: s3|gcs`), and — only under `ha.enabled` — the Kubernetes API
+relevant with a remote state store), and - only under `ha.enabled` - the Kubernetes API
 server for Lease leader election.
 
 Every `*CIDR` value defaults to `0.0.0.0/0` — a **placeholder**, not a real restriction.
@@ -249,6 +249,6 @@ helm uninstall sf2loki -n sf2loki
 
 Removes every resource this chart created. There is no cleanup hook: the Kubernetes `Lease`
 (when `ha.enabled`) is created by the app itself, not the chart, and simply **expires** after
-the pods are gone — harmless. A shared S3/GCS state store (`config.state.store: s3|gcs`)
+the pods are gone — harmless. A shared remote state store
 **persists on purpose** — it's not chart-owned either — so a reinstall resumes from the same
 watermark. Delete the state object yourself if you actually want to reset it.
