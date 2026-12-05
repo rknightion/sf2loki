@@ -37,10 +37,12 @@ async def _stream_entry(
     client = Mock(spec=PubSubClient)
     client.subscribe.side_effect = subscribe
     source = PubSubSource(cfg, client, sm_fields=fields)
-    async with aclosing(
-        source.events(FileCheckpointStore(tmp_path / "state.json"), asyncio.Event())
-    ) as entries:
-        return await asyncio.wait_for(anext(entries), timeout=5)
+    store = FileCheckpointStore(tmp_path / "state.json")
+    try:
+        async with aclosing(source.events(store, asyncio.Event())) as entries:
+            return await asyncio.wait_for(anext(entries), timeout=5)
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio
