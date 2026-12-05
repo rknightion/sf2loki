@@ -161,7 +161,7 @@
 | `batch` | `LokiBatchConfig` |  | no | Push batching settings. |
 | `egress` | `EgressConfig` |  | no | Egress guardrails: rate caps + daily byte budget (all off by default). |
 | `labels` | `dict[str, str]` | {environment: prod} | no | Static stream labels merged onto every push (job + sf_org_id are added automatically). |
-| `structured_metadata_fields` | `list[str]` | [replay_id, schema_id, event_uuid, user_id, username, source_ip, session_key] | no | Event fields promoted to Loki structured metadata (not stream labels). |
+| `structured_metadata_fields` | `list[str]` | [replay_id, UserId, Username, SourceIp, SessionKey] | no | Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name. |
 
 ## LokiBatchConfig
 
