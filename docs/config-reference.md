@@ -140,6 +140,7 @@
 | `lookback` | `Duration` | 1h | no | Initial window to fetch on first run (no checkpoint). |
 | `users` | `list[str]` | [integration@example.com] | no | Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user. |
 | `max_body_bytes` | `int` | 5242880 | no | Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped. |
+| `download_max_age` | `Duration` | 2h | no | Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance. |
 | `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything. |
 | `transforms` | `list[TransformRule]` |  | no | Redaction/filter rules applied to each log's metadata before shaping. |
 

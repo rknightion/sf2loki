@@ -25,7 +25,11 @@ from typing import TYPE_CHECKING, Any
 
 import tenacity
 
-from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictError
+from sf2loki.state.s3_store import (
+    StateObjectCorruptError,
+    StateStoreConflictError,
+    _decode_state_object,
+)
 
 if TYPE_CHECKING:
     from sf2loki.config import GcsStateConfig
@@ -200,13 +204,7 @@ class GcsCheckpointStore:
             return result
 
         body = await _retry_transient(_do_download)
-        data = json.loads(body)
-        if not isinstance(data, dict):
-            raise StateObjectCorruptError(
-                f"state object gs://{self._cfg.bucket}/{self._cfg.object_name} must contain a "
-                f"JSON object, got {type(data).__name__}."
-            )
-        self._cache = data
+        self._cache = _decode_state_object(body, f"gs://{self._cfg.bucket}/{self._cfg.object_name}")
 
     async def load(self, key: str) -> str | None:
         async with self._lock:

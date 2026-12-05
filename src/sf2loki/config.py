@@ -539,6 +539,13 @@ class ApexLogConfig(StrictModel):
             "(sink.loki.batch.max_line_bytes) truncates whatever is shipped."
         ),
     )
+    download_max_age: Duration = Field(
+        default=timedelta(hours=2),
+        description=(
+            "Defer a failed body download until the next poll while the log is at most "
+            "this old. Older logs ship metadata only and let the checkpoint advance."
+        ),
+    )
     sample: SampleRate = Field(
         default=1.0,
         description=(

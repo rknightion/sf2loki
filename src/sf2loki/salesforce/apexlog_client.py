@@ -12,7 +12,10 @@ off until the next poll instead of hammering an exhausted API budget.
 
 from __future__ import annotations
 
+import asyncio
+import random
 from collections.abc import Buffer, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import SupportsFloat, SupportsIndex, cast
@@ -30,6 +33,16 @@ from sf2loki.salesforce.soql_client import (
 )
 
 _REQUEST_LIMIT_ERROR_CODE = "REQUEST_LIMIT_EXCEEDED"
+_BODY_RETRY_DELAYS = (0.5, 1.5)  # two retries, plus at most one auth refresh
+_BODY_RETRY_AFTER_CAP = 10.0
+
+
+async def _wait_before_body_retry(delay: float, retry_after: str = "") -> None:
+    delay *= random.uniform(0.8, 1.2)  # jitter, not cryptographic
+    with suppress(ValueError):
+        delay = min(max(delay, float(retry_after)), _BODY_RETRY_AFTER_CAP)
+    await asyncio.sleep(delay)
+
 
 # Fields selected for each ApexLog row (metadata only — the body is a separate
 # blob download).
@@ -169,13 +182,15 @@ class ApexLogClient:
         return count
 
     async def download_body(self, log_id: str) -> str:
-        """Download the debug-log body for *log_id* (one API call, with one 401 retry).
+        """Download a body within ``max_body_bytes`` with bounded transient retries.
 
-        The caller (source) only invokes this when the row's LogLength is within
-        ``max_body_bytes``, so the body fits comfortably in memory.
+        Transport errors, 429 and 5xx share a two-retry budget. One 401 refresh
+        is independent of it; an exhausted Salesforce API budget aborts immediately.
         """
         tok = await self._tokens.token()
-        for attempt in (0, 1):
+        delays = iter(_BODY_RETRY_DELAYS)
+        refreshed = False
+        while True:
             url = (
                 f"{tok.instance_url}/services/data/v{self._cfg.api_version}"
                 f"/tooling/sobjects/ApexLog/{log_id}/Body"
@@ -185,30 +200,34 @@ class ApexLogClient:
                 resp = await self._client.get(url, headers=headers)
             except httpx.HTTPError as exc:
                 self._metrics.apexlog_download_errors.labels(reason="transport").inc()
-                raise ApexLogError(
-                    f"ApexLog body download failed for {log_id}: {type(exc).__name__}: {exc}"
-                ) from exc
+                if (delay := next(delays, None)) is None:
+                    raise ApexLogError(
+                        f"ApexLog body download failed for {log_id}: {type(exc).__name__}: {exc}"
+                    ) from exc
+                await _wait_before_body_retry(delay)
+                continue
 
-            if resp.status_code == 401 and attempt == 0:
+            if resp.is_success:
+                self._metrics.apexlog_download_bytes.inc(len(resp.content))
+                return resp.text
+
+            self._metrics.apexlog_download_errors.labels(reason=f"HTTP {resp.status_code}").inc()
+            if resp.status_code == 401 and not refreshed:
+                refreshed = True
                 self._tokens.invalidate()
                 tok = await self._tokens.token()
                 continue
-
-            if not resp.is_success:
-                self._metrics.apexlog_download_errors.labels(
-                    reason=f"HTTP {resp.status_code}"
-                ).inc()
-                if resp.status_code == 403 and _REQUEST_LIMIT_ERROR_CODE in resp.text:
-                    self._metrics.salesforce_api_throttled.labels(api="apexlog_body").inc()
-                    raise ApexLogThrottledError(
-                        f"ApexLog body download throttled for {log_id}: "
-                        f"HTTP 403 {_REQUEST_LIMIT_ERROR_CODE}"
-                    )
-                raise ApexLogError(
-                    f"ApexLog body download failed for {log_id}: "
-                    f"HTTP {resp.status_code} — {resp.text}"
+            if resp.status_code == 403 and _REQUEST_LIMIT_ERROR_CODE in resp.text:
+                self._metrics.salesforce_api_throttled.labels(api="apexlog_body").inc()
+                raise ApexLogThrottledError(
+                    f"ApexLog body download throttled for {log_id}: "
+                    f"HTTP 403 {_REQUEST_LIMIT_ERROR_CODE}"
                 )
-
-            self._metrics.apexlog_download_bytes.inc(len(resp.content))
-            return resp.text
-        raise AssertionError("unreachable: 401 retry loop exhausted")
+            if (resp.status_code == 429 or resp.is_server_error) and (
+                delay := next(delays, None)
+            ) is not None:
+                await _wait_before_body_retry(delay, resp.headers.get("Retry-After", ""))
+                continue
+            raise ApexLogError(
+                f"ApexLog body download failed for {log_id}: HTTP {resp.status_code} — {resp.text}"
+            )

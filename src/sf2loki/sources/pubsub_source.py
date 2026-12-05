@@ -122,6 +122,52 @@ class _StreamDiscovererLike(Protocol):
     async def list_event_stream_topics(self) -> list[str]: ...
 
 
+class _Bridge:
+    """One run's queue and byte budget, shared by its topic tasks and drain loop."""
+
+    def __init__(self, maxsize: int, max_bytes: int) -> None:
+        self.queue: asyncio.Queue[LogEntry | None] = asyncio.Queue(maxsize=maxsize)
+        self.queued_bytes = 0
+        self._max_bytes = max_bytes
+        self._byte_cond = asyncio.Condition()
+
+    async def charge(self, item: LogEntry | None) -> None:
+        """Admit while under budget, allowing one oversized item through an empty bridge."""
+        if self._max_bytes <= 0:
+            return
+        cost = _entry_bytes(item)
+        if cost == 0:
+            return
+        async with self._byte_cond:
+            await self._byte_cond.wait_for(lambda: self.queued_bytes < self._max_bytes)
+            self.queued_bytes += cost
+
+    async def release(self, item: LogEntry | None) -> None:
+        """Return the item's bytes and wake waiting producers."""
+        if self._max_bytes <= 0:
+            return
+        cost = _entry_bytes(item)
+        if cost == 0:
+            return
+        async with self._byte_cond:
+            self.queued_bytes -= cost
+            self._byte_cond.notify_all()
+
+    async def enqueue(self, item: LogEntry) -> None:
+        await self.charge(item)
+        try:
+            await self.queue.put(item)
+        except asyncio.CancelledError:
+            # Cancellation while waiting for a slot leaves no item to drain.
+            await self.release(item)
+            raise
+
+    async def discard(self) -> None:
+        """Release unread entries after all producers have stopped."""
+        while not self.queue.empty():
+            await self.release(self.queue.get_nowait())
+
+
 class PubSubSource:
     """Streaming source that subscribes to Salesforce Pub/Sub topics.
 
@@ -181,8 +227,6 @@ class PubSubSource:
         self._sm_fields = list(sm_fields)
         self._queue_maxsize = queue_maxsize
         self._bridge_max_bytes = bridge_max_bytes
-        self._bridge_queued_bytes = 0
-        self._bridge_byte_cond = asyncio.Condition()
         self._reconnect_backoff = reconnect_backoff
         self._max_backoff = max_backoff
         self._metrics = metrics if metrics is not None else Metrics()
@@ -319,6 +363,8 @@ class PubSubSource:
         bounded queue; the main loop drains the queue and yields entries.
         Backpressure is structural: a full queue stalls the producer task,
         which stalls the gRPC receive loop, which stops Salesforce sending.
+        Each run owns its queue and byte budget, so even late cleanup from a
+        cancelled run cannot affect a new run's admission.
 
         Each producer task puts exactly one ``None`` sentinel on the queue when
         it finishes (normal or error), enabling deterministic termination.  The
@@ -338,7 +384,7 @@ class PubSubSource:
         if not topics and rediscovery_interval <= 0:
             return
 
-        queue: asyncio.Queue[LogEntry | None] = asyncio.Queue(maxsize=self._queue_maxsize)
+        bridge = _Bridge(self._queue_maxsize, self._bridge_max_bytes)
         tasks: list[asyncio.Task[None]] = []
         subscribed: set[str] = set(topics)
         sentinels_remaining = 0
@@ -346,7 +392,7 @@ class PubSubSource:
         def _spawn_topic(topic: str) -> None:
             nonlocal sentinels_remaining
             sentinels_remaining += 1
-            tasks.append(asyncio.create_task(self._run_topic(topic, state, stop, queue)))
+            tasks.append(asyncio.create_task(self._run_topic(topic, state, stop, bridge)))
 
         for topic in topics:
             _spawn_topic(topic)
@@ -356,26 +402,30 @@ class PubSubSource:
             tasks.append(
                 asyncio.create_task(
                     self._rediscover_loop(
-                        rediscovery_interval, subscribed, _spawn_topic, stop, queue
+                        rediscovery_interval, subscribed, _spawn_topic, stop, bridge.queue
                     )
                 )
             )
 
         try:
             while sentinels_remaining > 0:
-                item = await queue.get()
+                item = await bridge.queue.get()
                 if item is None:
                     sentinels_remaining -= 1
                 else:
                     # Item is leaving the bridge queue for the pipeline's own
                     # (separate) byte budget — free its bridge-queue bytes now.
-                    await self._bridge_release(item)
+                    await bridge.release(item)
                     yield item
         finally:
             # Cancel any tasks still running and await them to avoid leaks.
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                # A cancelled gather also joins its children before raising.
+                await bridge.discard()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -433,44 +483,6 @@ class PubSubSource:
         finally:
             await self._put_sentinel(queue)
 
-    async def _bridge_charge(self, item: LogEntry | None) -> None:
-        """Producer side: wait for bridge byte-budget headroom, then account *item* (#56).
-
-        Mirrors app.py's pipeline-level ``_charge``: admits while the queue is
-        *under* budget (an admitted item may overshoot it), so a single item
-        larger than the whole budget is still admitted once the queue drains
-        rather than deadlocking. A no-op when *bridge_max_bytes* is 0
-        (disabled) or *item* is free (sentinel / checkpoint_only).
-        """
-        if self._bridge_max_bytes <= 0:
-            return
-        cost = _entry_bytes(item)
-        if cost == 0:
-            return
-        async with self._bridge_byte_cond:
-            await self._bridge_byte_cond.wait_for(
-                lambda: self._bridge_queued_bytes < self._bridge_max_bytes
-            )
-            self._bridge_queued_bytes += cost
-
-    async def _bridge_release(self, item: LogEntry | None) -> None:
-        """Consumer side: return *item*'s bridge-queue bytes and wake waiting producers."""
-        if self._bridge_max_bytes <= 0:
-            return
-        cost = _entry_bytes(item)
-        if cost == 0:
-            return
-        async with self._bridge_byte_cond:
-            self._bridge_queued_bytes -= cost
-            self._bridge_byte_cond.notify_all()
-
-    async def _enqueue(self, queue: asyncio.Queue[LogEntry | None], item: LogEntry) -> None:
-        """Put *item* on the bridge queue, respecting both bounds: entry-count
-        (``queue_maxsize``, via the queue's own maxsize) and bytes
-        (``bridge_max_bytes``, via :meth:`_bridge_charge`, #56)."""
-        await self._bridge_charge(item)
-        await queue.put(item)
-
     @staticmethod
     async def _put_sentinel(queue: asyncio.Queue[LogEntry | None]) -> None:
         """Always put a sentinel so the drain loop can terminate.
@@ -492,7 +504,7 @@ class PubSubSource:
         topic: str,
         state: CheckpointStore,
         stop: asyncio.Event,
-        queue: asyncio.Queue[LogEntry | None],
+        bridge: _Bridge,
     ) -> None:
         """Manage the subscribe loop for a single topic.
 
@@ -598,8 +610,8 @@ class PubSubSource:
                                     continue  # unchanged — avoid checkpoint churn
                                 replay_id = ev.latest_replay_id
                                 preset = preset_for("CUSTOM")
-                                await self._enqueue(
-                                    queue, self._keepalive_entry(topic, ev.latest_replay_id)
+                                await bridge.enqueue(
+                                    self._keepalive_entry(topic, ev.latest_replay_id)
                                 )
                                 continue
                             entry = self._shape_event(topic, ev)
@@ -607,7 +619,7 @@ class PubSubSource:
                             # dropped/sampled-out event — its checkpoint still commits).
                             replay_id = ev.replay_id
                             preset = preset_for("CUSTOM")
-                            await self._enqueue(queue, entry)  # blocks when full = backpressure
+                            await bridge.enqueue(entry)  # blocks when full = backpressure
 
                     # Stream ended normally.
                     stream_up.set(0)
@@ -689,7 +701,7 @@ class PubSubSource:
                     backoff = min(backoff * 2, self._max_backoff)
         finally:
             stream_up.set(0)  # task exiting: this topic is definitionally down
-            await self._put_sentinel(queue)
+            await self._put_sentinel(bridge.queue)
 
     async def _sleep_or_stop(self, stop: asyncio.Event, delay: float) -> bool:
         """Sleep *delay* plus uniform jitter; return True if *stop* fired meanwhile."""
