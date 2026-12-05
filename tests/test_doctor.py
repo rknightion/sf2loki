@@ -640,6 +640,7 @@ async def test_loki_probe_includes_metadata_when_only_a_source_supplies_it(
         _mock_soql_default()
     elif source == "eventlog_objects":
         sources[source] = {"enabled": True, "objects": [{"name": "LoginHistory"}]}
+        _mock_soql_default()
     else:
         sources[source] = {"enabled": True}
         respx.get(TOOLING_QUERY_URL).mock(
