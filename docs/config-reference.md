@@ -265,7 +265,7 @@
 | `health_addr` | `str` | ":8080" | no | Address to bind the health-check HTTP server. |
 | `shutdown_grace` | `Duration` | 25s | no | Grace period allowed for in-flight work to finish on shutdown. |
 | `unready_after_sink_failing` | `Duration` | 15m | no | /readyz reports 503 when Loki pushes have been failing continuously for this long (data is retried and safe, but the instance is degraded and an orchestrator should surface it). 0 disables the readiness degradation. |
-| `telemetry` | `TelemetryConfig` |  | no | OTLP metrics egress settings. |
+| `telemetry` | `TelemetryConfig` |  | no | OTLP metrics and optional stage traces. |
 
 ## TelemetryConfig
 
@@ -273,6 +273,9 @@
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | false | no | Push all metrics via OTLP/HTTP. |
 | `endpoint` | `str` | https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics | no | Full OTLP/HTTP metrics URL. For Grafana Cloud this is the stack OTLP gateway, e.g. https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics; for a local Alloy otelcol.receiver.otlp, e.g. http://alloy:4318/v1/metrics. |
+| `traces_enabled` | `bool` | false | no | Export stage traces via OTLP/HTTP; requires enabled. |
+| `traces_endpoint` | `str` | "" | no | Full OTLP/HTTP traces URL. If blank, derive it by replacing the terminal /v1/metrics path with /v1/traces (no query on the metrics URL). |
+| `trace_sample_ratio` | `float` | 1.0 | no | Fraction of root stage traces to sample when enabled (0 to 1 inclusive). |
 | `auth` | `Literal['basic', 'none']` | basic | no | Auth for the OTLP endpoint. "basic" sends Authorization: Basic base64(user:token); "none" sends none (e.g. in-cluster Alloy). For basic, the credentials default to the Loki sink's tenant_id/auth_token when left blank — Grafana Cloud uses one stack credential for both Loki and OTLP. |
 | `basic_auth_user` | `str` | "" | no | Basic-auth username; defaults to the Loki sink's tenant_id when blank. |
 | `basic_auth_token` | `SecretStr` | *(secret)* | no | Basic-auth token, inline; defaults to the Loki sink's auth_token when blank. |

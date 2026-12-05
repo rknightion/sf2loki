@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 
@@ -33,6 +33,9 @@ from sf2loki.salesforce.soql_client import to_soql_datetime_literal
 from sf2loki.sinks.base import Sink
 from sf2loki.sources.eventlogfile_source import EventLogFileSource
 from sf2loki.state.file_store import FileCheckpointStore
+
+if TYPE_CHECKING:
+    from opentelemetry.context import Context
 
 # The `wait_until` fixture (tests/conftest.py): bounded poll-for-condition,
 # used below in place of a fixed `asyncio.sleep(N)` wherever the sleep was
@@ -143,7 +146,9 @@ class FakeEventLogFileClient:
             raise EventLogFileError("discovery failed")
         return list(self.discovered_types)
 
-    async def download(self, file_meta: EventLogFileMeta) -> AsyncIterator[dict[str, str]]:
+    async def download(
+        self, file_meta: EventLogFileMeta, *, trace_context: Context | None = None
+    ) -> AsyncIterator[dict[str, str]]:
         self.download_calls.append(file_meta.id)
         if self.download_delay:
             await asyncio.sleep(self.download_delay)
@@ -2078,7 +2083,9 @@ async def test_consumer_unwind_releases_inflight_download(tmp_path: Path, gate_a
     download_context: ContextVar[str] = ContextVar("download_context")
 
     class PausedDownloadClient(FakeEventLogFileClient):
-        async def download(self, file_meta: EventLogFileMeta) -> AsyncIterator[dict[str, str]]:
+        async def download(
+            self, file_meta: EventLogFileMeta, *, trace_context: Context | None = None
+        ) -> AsyncIterator[dict[str, str]]:
             self.download_calls.append(file_meta.id)
             token = download_context.set(file_meta.id)
             try:

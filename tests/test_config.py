@@ -565,6 +565,74 @@ def test_telemetry_disabled_by_default() -> None:
     assert t.auth == "basic"
 
 
+@pytest.mark.parametrize(
+    ("enabled", "metrics_url", "traces_url", "ratio", "error"),
+    [
+        ("false", "https://collector.invalid/v1/metrics", "", "1", "enabled must be true"),
+        ("true", "https://collector.invalid/wrong", "", "1", "traces_endpoint: set"),
+        ("true", "", "https://private-marker@collector.invalid/path", "1", "traces_endpoint: set"),
+        (
+            "true",
+            "https://collector.invalid/v1/metrics",
+            "",
+            "1.01",
+            "trace_sample_ratio: Input should be",
+        ),
+        (
+            "true",
+            "https://collector.invalid/v1/metrics",
+            "",
+            "-0.01",
+            "trace_sample_ratio: Input should be",
+        ),
+        ("true", "https://collector.invalid/v1/metrics", "", "0", None),
+        ("true", "https://collector.invalid/wrong", "https://collector.invalid/trace", "1", None),
+    ],
+    ids=(
+        "metrics-disabled",
+        "no-derived-route",
+        "userinfo",
+        "ratio-high",
+        "ratio-low",
+        "ratio-zero",
+        "override",
+    ),
+)
+def test_enabled_trace_config_validates_without_exposing_endpoints(
+    tmp_path: Path,
+    enabled: str,
+    metrics_url: str,
+    traces_url: str,
+    ratio: str,
+    error: str | None,
+) -> None:
+    path = _write_client_secret_config(tmp_path, "fixture-secret", None)
+    with path.open("a") as stream:
+        stream.write(
+            f"service:\n  telemetry:\n    enabled: {enabled}\n    auth: none\n"
+            f"    endpoint: '{metrics_url}'\n    traces_enabled: true\n"
+            f"    traces_endpoint: '{traces_url}'\n    trace_sample_ratio: {ratio}\n"
+        )
+    if error is None:
+        cfg = load(path)
+        assert cfg.service.telemetry.traces_endpoint == traces_url
+        assert cfg.service.telemetry.trace_sample_ratio == float(ratio)
+    else:
+        with pytest.raises(ConfigError, match=rf"service\.telemetry\.{error}") as exc:
+            load(path)
+        assert "private-marker" not in str(exc.value)
+        assert "collector.invalid" not in str(exc.value)
+
+
+def test_disabled_traces_do_not_validate_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SF2LOKI_SERVICE__TELEMETRY__TRACES_ENDPOINT", "not-a-url")
+    cfg = load(_write_client_secret_config(tmp_path, "fixture-secret", None))
+    assert not cfg.service.telemetry.traces_enabled
+    assert cfg.service.telemetry.traces_endpoint == "not-a-url"
+
+
 def test_telemetry_headers_basic_defaults_to_loki_creds() -> None:
     t = TelemetryConfig(enabled=True, endpoint="https://otlp/otlp/v1/metrics")
     loki = LokiConfig(url="http://loki/push", tenant_id="12345", auth_token=SecretStr("glc_tok"))

@@ -111,10 +111,12 @@ async def _check_config(config_path: Path | None) -> tuple[Config | None, CheckR
         return None, CheckResult("config", "FAIL", str(exc))
 
     # Validate the wiring without starting the periodic OTLP exporter. The
-    # original config stays intact for the one explicit telemetry probe.
+    # original config stays intact for the explicit metrics and traces probes.
     wiring_cfg = cfg
     if cfg.service.telemetry.enabled:
-        telemetry = cfg.service.telemetry.model_copy(update={"enabled": False})
+        telemetry = cfg.service.telemetry.model_copy(
+            update={"enabled": False, "traces_enabled": False}
+        )
         service = cfg.service.model_copy(update={"telemetry": telemetry})
         wiring_cfg = cfg.model_copy(update={"service": service})
     try:
@@ -552,6 +554,39 @@ async def _check_telemetry(cfg: Config) -> CheckResult:
             f"HTTP {resp.status_code}{response_detail}",
         )
     return CheckResult("telemetry", "PASS", f"OTLP endpoint {endpoint} reachable and authorized")
+
+
+async def _check_traces(cfg: Config) -> CheckResult:
+    """Probe the OTLP trace route without sending spans or printing request details."""
+    telemetry = cfg.service.telemetry
+    try:
+        endpoint = telemetry.resolved_traces_endpoint()
+    except ConfigError as exc:
+        return CheckResult("traces", "FAIL", str(exc))
+    if not endpoint:
+        return CheckResult("traces", "SKIP", "service.telemetry.traces_enabled is false")
+
+    headers = {
+        key.lower(): value for key, value in telemetry_headers(telemetry, cfg.sink.loki).items()
+    }
+    headers["content-type"] = "application/x-protobuf"
+    try:
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+            response = await client.post(endpoint, content=b"", headers=headers)
+    except httpx.HTTPError, httpx.InvalidURL:
+        return CheckResult("traces", "FAIL", "OTLP traces endpoint unreachable")
+
+    status = response.status_code
+    if status in (401, 403):
+        return CheckResult(
+            "traces",
+            "FAIL",
+            f"OTLP traces auth rejected (HTTP {status}); check service.telemetry credentials "
+            "and the credential's permission to write traces",
+        )
+    if not response.is_success:
+        return CheckResult("traces", "FAIL", f"OTLP traces endpoint returned HTTP {status}")
+    return CheckResult("traces", "PASS", "OTLP traces endpoint reachable and authorised")
 
 
 # ---------------------------------------------------------------------------
@@ -1001,6 +1036,7 @@ _CHECKS_AFTER_CONFIG: tuple[str, ...] = (
     "transforms",
     "labels",
     "telemetry",
+    "traces",
     "state",
     "coordinator",
     "limits",
@@ -1111,6 +1147,7 @@ async def _run_checks(
     if legacy is not None:
         results.extend(legacy.local)
     results.append(await _check_telemetry(cfg))
+    results.append(await _check_traces(cfg))
     results.append(await _check_state(cfg))
     results.append(await _check_coordinator(cfg))
     if legacy is not None:

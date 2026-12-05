@@ -11,19 +11,25 @@ from __future__ import annotations
 import asyncio
 import base64
 import gzip
-from typing import Any
+import math
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import tenacity
+from opentelemetry.trace import StatusCode
 
 from sf2loki.config import LokiConfig
 from sf2loki.model import Batch, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
+from sf2loki.obs.tracing import Tracing
 from sf2loki.shaping import cap_line
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.labels import guard_static_labels
 from sf2loki.sinks.loki.push import encode_json, encode_protobuf
+
+if TYPE_CHECKING:
+    from opentelemetry.trace import Span
 
 log = get_logger(__name__)
 
@@ -103,6 +109,7 @@ class LokiSink:
         client: httpx.AsyncClient,
         *,
         metrics: Metrics | None = None,
+        tracing: Tracing | None = None,
     ) -> None:
         # Fail fast on disallowed/reserved static label keys (config error).
         guard_static_labels(cfg.labels)
@@ -111,6 +118,7 @@ class LokiSink:
         self._client = client
         self._headers = self._build_headers()
         self._metrics = metrics if metrics is not None else Metrics()
+        self._tracing = tracing if tracing is not None else Tracing()
         self._consecutive_auth_failures = 0
 
     # ------------------------------------------------------------------
@@ -196,24 +204,62 @@ class LokiSink:
         exhausted on transient errors (429 / 5xx / transport failure).
         """
 
+        with self._tracing.span("loki.push") as span:
+            status = await self._post_with_retry(body, content_headers, span)
+            if not 200 <= status < 300:
+                span.set_status(StatusCode.ERROR)
+            return status
+
+    async def _post_with_retry(
+        self, body: bytes, content_headers: dict[str, str], span: Span
+    ) -> int:
+        attempt = 0
+        recording = span.is_recording()
+
+        def record_attempt(
+            *,
+            status: int | None = None,
+            outcome: str | None = None,
+            retry_after: float | None = None,
+        ) -> None:
+            if recording:
+                attrs: dict[str, int | str | float] = {"attempt": attempt}
+                if status is not None:
+                    attrs["status"] = status
+                if outcome is not None:
+                    attrs["outcome"] = outcome
+                if retry_after is not None and math.isfinite(retry_after):
+                    attrs["retry_after_seconds"] = retry_after
+                span.add_event("retry_attempt", attrs)
+
         # Build the tenacity retry decorator with current module-level knobs so
         # that tests can monkeypatch _MAX_ATTEMPTS / _WAIT_MIN / _WAIT_MAX.
         async def _attempt() -> int:
+            nonlocal attempt
+            attempt += 1
             try:
                 resp = await self._client.post(
                     self._cfg.url,
                     content=body,
                     headers={**self._headers, **content_headers},
                 )
+            except asyncio.CancelledError:
+                record_attempt(outcome="cancelled")
+                raise
             except httpx.TransportError as exc:
+                record_attempt(outcome="transport_error")
                 raise _TransientError(str(exc)) from exc
 
             status = resp.status_code
-            if status in (429,) or (500 <= status < 600):
-                raise _TransientError(
-                    f"HTTP {status}",
-                    retry_after=_parse_retry_after(resp.headers.get("Retry-After")),
-                )
+            retryable = status == 429 or 500 <= status < 600
+            retry_after = (
+                _parse_retry_after(resp.headers.get("Retry-After"))
+                if retryable or recording
+                else None
+            )
+            record_attempt(status=status, retry_after=retry_after)
+            if retryable:
+                raise _TransientError(f"HTTP {status}", retry_after=retry_after)
             return status
 
         retry = tenacity.AsyncRetrying(

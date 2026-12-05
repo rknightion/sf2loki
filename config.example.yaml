@@ -428,9 +428,12 @@ service:  # Application-level service settings.
   # When ``enabled`` is false, metrics are still recorded in-process (cheap,
   # used by tests via the in-memory reader) but exported nowhere — there is no
   # Prometheus scrape endpoint; sf2loki is OTLP-push-native.
-  telemetry:  # OTLP metrics egress settings.
+  telemetry:  # OTLP metrics and optional stage traces.
     enabled: false  # Push all metrics via OTLP/HTTP.
     endpoint: https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics  # Full OTLP/HTTP metrics URL. For Grafana Cloud this is the stack OTLP gateway, e.g. https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics; for a local Alloy otelcol.receiver.otlp, e.g. http://alloy:4318/v1/metrics.
+    traces_enabled: false  # Export stage traces via OTLP/HTTP; requires enabled.
+    traces_endpoint: ""  # Full OTLP/HTTP traces URL. If blank, derive it by replacing the terminal /v1/metrics path with /v1/traces (no query on the metrics URL).
+    trace_sample_ratio: 1.0  # Fraction of root stage traces to sample when enabled (0 to 1 inclusive).
     auth: basic  # Auth for the OTLP endpoint. "basic" sends Authorization: Basic base64(user:token); "none" sends none (e.g. in-cluster Alloy). For basic, the credentials default to the Loki sink's tenant_id/auth_token when left blank — Grafana Cloud uses one stack credential for both Loki and OTLP.
     basic_auth_user: ""  # Basic-auth username; defaults to the Loki sink's tenant_id when blank.
     # basic_auth_token: /etc/sf2loki/secrets/basic-auth-token  # Basic-auth token, inline; defaults to the Loki sink's auth_token when blank.
