@@ -30,6 +30,14 @@ class FakeGcsError(Exception):
         super().__init__(message)
 
 
+class ClientPayloadError(Exception):
+    """Matches aiohttp's non-OSError response body exception shape."""
+
+
+class ServerDisconnectedError(Exception):
+    """Matches aiohttp's non-OSError disconnect exception shape."""
+
+
 class FakeGcsBackend:
     """Shared in-memory (bucket, object_name) -> (body, generation) store."""
 
@@ -427,8 +435,16 @@ async def test_reset_before_any_load_is_a_noop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_commit_survives_two_transient_errors_then_succeeds(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("failure", "failures"),
+    [
+        pytest.param(FakeGcsError(503), 2, id="service-unavailable"),
+        pytest.param(ConnectionResetError(), 1, id="connection-reset"),
+        pytest.param(ServerDisconnectedError(), 1, id="sdk-disconnect"),
+    ],
+)
+async def test_commit_retries_transient_errors(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, failures: int
 ) -> None:
     monkeypatch.setattr(gcs_store_module, "_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
@@ -436,25 +452,24 @@ async def test_commit_survives_two_transient_errors_then_succeeds(
     backend = FakeGcsBackend()
     store, _, _ = make_store(backend)
 
-    calls = {"n": 0}
+    calls = 0
     original_upload = backend.upload
 
     async def flaky_upload(
         bucket: str, object_name: str, data: bytes, *, parameters: dict[str, str]
     ) -> dict[str, Any]:
-        calls["n"] += 1
-        if calls["n"] <= 2:
-            raise FakeGcsError(503, "service unavailable")
-        result: dict[str, Any] = await original_upload(
-            bucket, object_name, data, parameters=parameters
-        )
-        return result
+        nonlocal calls
+        calls += 1
+        if calls <= failures:
+            raise failure
+        return await original_upload(bucket, object_name, data, parameters=parameters)
 
     monkeypatch.setattr(backend, "upload", flaky_upload)
 
     await store.commit("k1", "v1")
-    assert await store.load("k1") == "v1"
-    assert calls["n"] == 3
+    fresh, _, _ = make_store(backend)
+    assert await fresh.load("k1") == "v1"
+    assert calls == failures + 1
 
 
 @pytest.mark.asyncio
@@ -559,8 +574,16 @@ async def test_recovery_rejects_generation_change_during_body_read(
 
 
 @pytest.mark.asyncio
-async def test_load_survives_transient_error_then_succeeds(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(FakeGcsError(500), id="internal-error"),
+        pytest.param(ConnectionResetError(), id="connection-reset"),
+        pytest.param(ClientPayloadError(), id="sdk-payload"),
+    ],
+)
+async def test_load_retries_transient_errors(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
     monkeypatch.setattr(gcs_store_module, "_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
@@ -570,19 +593,20 @@ async def test_load_survives_transient_error_then_succeeds(
     await seed.commit("k1", "v1")
 
     store, _, _ = make_store(backend)
-    calls = {"n": 0}
+    calls = 0
     original_download_metadata = backend.download_metadata
 
     async def flaky_download_metadata(bucket: str, object_name: str) -> dict[str, Any]:
-        calls["n"] += 1
-        if calls["n"] <= 1:
-            raise FakeGcsError(500, "internal error")
-        result: dict[str, Any] = await original_download_metadata(bucket, object_name)
-        return result
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise failure
+        return await original_download_metadata(bucket, object_name)
 
     monkeypatch.setattr(backend, "download_metadata", flaky_download_metadata)
 
     assert await store.load("k1") == "v1"
+    assert calls == 2
 
 
 @pytest.mark.asyncio
@@ -604,6 +628,36 @@ async def test_commit_exhausts_retries_and_raises_underlying_error(
 
     with pytest.raises(FakeGcsError):
         await store.commit("k1", "v1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(FakeGcsError(403), id="forbidden"),
+        pytest.param(asyncio.CancelledError(), id="cancelled"),
+    ],
+)
+async def test_commit_does_not_retry_forbidden_or_cancelled_write(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    monkeypatch.setattr(gcs_store_module, "_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    store, backend, _ = make_store()
+    calls = 0
+
+    async def fail_upload(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    monkeypatch.setattr(backend, "upload", fail_upload)
+
+    with pytest.raises(type(failure)) as exc_info:
+        await store.commit("k1", "v1")
+    assert exc_info.value is failure
+    assert calls == 1
 
 
 @pytest.mark.asyncio
