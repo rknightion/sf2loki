@@ -481,6 +481,12 @@ class Metrics:
                 description="CSV rows ingested from EventLogFiles, per event type",
             )
         )
+        self.label_cardinality_exceeded = _Counter(
+            meter.create_counter(
+                "sf2loki_label_cardinality_exceeded",
+                description="EventLogFile columns demoted after exceeding the label value limit",
+            )
+        )
         self.eventlogfile_download_bytes = _Counter(
             meter.create_counter(
                 "sf2loki_eventlogfile_download_bytes",

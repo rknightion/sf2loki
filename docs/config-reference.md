@@ -54,6 +54,7 @@
 | `eventlogfile` | `EventLogFileConfig` |  | no | EventLogFile (CSV) ingestion source. |
 | `apexlog` | `ApexLogConfig` |  | no | ApexLog (Tooling API debug log) polling source. |
 | `allow_overlap` | `bool` | false | no | Bypass the fail-fast overlap guard that refuses to start when one event category is enabled on more than one source. |
+| `label_value_limit` | `int` | 100 | no | Maximum distinct promoted values per EventLogFile event type and column. New values past the limit move the column to structured metadata until restart. Set 0 to disable this safeguard. |
 | `transform_salt` | `SecretStr` | *(secret)* | no | Deployment-wide salt for `hash` transform rules (stable pseudonyms that still correlate within this deployment). Strongly recommended whenever a hash rule is configured — unsalted hashes of low-entropy values (IPs, usernames) are trivially reversible by table lookup. |
 | `transform_salt_file` | `Path` | /etc/sf2loki/secrets/transform-salt | no | File path to the transform hash salt (alternative to transform_salt). |
 
@@ -128,7 +129,7 @@
 | --- | --- | --- | --- | --- |
 | `name` | `str` | "" | yes | The ELF EventType this override applies to (e.g. ReportExport), or "*" to discover all types. |
 | `structured_metadata_fields` | `list[str]` | [REPORT_ID, OWNER_ID] | no | Per-type override of the global sink.loki.structured_metadata_fields; omit (None) to inherit the global list, or set to [] to suppress it. |
-| `labels` | `list[str]` | [DELEGATED_USER] | no | Columns promoted to Loki stream labels for this event type. Keep these LOW cardinality — each distinct value is a new Loki stream. |
+| `labels` | `list[str]` | [REQUEST_STATUS] | no | Columns promoted to Loki stream labels for this event type. Keep these LOW cardinality — each distinct value is a new Loki stream. |
 | `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of this type's rows, deterministic by row key hash (replay-stable, Loki-dedup-safe). 1.0 keeps everything. |
 
 ## ApexLogConfig

@@ -78,16 +78,20 @@ sources:
     enabled: true
     event_types:
       - Login                       # bare string: inherits the global structured_metadata_fields
-      - name: ReportExport
-        structured_metadata_fields: [REPORT_ID, OWNER_ID]
-        labels: [DELEGATED_USER]    # only ever promote LOW-cardinality columns here
+      - name: RestApi
+        structured_metadata_fields: [REQUEST_ID, USER_ID]
+        labels: [STATUS_CODE]       # only promote low-cardinality columns
 ```
 
 `structured_metadata_fields` on a per-type entry can inherit (omit / `null`), suppress (`[]`), or
 replace the global list for that type only. `labels` is the narrow escape hatch to promote a
 genuinely low-cardinality ELF column to a real Loki stream label — config validation rejects
-reserved label names and non-identifier names. See
-[the label-cardinality discipline](index.md#label-cardinality-discipline) before reaching for it.
+reserved label names and non-identifier names. The daemon and backfill each allow up to
+100 distinct values per event type and promoted column. The first value over the limit
+moves that column to structured metadata instead of dropping it, and the value stays in
+the JSON line. All later rows use metadata for that column, even if they repeat a value
+previously used as a label. This resets on daemon restart or a new backfill invocation.
+See [the label-cardinality discipline](index.md#label-cardinality-discipline) before opting in.
 
 !!! warning "Label safety"
     `drop_field` of a column promoted via `labels` is rejected at config load — it would silently

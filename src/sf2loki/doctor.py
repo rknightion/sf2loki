@@ -443,6 +443,30 @@ async def _check_loki(cfg: Config, sf: SalesforceConfig, org_id: str | None) -> 
 # ---------------------------------------------------------------------------
 
 
+def _check_labels(cfg: Config) -> CheckResult:
+    """Check the selected org's EventLogFile label config without reading any rows."""
+    elf = cfg.sources.eventlogfile
+    if not elf.enabled:
+        return CheckResult("labels", "SKIP", "EventLogFile source disabled")
+    columns = {column for event in elf.event_types for column in event.labels}
+    if not columns:
+        return CheckResult("labels", "PASS", "no EventLogFile columns promoted")
+    limit = cfg.sources.label_value_limit
+    hints = {"ID", "USER", "SESSION", "IP", "URI", "URL", "UUID", "GUID"}
+    risky = sorted(column for column in columns if hints.intersection(column.upper().split("_")))
+    cap = f"sources.label_value_limit: {limit}"
+    if risky:
+        return CheckResult(
+            "labels",
+            "WARN",
+            f"likely high-cardinality columns: {', '.join(risky)}; {cap}. "
+            "Prefer structured metadata.",
+        )
+    if limit == 0:
+        return CheckResult("labels", "WARN", f"{cap}; the cardinality safeguard is disabled")
+    return CheckResult("labels", "PASS", f"no suspicious promoted EventLogFile columns; {cap}")
+
+
 def _check_transforms(cfg: Config) -> CheckResult:
     """Warn when any configured ``hash`` transform rule would run unsalted.
 
@@ -1017,6 +1041,7 @@ async def run_doctor(
 
         results.append(await _check_loki(cfg, sf, org_id))
         results.append(_check_transforms(cfg))
+        results.append(_check_labels(cfg))
         results.append(await _check_telemetry(cfg))
         results.append(await _check_state(cfg))
         results.append(await _check_coordinator(cfg))

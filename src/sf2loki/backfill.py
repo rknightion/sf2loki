@@ -64,7 +64,12 @@ from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileError,
     EventLogFileMeta,
 )
-from sf2loki.shaping import extract_timestamp_checked, promote_labels, route_fields
+from sf2loki.shaping import (
+    LabelCardinalityGuard,
+    extract_timestamp_checked,
+    promote_labels,
+    route_fields,
+)
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.eventlogfile_source import _parse_checkpoint
@@ -290,14 +295,17 @@ def _shape_row(
     ingest_timestamps: bool,
     ingest_clock: _IngestClock,
     row_filter: RowFilter,
+    label_guard: LabelCardinalityGuard,
 ) -> LogEntry | None:
     """Filter and shape a single CSV row, preserving true event time in either mode."""
     row = row_filter(dict(raw_row))
     if row is None:
         return None
     line, sm = route_fields(row, sm_fields)
+    promoted, demoted = label_guard.filter(event_type, promote_labels(row, label_fields))
+    sm.update(demoted)
     labels: dict[str, str] = {
-        **promote_labels(row, label_fields),
+        **promoted,
         **static_labels,
         "source": "eventlogfile",
         "event_type": event_type,
@@ -386,6 +394,7 @@ async def _process_file(
     ingest_clock: _IngestClock,
     stats: _RunStats,
     cursor: _TypeCursor,
+    label_guard: LabelCardinalityGuard,
     row_filter: RowFilter = _apply_row_filters,
 ) -> bool:
     """Shape, batch, and push one file's rows; commit its checkpoint on success.
@@ -427,6 +436,7 @@ async def _process_file(
             ingest_timestamps=ingest_timestamps,
             ingest_clock=ingest_clock,
             row_filter=row_filter,
+            label_guard=label_guard,
         )
         if entry is not None:
             entry_bytes = len(entry.line.encode("utf-8"))
@@ -497,6 +507,7 @@ async def _process_files(
     concurrency: int,
     stats: _RunStats,
     cursor: _TypeCursor,
+    label_guard: LabelCardinalityGuard,
     row_filter: RowFilter = _apply_row_filters,
 ) -> str:
     """Download (bounded concurrency) and push *files* in order; return an outcome."""
@@ -538,6 +549,7 @@ async def _process_files(
                     ingest_clock=ingest_clock,
                     stats=stats,
                     cursor=cursor,
+                    label_guard=label_guard,
                     row_filter=row_filter,
                 )
             except EventLogFileError as exc:
@@ -582,6 +594,7 @@ async def _process_event_type(
     static_labels: Mapping[str, str],
     ingest_clock: _IngestClock,
     stats: _RunStats,
+    label_guard: LabelCardinalityGuard,
     row_filter: RowFilter = _apply_row_filters,
     org_name: str = "",
     legacy_fallback: bool = False,
@@ -710,6 +723,7 @@ async def _process_event_type(
             concurrency=concurrency,
             stats=stats,
             cursor=cursor,
+            label_guard=label_guard,
             row_filter=row_filter,
         )
         if outcome == _ABORT_RUN:
@@ -861,6 +875,7 @@ async def run_backfill(
             cfg.sources.eventlogfile.transforms, salt=salt, source="eventlogfile", metrics=metrics
         )
         row_filter: RowFilter = pipeline.apply if pipeline else _apply_row_filters
+        label_guard = LabelCardinalityGuard(cfg.sources.label_value_limit, metrics=metrics)
         t0 = time.monotonic()
         exit_code = 0
         resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
@@ -880,6 +895,7 @@ async def run_backfill(
                 static_labels=static_labels,
                 ingest_clock=ingest_clock,
                 stats=stats,
+                label_guard=label_guard,
                 row_filter=row_filter,
                 org_name=org_name,
                 legacy_fallback=legacy_fallback,

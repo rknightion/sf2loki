@@ -8,8 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sf2loki.obs.metrics import Metrics
+
+_log = logging.getLogger(__name__)
 
 # Sampling resolution: keep rates are quantised to 1/10_000 (0.01%), fine enough
 # for any realistic volume-control fraction and cheap to compute.
@@ -134,12 +141,64 @@ def derive_level(payload: Mapping[str, object]) -> str:
 def promote_labels(payload: Mapping[str, object], label_fields: Sequence[str]) -> dict[str, str]:
     """Promote selected payload fields to (stringified) stream labels.
 
-    Only fields present and non-null are promoted. Mirrors :func:`route_fields`'s
-    structured-metadata selection, but the result is intended for stream labels
-    — so callers MUST restrict *label_fields* to low-cardinality columns to avoid
-    a Loki stream-cardinality explosion.
+    Only fields present and non-null are promoted. Callers should pass the
+    resulting candidates through :class:`LabelCardinalityGuard` before adding
+    any stream identity labels.
     """
     return {k: str(payload[k]) for k in label_fields if payload.get(k) is not None}
+
+
+class LabelCardinalityGuard:
+    """Bound promotion per event type and configured column for one source or run.
+
+    Pass only configured event type/label pairs so the number of tracked pairs
+    is bounded by config, not by incoming payloads. A tripped pair stays
+    demoted until the guard is recreated.
+    """
+
+    def __init__(self, limit: int, *, metrics: Metrics | None = None) -> None:
+        self._limit = limit
+        self._metrics = metrics
+        self._values: dict[tuple[str, str], set[str] | None] = {}
+
+    def filter(
+        self, event_type: str, labels: dict[str, str]
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Return kept stream labels and original values to route to metadata."""
+        if self._limit <= 0 or not labels:
+            return labels, {}
+        kept: dict[str, str] = {}
+        demoted: dict[str, str] = {}
+        for label, value in labels.items():
+            key = (event_type, label)
+            if key not in self._values:
+                self._values[key] = {value}
+                kept[label] = value
+                continue
+            seen = self._values[key]
+            if seen is not None:
+                if value in seen or len(seen) < self._limit:
+                    seen.add(value)
+                    kept[label] = value
+                    continue
+                # Replace the set, releasing all retained values. The sentinel
+                # keeps even previously seen values demoted on later rows.
+                self._values[key] = None
+                if self._metrics is not None:
+                    self._metrics.label_cardinality_exceeded.labels(
+                        event_type=event_type, label=label
+                    ).inc()
+                _log.error(
+                    "EventLogFile type %s column %s exceeded the promoted label limit "
+                    "(%d distinct values, limit %d); demoting to structured metadata. "
+                    "Remove it from labels and use structured_metadata_fields instead.",
+                    event_type,
+                    label,
+                    len(seen) + 1,
+                    self._limit,
+                )
+            demoted[label] = value
+        return kept, demoted
 
 
 _TRUNCATION_MARKER = "…[truncated, original {orig} bytes]"
