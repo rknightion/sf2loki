@@ -56,6 +56,20 @@ The tracker working model is `~/repos/agent-docs/docs/github-tracker.md` (mainta
   channels, every polled object and ApexLog; mount it with its own state directory. Run `doctor` as
   `--config <path> doctor` (#466). `just activity` writes to the org, so ask first.
 
+## Live validation
+
+- The root may prove a fix live whenever an acceptance criterion needs it, without asking: run
+  `ghcr.io/rknightion/sf2loki:main` or an image built from a lane branch (`just image`) against
+  the DEV org, pushing to rkaidev, and read the result back from Loki and Prometheus there.
+- Each run starts clean: its own state directory under its run folder (owner uid 10001, like `state/`) and its own
+  `environment` label (`loop-<run folder>`), so its checkpoints and Loki streams never mix with
+  an earlier run's. A fresh state directory starts every source from its `lookback`. Stop and
+  remove the run's containers at closeout.
+- The scheduled Apex job is the baseline traffic; leave it running. Renew the TraceFlags before an
+  ApexLog check, and confirm EventLogFile rows exist before an EventLogFile check.
+- Live evidence in a pull request or issue is counts, query shapes and log lines with identifiers
+  removed, never the org, instance or stack.
+
 ## Traps
 
 - Never pin a bug: a test pins current intended behaviour. If writing one shows production code is
