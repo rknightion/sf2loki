@@ -27,7 +27,7 @@ loaded/selected, but uses exit **1** for a live-preflight check FAIL on an other
 | Code | Meaning |
 |---|---|
 | `0` | Success (or `--check`/`doctor` passed with no FAIL). |
-| `1` | `doctor` found at least one FAIL. `backfill` failed persistently (10 consecutive Loki push failures). |
+| `1` | `doctor` found at least one FAIL. `backfill` failed, or its preview could not finish listing. |
 | `2` | Config/wiring error — bad secrets, invalid YAML, source overlap, bad org selection. |
 
 ## `sf2loki` (run the daemon)
@@ -100,6 +100,8 @@ an S3 key ending in `-backfill`, or a GCS object name ending in `-backfill`. See
 | `--ingest-timestamps` | off | Push at ingest time instead of true event time (event time preserved in structured metadata key `event_time`); skips the default `backfill="true"` label strategy. |
 | `--concurrency N` | `2` | Maximum open EventLogFiles, including the file being pushed. Each spool rolls to disk after 8 MiB. |
 | `--org NAME` | first configured org | For a multi-org config, which org to backfill. Ignored for single-org configs. |
+| `--dry-run` | off | List the files remaining in the window without downloading, pushing or writing checkpoints. |
+| `--json` | off | Emit the preview as one JSON object on stdout, with diagnostics on stderr. Requires `--dry-run`. |
 
 Each lookahead file holds only its first parsed row. The active file streams into one batch,
 plus at most one entry carried to the next batch. Batches follow `sink.loki.batch.max_entries`
@@ -111,7 +113,7 @@ batch rather than across the file. Loki's out-of-order window must allow any reg
 batches. Use `--ingest-timestamps` for monotonically increasing timestamps instead.
 
 ```bash
-sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
+sf2loki --config config.yaml backfill --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
 
@@ -133,8 +135,43 @@ Upgrading does not relabel those records or reset backfill checkpoints. If you d
 replay that history, new pushes use the new label set and can duplicate records across
 streams.
 
-Prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls used,
-elapsed time).
+A real run prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls
+used, elapsed time).
+
+### Preview a historical window
+
+Run a preview before backfilling more than a few days. Backfill bypasses the daemon's
+[egress controls](../sources/cost-controls.md#historical-backfills), so split large windows into
+smaller runs if needed.
+
+```bash
+sf2loki --config config.yaml backfill --dry-run --since 2026-05-01 --until 2026-05-08 \
+  --event-types Login,API --interval Daily
+```
+
+Example output (the table also includes the earliest and latest file creation times):
+
+```text
+EventType    Files    Source CSV bytes    Blob GETs
+Login           12              832640           12
+API              6              491520            6
+Total           18             1324160           18
+```
+
+The preview uses the selected org, interval and backfill checkpoint to count remaining files.
+It reads the checkpoint without locking or changing it. If another backfill is running, the
+estimate can be out of date by the time you act on it. The preview uses Salesforce listing calls
+but never downloads a CSV or contacts Loki. Source CSV bytes come from Salesforce's
+`LogFileLength`, not from Loki. JSON encoding, labels, structured metadata and row transforms
+change the pushed volume. Backfill does not apply per-type sampling. The blob GET estimate
+counts one per file, excluding retries, authentication and listing calls.
+
+Add `--json` for automation. The `event_types` and `total` figures include `files`,
+`source_csv_bytes`, `api_calls_if_run` and the earliest and latest `CreatedDate` values
+(`null` if none). Retention and old-timestamp warnings go to stderr. If discovery or listing
+cannot finish, the preview reports partial figures (`complete: false` in JSON) and exits `1`.
+Do not use an incomplete result to approve a run. A full listing page at one `CreatedDate` can
+block further progress; increase `sources.eventlogfile.page_size` and preview again.
 
 ## `sf2loki config example|reference|schema`
 

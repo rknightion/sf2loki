@@ -6,7 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Never
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import respx
@@ -37,6 +37,51 @@ sink:
 """.lstrip()
     )
     return p
+
+
+@pytest.mark.parametrize("flags", [[], ["--dry-run"], ["--dry-run", "--json"]])
+def test_backfill_cli_forwards_preview_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
+) -> None:
+    runner = AsyncMock(return_value=0)
+    monkeypatch.setattr("sf2loki.backfill.run_backfill", runner)
+
+    assert (
+        main(
+            [
+                "--config",
+                str(_valid_config(tmp_path)),
+                "backfill",
+                "--since",
+                "2026-06-01",
+                *flags,
+            ]
+        )
+        == 0
+    )
+    assert runner.await_count == 1
+    assert runner.await_args.kwargs["dry_run"] == ("--dry-run" in flags)
+    assert runner.await_args.kwargs["json_output"] == ("--json" in flags)
+
+
+def test_backfill_json_without_dry_run_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with respx.mock as http, pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--config",
+                str(_valid_config(tmp_path)),
+                "backfill",
+                "--since",
+                "2026-06-01",
+                "--json",
+            ]
+        )
+
+    assert exc.value.code == 2
+    assert "--json requires --dry-run" in capsys.readouterr().err
+    assert not http.calls
 
 
 def test_backfill_reports_missing_s3_extra(
