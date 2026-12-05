@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import pytest
 import structlog.testing
@@ -304,6 +305,88 @@ async def test_budget_pause_sets_paused_and_degraded_reason_while_waiting() -> N
     # stop unwinds the pause promptly.
     stop.set()
     assert await asyncio.wait_for(task, timeout=1) is True
+
+
+class PauseStop(asyncio.Event):
+    """Signal when the governor is parked and let the test deliver its timeout."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = asyncio.Event()
+        self._deadline: asyncio.Timeout | None = None
+
+    async def wait(self) -> Literal[True]:
+        async with asyncio.timeout(None) as deadline:
+            self._deadline = deadline
+            self.waiting.set()
+            return await super().wait()
+
+    def expire(self) -> None:
+        assert self._deadline is not None
+        self._deadline.reschedule(asyncio.get_running_loop().time())
+
+
+async def test_budget_pause_both_waiters_resume_at_same_rollover() -> None:
+    utc = FixedUTC(_DAY1)
+    metrics = Metrics()
+    gov = _gov(
+        _egress(daily_byte_budget=100, budget_action="pause"), FakeState(), metrics, utcnow=utc
+    )
+    await gov.start()
+    await gov.record(1, 100)
+    first, second = PauseStop(), PauseStop()
+    async with asyncio.TaskGroup() as group:
+        first_admit = group.create_task(gov.admit(1, 10, first))
+        second_admit = group.create_task(gov.admit(1, 10, second))
+        await asyncio.wait_for(first.waiting.wait(), timeout=1)
+        await asyncio.wait_for(second.waiting.wait(), timeout=1)
+        utc.dt = _DAY2.replace(hour=0)
+        first.expire()
+        assert await asyncio.wait_for(first_admit, timeout=1) is True
+        assert metrics.registry.get_sample_value("sf2loki_egress_budget_used_bytes") == 0
+        # Model the first lane's successful push before the second sees midnight.
+        await gov.record(1, 10)
+        second.expire()
+        assert await asyncio.wait_for(second_admit, timeout=1) is True
+
+    assert metrics.registry.get_sample_value("sf2loki_egress_budget_used_bytes") == 10
+    assert gov.degraded_reason() is None
+    assert metrics.registry.get_sample_value("sf2loki_egress_paused") == 0
+
+
+@pytest.mark.parametrize("cancel_first", [False, True], ids=["stop", "cancel"])
+async def test_budget_pause_remains_degraded_until_last_waiter_stops(cancel_first: bool) -> None:
+    metrics = Metrics()
+    gov = _gov(
+        _egress(daily_byte_budget=100, budget_action="pause"),
+        FakeState(),
+        metrics,
+        utcnow=FixedUTC(_DAY1),
+    )
+    await gov.start()
+    await gov.record(1, 100)
+    first, second = PauseStop(), PauseStop()
+    async with asyncio.TaskGroup() as group:
+        first_admit = group.create_task(gov.admit(1, 10, first))
+        second_admit = group.create_task(gov.admit(1, 10, second))
+        await asyncio.wait_for(first.waiting.wait(), timeout=1)
+        await asyncio.wait_for(second.waiting.wait(), timeout=1)
+        if cancel_first:
+            first_admit.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first_admit, timeout=1)
+        else:
+            first.set()
+            assert await asyncio.wait_for(first_admit, timeout=1) is True
+
+        assert not second_admit.done()
+        assert gov.degraded_reason() is not None
+        assert metrics.registry.get_sample_value("sf2loki_egress_paused") == 1
+        second.set()
+        assert await asyncio.wait_for(second_admit, timeout=1) is True
+
+    assert gov.degraded_reason() is None
+    assert metrics.registry.get_sample_value("sf2loki_egress_paused") == 0
 
 
 async def test_pause_reason_only_in_pause_mode() -> None:

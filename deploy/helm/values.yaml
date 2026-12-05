@@ -41,7 +41,10 @@ fullnameOverride: ""
 # ── ServiceAccount ──────────────────────────────────────────────────────────────
 serviceAccount:
   create: true
-  # Name of the SA to create/use. Defaults to the chart fullname when empty.
+  # When empty, use the chart fullname if create is true, or the namespace's
+  # default ServiceAccount if create is false. HA rejects any name that resolves
+  # to default. With create: false and ha.enabled: true, name an existing,
+  # dedicated ServiceAccount in the release namespace.
   name: ""
   # Annotations — e.g. an IRSA role-arn (EKS) or iam.gke.io/gcp-service-account (GKE)
   # so the pod can reach an S3/GCS state store via workload identity.
@@ -172,6 +175,9 @@ securityContext:
   capabilities:
     drop:
       - ALL
+
+# Set to true only to opt out of the render checks for root or privilege escalation.
+unsafeAllowPrivilegedSecurityContext: false
 
 # State-dir mount path. The `file` checkpoint store writes the watermark here; it's a
 # harmless emptyDir with an s3/gcs store (but REQUIRED because readOnlyRootFilesystem
@@ -354,7 +360,8 @@ config:
 #             - name: ""  # The event object API name to poll (e.g. LoginEvent). (required)
 #               timestamp_field: EventDate  # The field used as the per-row event time for polling/checkpointing.
 #               poll_interval: 5m  # How often to poll this object.
-#               lookback: 1h  # Initial window to fetch on first run (no checkpoint).
+#               lookback: 1h  # Initial history to fetch without a checkpoint, measured back from the cutoff.
+#               settle_window: 0s  # Poll only timestamps strictly before local UTC now minus this duration. Adds ingest delay to reduce the risk of missing late-visible rows. Defaults to 5m for big_object: true and 0 for standard and custom objects. Set explicitly to 0 to disable.
 #               sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic by record Id hash (replay-stable). 1.0 keeps everything.
 #               big_object: false  # Set true for Salesforce Big Objects (the stored RTEM event family: LoginEvent, ApiEvent, FileEventStore, *EventStore, ...). Big Objects reject ORDER BY ASC, so the source drains them newest-first (ORDER BY timestamp_field DESC) with a ratcheting upper bound and re-sorts each cycle's window ascending before emitting. Leave false for standard and custom objects (LoginHistory, MyAudit__c), which use the ASC path.
 #               max_catchup_records: 200000  # Cap on records collected into memory per big_object DESC drain cycle. The drain buffers a cycle's window in memory to re-sort it ascending; a post-outage catch-up over a large gap would otherwise be unbounded and can OOM. When the cap is hit the drain emits that (internally sorted) segment and ratchets its upper bound down so catch-up proceeds in bounded chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the ASC path (streamed page-by-page, already bounded).
@@ -433,6 +440,7 @@ config:
 #           lookback: 1h  # Initial window to fetch on first run (no checkpoint).
 #           users: [integration@example.com]  # Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user.
 #           max_body_bytes: 5242880  # Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped.
+#           download_max_age: 2h  # Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance.
 #           sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything.
 #           # Rules run on the decoded payload BEFORE field routing, label promotion,
 #           # and timestamp extraction — so redacting the timestamp column triggers the
@@ -489,7 +497,8 @@ config:
         - name: ""  # The event object API name to poll (e.g. LoginEvent). (required)
           timestamp_field: EventDate  # The field used as the per-row event time for polling/checkpointing.
           poll_interval: 5m  # How often to poll this object.
-          lookback: 1h  # Initial window to fetch on first run (no checkpoint).
+          lookback: 1h  # Initial history to fetch without a checkpoint, measured back from the cutoff.
+          settle_window: 0s  # Poll only timestamps strictly before local UTC now minus this duration. Adds ingest delay to reduce the risk of missing late-visible rows. Defaults to 5m for big_object: true and 0 for standard and custom objects. Set explicitly to 0 to disable.
           sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic by record Id hash (replay-stable). 1.0 keeps everything.
           big_object: false  # Set true for Salesforce Big Objects (the stored RTEM event family: LoginEvent, ApiEvent, FileEventStore, *EventStore, ...). Big Objects reject ORDER BY ASC, so the source drains them newest-first (ORDER BY timestamp_field DESC) with a ratcheting upper bound and re-sorts each cycle's window ascending before emitting. Leave false for standard and custom objects (LoginHistory, MyAudit__c), which use the ASC path.
           max_catchup_records: 200000  # Cap on records collected into memory per big_object DESC drain cycle. The drain buffers a cycle's window in memory to re-sort it ascending; a post-outage catch-up over a large gap would otherwise be unbounded and can OOM. When the cap is hit the drain emits that (internally sorted) segment and ratchets its upper bound down so catch-up proceeds in bounded chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the ASC path (streamed page-by-page, already bounded).
@@ -569,6 +578,7 @@ config:
       lookback: 1h  # Initial window to fetch on first run (no checkpoint).
       users: [integration@example.com]  # Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user.
       max_body_bytes: 5242880  # Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped.
+      download_max_age: 2h  # Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance.
       sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything.
       # Rules run on the decoded payload BEFORE field routing, label promotion,
       # and timestamp extraction — so redacting the timestamp column triggers
@@ -615,7 +625,7 @@ config:
         daily_byte_budget: 0  # Maximum pre-compression bytes pushed per UTC day; 0 disables. The used counter persists in the state store, so restarts don't reset it. WARN at 80%, ERROR + budget_action at 100%.
         budget_action: pause  # What to do when the daily budget is exhausted: pause (hold pushes + checkpoints until the next UTC day; data delayed, never lost, readiness reports degraded) | drop (keep running, discard over-budget entries).
       labels: {environment: prod}  # Static stream labels merged onto every push (job + sf_org_id are added automatically).
-      structured_metadata_fields: [replay_id, schema_id, event_uuid, user_id, username, source_ip, session_key]  # Event fields promoted to Loki structured metadata (not stream labels).
+      structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey]  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
   state:  # Checkpoint/state store settings.
     store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra).
     file:  # File-backed state store settings.

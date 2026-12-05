@@ -60,8 +60,9 @@ sink:
     tenant_id: "123456"
     auth_token_file: /etc/sf2loki/secrets/loki-token
     # Route high-value payload fields to structured metadata (queryable, but NOT
-    # stream labels — keep cardinality off the labels). CreatedById is on every
-    # platform/CDC event; add your own custom field API names here.
+    # stream labels). CreatedById is a platform event field. Replace the example
+    # custom names with your own top-level field API names; nested CDC header
+    # fields are not promoted individually.
     structured_metadata_fields:
       - CreatedById
       - Order_Number__c

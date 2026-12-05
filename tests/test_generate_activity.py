@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -128,6 +129,111 @@ def test_marker_ids_can_project_an_alternate_id_field() -> None:
         {"ContentDocumentId": "doc2", "Description": "real file"},
     ]
     assert g.marker_ids(records, "ContentDocumentId") == ["doc1"]
+
+
+# --- analytics discovery and actions ----------------------------------------
+
+
+@pytest.fixture
+def activity_sf_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
+    origin = "https://activity.example.invalid"
+    key_path = tmp_path / "unused.key"
+    key_path.write_text("not used by these tests")
+    monkeypatch.setenv("SF_LOGIN_URL", origin)
+    monkeypatch.setenv("SF_CLIENT_ID", "unused-client")
+    monkeypatch.setenv("SF_USERNAME", "unused-user")
+    monkeypatch.setenv("SF_PRIVATE_KEY_FILE", str(key_path))
+    return origin
+
+
+@pytest.mark.parametrize(
+    ("report_status", "dashboard_ids", "expected_caps"),
+    [
+        pytest.param(200, ["dashboard-id"], {"report", "dashboard"}, id="visible-not-recent"),
+        pytest.param(403, ["dashboard-id"], {"dashboard"}, id="reports-denied"),
+        pytest.param(200, [], {"report"}, id="no-dashboards"),
+    ],
+)
+async def test_analytics_discovery_drives_actions(
+    activity_sf_env: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    report_status: int,
+    dashboard_ids: list[str],
+    expected_caps: set[str],
+) -> None:
+    base = "/services/data/v60.0"
+    report_next = f"{base}/query/report-next-page"
+    analytics_calls: list[tuple[str, str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix(base)
+        if request.method == "GET" and path in ("/analytics/reports", "/analytics/dashboards"):
+            return httpx.Response(200, json=[])  # API user has no recently viewed items.
+        if request.method == "GET" and path == "/query":
+            match request.url.params["q"]:
+                case "SELECT Id FROM Report" if report_status == 403:
+                    return httpx.Response(403, json=[{"errorCode": "INSUFFICIENT_ACCESS"}])
+                case "SELECT Id FROM Report":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "records": [{"Id": "report-first"}],
+                            "done": False,
+                            "nextRecordsUrl": report_next,
+                        },
+                    )
+                case "SELECT Id FROM Dashboard":
+                    return httpx.Response(
+                        200, json={"records": [{"Id": iid} for iid in dashboard_ids], "done": True}
+                    )
+        if request.method == "GET" and request.url.path == report_next:
+            return httpx.Response(200, json={"records": [{"Id": "report-last"}], "done": True})
+        if request.method == "POST" and path in ("/sobjects/Account", "/sobjects/Campaign"):
+            return httpx.Response(403, json=[{"errorCode": "INSUFFICIENT_ACCESS"}])
+        if path.startswith("/analytics/"):
+            analytics_calls.append((request.method, path, request.url.query.decode()))
+            return httpx.Response(200, json={})
+        pytest.fail(f"Unexpected synthetic request: {request.method} {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        sf = g.Salesforce(client, "60.0")
+        sf.instance_url = activity_sf_env
+        engine = g.ActivityEngine(sf)
+        with caplog.at_level("INFO", logger=g.log.name):
+            await engine.discover()
+        assert engine.caps == expected_caps
+        assert f"capabilities: {', '.join(sorted(expected_caps))}" in caplog.messages
+
+        expected_calls = []
+        ticks = iter(
+            name
+            for cap, name in (("report", "act_report"), ("dashboard", "act_dashboard"))
+            if cap in expected_caps
+            for _ in range(2 if cap == "report" else 1)
+        )
+
+        def select_action(actions: tuple, **_kwargs: object) -> list:
+            name = next(ticks)
+            return [next(action for action in actions if action.__name__ == name)]
+
+        monkeypatch.setattr(g.random, "choices", select_action)
+        monkeypatch.setattr(g.random, "choice", lambda ids: ids[-1])  # Exercise page two.
+        report_modes = iter([0.9, 0.1])
+        monkeypatch.setattr(g.random, "random", lambda: next(report_modes))
+        if "report" in expected_caps:
+            await engine.tick()
+            await engine.tick()
+            expected_calls.extend(
+                [
+                    ("GET", "/analytics/reports/report-last", "includeDetails=false"),
+                    ("POST", "/analytics/reports/report-last/instances", ""),
+                ]
+            )
+        if "dashboard" in expected_caps:
+            await engine.tick()
+            expected_calls.append(("GET", "/analytics/dashboards/dashboard-id", ""))
+        assert analytics_calls == expected_calls
 
 
 # --- capability-gated action menu ------------------------------------------

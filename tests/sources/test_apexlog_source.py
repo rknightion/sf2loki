@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from sf2loki.config import ApexLogConfig, TransformRule
 from sf2loki.obs.metrics import Metrics
-from sf2loki.salesforce.apexlog_client import ApexLogMeta, ApexLogThrottledError
+from sf2loki.salesforce.apexlog_client import ApexLogError, ApexLogMeta, ApexLogThrottledError
+from sf2loki.sources import apexlog_source
 from sf2loki.sources.apexlog_source import ApexLogSource
 from sf2loki.state.file_store import FileCheckpointStore
 
@@ -112,6 +113,129 @@ async def test_oversize_body_skipped_metadata_still_emitted(tmp_path) -> None:
     assert entries[0].structured_metadata["body_skipped"] == "true"
     assert entries[0].structured_metadata["body_skip_reason"] == "size"
     assert "07L1" in entries[0].line  # metadata still queryable in the line
+
+
+class FailingBodyClient(TieBoundaryClient):
+    failing_id: str | None = "07L2"
+
+    async def download_body(self, log_id):
+        if log_id == self.failing_id:
+            raise ApexLogError("offline")
+        return await super().download_body(log_id)
+
+
+@pytest.fixture
+def fixed_apexlog_clock(monkeypatch: pytest.MonkeyPatch):
+    now = datetime(2026, 7, 2, 9, tzinfo=UTC)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    def advance(delta: timedelta) -> None:
+        nonlocal now
+        now += delta
+
+    monkeypatch.setattr(apexlog_source, "datetime", FixedDateTime)
+    return advance
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fixed_apexlog_clock")
+async def test_young_failed_body_defers_suffix_until_next_poll(tmp_path) -> None:
+    state = FileCheckpointStore(tmp_path / "state.json")
+    first = _meta("07L1", start="2026-07-02T06:59:59.000+0000")
+    second = _meta("07L2", start="2026-07-02T07:00:00.000+0000")  # exactly at the cap
+    third = _meta("07L3", start="2026-07-02T07:00:01.000+0000")
+    client = FailingBodyClient([first, second, third])
+    metrics = Metrics()
+    src = ApexLogSource(
+        ApexLogConfig(enabled=True, lookback=timedelta(hours=3)),
+        client,
+        sm_fields=[],
+        metrics=metrics,
+        poll_once=True,
+    )
+
+    entries = [e async for e in src.events(state, asyncio.Event())]
+    assert [e.line for e in entries] == ["body-of-07L1"]
+    token = entries[0].checkpoint
+    assert json.loads(token.value) == {"ids": [first.id], "last_ts": first.start_time}
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_apexlog_bodies_skipped_total", {"reason": "download_error"}
+        )
+        is None
+    )
+    await state.commit(token.key, token.value)
+
+    client.failing_id = None
+    recovered = [e async for e in src.events(state, asyncio.Event())]
+    assert [e.line for e in recovered] == ["body-of-07L2", "body-of-07L3"]
+    assert json.loads(recovered[-1].checkpoint.value) == {
+        "ids": [first.id, second.id, third.id],
+        "last_ts": third.start_time,
+    }
+
+
+@pytest.mark.asyncio
+async def test_deferral_before_first_entry_does_not_commit_or_slide_lookback(
+    tmp_path, fixed_apexlog_clock
+) -> None:
+    state = FileCheckpointStore(tmp_path / "state.json")
+    first = _meta("07L1", start="2026-07-02T08:00:01.000+0000")
+    second = _meta("07L2", start="2026-07-02T08:00:02.000+0000")
+    client = FailingBodyClient([first, second])
+    src = ApexLogSource(
+        ApexLogConfig(
+            enabled=True,
+            lookback=timedelta(hours=1),
+            transforms=[TransformRule(action="drop_row", match={"Id": first.id})],
+        ),
+        client,
+        sm_fields=[],
+        poll_once=True,
+    )
+
+    assert [e async for e in src.events(state, asyncio.Event())] == []
+    assert await state.load("apexlog") is None
+
+    fixed_apexlog_clock(timedelta(minutes=1))
+    client.failing_id = None
+    entries = [e async for e in src.events(state, asyncio.Event())]
+    assert [e.line for e in entries] == ["body-of-07L2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fixed_apexlog_clock")
+async def test_aged_failed_body_emits_metadata_and_advances_checkpoint(tmp_path) -> None:
+    state = FileCheckpointStore(tmp_path / "state.json")
+    old = _meta("07L2", start="2026-07-02T06:59:59.000+0000")
+    later = _meta("07L3")
+    client = FailingBodyClient([old, later])
+    metrics = Metrics()
+    src = ApexLogSource(
+        ApexLogConfig(enabled=True, lookback=timedelta(hours=3)),
+        client,
+        sm_fields=[],
+        metrics=metrics,
+        poll_once=True,
+    )
+
+    entries = [e async for e in src.events(state, asyncio.Event())]
+    fallback, body = entries
+    assert json.loads(fallback.line)["Id"] == old.id
+    assert fallback.structured_metadata["body_skipped"] == "true"
+    assert fallback.structured_metadata["body_skip_reason"] == "download_error"
+    assert json.loads(fallback.checkpoint.value) == {"ids": [old.id], "last_ts": old.start_time}
+    assert body.line == "body-of-07L3"
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_apexlog_bodies_skipped_total", {"reason": "download_error"}
+        )
+        == 1.0
+    )
 
 
 @pytest.mark.asyncio

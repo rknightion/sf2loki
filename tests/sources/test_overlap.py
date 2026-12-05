@@ -52,13 +52,23 @@ def test_category_of_pubsub_custom_platform_event() -> None:
     assert category_of_pubsub("/event/My_Event__e") == "my_event__e"
 
 
-def test_category_of_pubsub_change_data_capture() -> None:
-    # CDC topics (`/data/<Object>ChangeEvent`) drop the trailing "Event" but keep
-    # the "Change" marker, so a CDC category can't alias onto the RTEM stem of the
-    # same-named object (e.g. AccountChangeEvent -> "accountchange", not "account").
-    assert category_of_pubsub("/data/AccountChangeEvent") == "accountchange"
-    # Custom-object CDC keeps the `__` from the object's `__c` API name.
-    assert category_of_pubsub("/data/Employee__ChangeEvent") == "employee__change"
+@pytest.mark.parametrize(
+    ("stored_objects", "elf_event_types"),
+    [
+        (["LoginEvent", "AccountEvent"], ["API", "Report"]),
+        (["LoginEvent"], ["Account", "Employee__c"]),
+    ],
+)
+def test_cdc_does_not_collide_with_monitoring_categories(
+    stored_objects: list[str], elf_event_types: list[str]
+) -> None:
+    # Synthetic matching stems catch an implementation that drops ChangeEvent
+    # without keeping CDC object names separate from monitoring categories.
+    check_overlap(
+        pubsub_topics=["/data/AccountChangeEvent", "/data/Employee__ChangeEvent"],
+        stored_objects=stored_objects,
+        elf_event_types=elf_event_types,
+    )
 
 
 def test_category_of_pubsub_custom_channel() -> None:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -13,6 +15,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import SecretStr
 
+from sf2loki.auth import jwt_auth
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import SalesforceConfig
 from sf2loki.obs.metrics import Metrics
@@ -197,18 +200,74 @@ async def test_token_is_cached_on_second_call(sf_config: SalesforceConfig) -> No
 
 @respx.mock
 async def test_invalidate_forces_re_request(sf_config: SalesforceConfig) -> None:
-    """After invalidate(), the next token() call makes a fresh HTTP request."""
-    respx.post(TOKEN_ENDPOINT).mock(return_value=httpx.Response(200, json=_token_response()))
+    """The rejected bearer value, not its expiry metadata, identifies the token."""
+    route = respx.post(TOKEN_ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(200, json=_token_response("first")),
+            httpx.Response(200, json=_token_response("second")),
+        ]
+    )
 
     async with httpx.AsyncClient() as client:
         provider = TokenProvider(sf_config, client)
         token1 = await provider.token()
-        provider.invalidate()
+        provider.invalidate(replace(token1, expires_at=token1.expires_at - timedelta(seconds=1)))
+        assert not provider.has_token()
         token2 = await provider.token()
+        provider.invalidate(token1)
+        assert provider.has_token()
+        assert await provider.token() is token2
 
-    # Two separate AccessToken objects (re-requested)
-    assert token1 is not token2
-    assert respx.calls.call_count == 2
+    assert token2.value == "second"
+    assert route.call_count == 2
+
+
+@respx.mock
+@pytest.mark.parametrize("same_value", [False, True])
+async def test_rejection_during_proactive_refresh(
+    cc_config: SalesforceConfig, monkeypatch: pytest.MonkeyPatch, *, same_value: bool
+) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(tz: object = None) -> datetime:
+            return now
+
+    monkeypatch.setattr(jwt_auth, "datetime", Clock)
+    refreshing = asyncio.Event()
+    finish_refresh = asyncio.Event()
+    responses = enumerate(["first", "first" if same_value else "second", "third"], start=1)
+
+    async def issue_token(request: httpx.Request) -> httpx.Response:
+        number, value = next(responses)
+        if number == 2:
+            refreshing.set()
+            await finish_refresh.wait()
+        return httpx.Response(200, json=_token_response(value))
+
+    route = respx.post(CC_TOKEN_ENDPOINT).mock(side_effect=issue_token)
+    async with httpx.AsyncClient() as client, asyncio.timeout(5):
+        provider = TokenProvider(cc_config, client)
+        rejected = await provider.token()
+        now = rejected.expires_at - timedelta(seconds=1)
+
+        async def refresh() -> None:
+            if same_value:
+                with pytest.raises(AuthError, match="reissued a rejected access token"):
+                    await provider.token()
+            else:
+                assert (await provider.token()).value == "second"
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(refresh())
+            await refreshing.wait()
+            provider.invalidate(rejected)
+            finish_refresh.set()
+        assert route.call_count == 2
+        assert provider.has_token() is not same_value
+        assert (await provider.token()).value == ("third" if same_value else "second")
+        assert route.call_count == (3 if same_value else 2)
 
 
 @respx.mock
