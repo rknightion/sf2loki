@@ -248,6 +248,7 @@ sink:
         "loki",
         "transforms",
         "telemetry",
+        "traces",
         "state",
         "coordinator",
         "limits",
@@ -311,6 +312,7 @@ async def test_auth_failure_skips_sf_dependents_but_runs_loki_and_state(
     assert "PASS" in lines["state"]
     assert "SKIP" in lines["transforms"]  # no hash rules configured
     assert "SKIP" in lines["telemetry"]  # telemetry disabled by default
+    assert "SKIP" in lines["traces"]
     assert "SKIP" in lines["coordinator"]  # coordinate.type is 'noop' by default
 
 
@@ -1895,8 +1897,18 @@ def test_all_orgs_runs_per_org_checks_and_one_deployment_probe(
     salesforce = data.pop("salesforce")
     sources = data.pop("sources")
     endpoint = "https://telemetry.example/v1/metrics"
-    data["service"] = {"telemetry": {"enabled": True, "endpoint": endpoint, "auth": "none"}}
+    data["service"] = {
+        "telemetry": {
+            "enabled": True,
+            "endpoint": endpoint,
+            "auth": "none",
+            "traces_enabled": True,
+        }
+    }
     otlp = respx.post(endpoint).mock(return_value=httpx.Response(200))
+    traces = respx.post("https://telemetry.example/v1/traces").mock(
+        return_value=httpx.Response(200)
+    )
     loki = _mock_loki_ok()
     data["orgs"] = []
     for name in ("a", "b", "c"):
@@ -1985,6 +1997,7 @@ def test_all_orgs_runs_per_org_checks_and_one_deployment_probe(
         for check, status in [
             ("loki", "PASS"),
             ("telemetry", "PASS"),
+            ("traces", "PASS"),
             ("state", "PASS"),
             ("coordinator", "SKIP"),
         ]
@@ -1994,7 +2007,7 @@ def test_all_orgs_runs_per_org_checks_and_one_deployment_probe(
     labels, metadata = _decode_loki_probe(call.request)
     assert labels == '{job="sf2loki",service_name="sf2loki",source="sf2loki-doctor"}'
     assert metadata == {"sf2loki_doctor": "1"}
-    assert otlp.call_count == 1
+    assert otlp.call_count == traces.call_count == 1
 
 
 @respx.mock
