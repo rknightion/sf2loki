@@ -64,7 +64,7 @@ failing confusingly.
 | `--org NAME` | For a multi-org config, which org to check (default: the first configured org). Ignored for single-org configs. |
 
 ```bash
-sf2loki doctor --config config.yaml
+sf2loki --config config.yaml doctor
 ```
 
 See [Troubleshooting](../troubleshooting.md) for how to read specific WARN/FAIL rows.
