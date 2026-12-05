@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import tenacity
 
@@ -28,14 +30,15 @@ if TYPE_CHECKING:
     from sf2loki.config import S3StateConfig
 
 ClientFactory = Callable[[], AbstractAsyncContextManager[Any]]
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Module-level retry knobs — monkeypatched in tests to keep them fast.
 # Mirrors sinks/loki/sink.py's discipline: bounded, jittered retry around
 # transient object-store errors (503 SlowDown, InternalError, TCP reset,
 # ...). The precondition-conflict (412) CAS failure is classified separately
-# below and is never retried — it means another writer won the race, not a
-# transient blip, and must fail fast (see StateStoreConflictError).
+# below and is never retried. After an ambiguous retry we can verify whether
+# an earlier attempt of this operation won instead.
 # ---------------------------------------------------------------------------
 _MAX_ATTEMPTS: int = 4
 _WAIT_MIN: float = 0.1
@@ -45,11 +48,9 @@ _WAIT_MAX: float = 2.0
 class StateStoreConflictError(RuntimeError):
     """A conditional S3 write lost a compare-and-swap race.
 
-    Raised when a PUT's ``If-Match``/``If-None-Match`` precondition fails
-    (HTTP 412 / ``PreconditionFailed``): another sf2loki instance is writing
-    the same checkpoint object concurrently. This is the object-store
-    analogue of the file store's flock — fail fast rather than silently
-    clobbering the other writer's checkpoints.
+    A failed precondition is a conflict unless the store can verify its own
+    earlier, unacknowledged write. Never overwrite the current object to
+    recover from a failed precondition.
     """
 
 
@@ -77,6 +78,16 @@ def _decode_state_object(body: bytes, location: str) -> dict[str, str]:
     )
 
 
+def _encode_state_write(data: dict[str, str]) -> bytes:
+    # Encode a fresh operation ID in trailing JSON whitespace. The flat map
+    # has no reserved key, so old readers can still read every checkpoint,
+    # while independent writers of the same map send different bytes. Keep
+    # the ID in the body so content-derived ETags also see it.
+    bits = f"{uuid4().int:0128b}"
+    whitespace = bits.translate(str.maketrans("01", " \t")).encode("ascii")
+    return json.dumps(data).encode("utf-8") + b"\n" + whitespace
+
+
 def _error_code(exc: Exception) -> str | None:
     """Extract the botocore-style error code from a ``ClientError``-shaped exception.
 
@@ -96,17 +107,15 @@ def _error_code(exc: Exception) -> str | None:
     return None
 
 
-def _status_code(exc: Exception) -> int | None:
-    """Extract the HTTP status code from a ``ClientError``-shaped exception."""
+def _response_metadata_int(exc: Exception, key: str) -> int:
     response = getattr(exc, "response", None)
-    if not isinstance(response, dict):
-        return None
-    meta = response.get("ResponseMetadata")
-    if isinstance(meta, dict):
-        status = meta.get("HTTPStatusCode")
-        if isinstance(status, int):
-            return status
-    return None
+    if isinstance(response, dict):
+        meta = response.get("ResponseMetadata")
+        if isinstance(meta, dict):
+            value = meta.get(key)
+            if isinstance(value, int):
+                return value
+    return 0
 
 
 _NOT_FOUND_CODES = frozenset({"NoSuchKey", "404"})
@@ -145,22 +154,19 @@ _TRANSIENT_TRANSPORT_ERRORS = frozenset(
 def _is_transient(exc: BaseException) -> bool:
     """True for a transient object-store error that is safe to retry.
 
-    Never true for the precondition-conflict CAS failure (already converted
-    to :class:`StateStoreConflictError` by the time this predicate sees it,
-    which has neither a botocore error code nor an HTTP status) — that one
-    must fail fast, not retry.
+    Precondition failures are handled outside the retry loop.
     """
     if not isinstance(exc, Exception):
         return False
     code = _error_code(exc)
-    status = _status_code(exc)
+    status = _response_metadata_int(exc, "HTTPStatusCode")
     if (
         isinstance(exc, StateStoreConflictError)
         or code in _PRECONDITION_FAILED_CODES
         or status == 412
     ):
         return False
-    if code in _TRANSIENT_CODES or (status is not None and status >= 500):
+    if code in _TRANSIENT_CODES or status >= 500:
         return True
     return isinstance(exc, OSError) or type(exc).__name__ in _TRANSIENT_TRANSPORT_ERRORS
 
@@ -255,10 +261,7 @@ class S3CheckpointStore:
             self._client = await self._client_cm.__aenter__()
         return self._client
 
-    async def _ensure_loaded(self) -> None:
-        """Load the JSON document into the in-memory cache if not already loaded."""
-        if self._cache is not None:
-            return
+    async def _read_object(self) -> tuple[bytes, str | None] | None:
         client = await self._get_client()
 
         async def _do_get() -> tuple[bytes, str | None] | None:
@@ -279,6 +282,13 @@ class S3CheckpointStore:
             return body, resp.get("ETag")
 
         result: tuple[bytes, str | None] | None = await _retry_transient(_do_get)
+        return result
+
+    async def _ensure_loaded(self) -> None:
+        """Load the JSON document into the in-memory cache if not already loaded."""
+        if self._cache is not None:
+            return
+        result = await self._read_object()
         if result is None:
             self._cache = {}
             self._etag = None
@@ -307,39 +317,7 @@ class S3CheckpointStore:
                 self._fence()
             await self._ensure_loaded()
             assert self._cache is not None
-            new_cache = {**self._cache, **items}
-            client = await self._get_client()
-            body = json.dumps(new_cache).encode("utf-8")
-            put_kwargs: dict[str, Any] = {
-                "Bucket": self._cfg.bucket,
-                "Key": self._cfg.key,
-                "Body": body,
-            }
-            if self._etag is None:
-                put_kwargs["IfNoneMatch"] = "*"
-            else:
-                put_kwargs["IfMatch"] = self._etag
-
-            async def _do_put() -> dict[str, Any]:
-                try:
-                    result: dict[str, Any] = await client.put_object(**put_kwargs)
-                    return result
-                except Exception as exc:
-                    code = _error_code(exc)
-                    status = _status_code(exc)
-                    if code in _PRECONDITION_FAILED_CODES or status == 412:
-                        raise StateStoreConflictError(
-                            f"commit to s3://{self._cfg.bucket}/{self._cfg.key} lost a "
-                            "compare-and-swap race — another sf2loki instance is writing "
-                            "the same state object. Two instances sharing S3 checkpoint "
-                            "state would double-ingest and clobber each other's "
-                            "checkpoints; point each instance at its own key."
-                        ) from exc
-                    raise
-
-            resp = await _retry_transient(_do_put)
-            self._cache = new_cache
-            self._etag = resp.get("ETag")
+            await self._write({**self._cache, **items}, "commit to")
 
     async def delete(self, key: str) -> None:
         """Remove *key* from the state document (issue #63: checkpoint repair).
@@ -358,39 +336,68 @@ class S3CheckpointStore:
             assert self._cache is not None
             if key not in self._cache:
                 return
-            new_cache = {k: v for k, v in self._cache.items() if k != key}
-            client = await self._get_client()
-            body = json.dumps(new_cache).encode("utf-8")
-            put_kwargs: dict[str, Any] = {
-                "Bucket": self._cfg.bucket,
-                "Key": self._cfg.key,
-                "Body": body,
-            }
-            if self._etag is None:
-                put_kwargs["IfNoneMatch"] = "*"
-            else:
-                put_kwargs["IfMatch"] = self._etag
+            await self._write({k: v for k, v in self._cache.items() if k != key}, "delete on")
 
-            async def _do_put() -> dict[str, Any]:
-                try:
-                    result: dict[str, Any] = await client.put_object(**put_kwargs)
-                    return result
-                except Exception as exc:
-                    code = _error_code(exc)
-                    status = _status_code(exc)
-                    if code in _PRECONDITION_FAILED_CODES or status == 412:
-                        raise StateStoreConflictError(
-                            f"delete on s3://{self._cfg.bucket}/{self._cfg.key} lost a "
-                            "compare-and-swap race — another sf2loki instance is writing "
-                            "the same state object. Two instances sharing S3 checkpoint "
-                            "state would double-ingest and clobber each other's "
-                            "checkpoints; point each instance at its own key."
-                        ) from exc
-                    raise
+    async def _write(self, new_cache: dict[str, str], action: str) -> None:
+        client = await self._get_client()
+        body = _encode_state_write(new_cache)
+        previous_etag = self._etag
+        put_kwargs: dict[str, Any] = {
+            "Bucket": self._cfg.bucket,
+            "Key": self._cfg.key,
+            "Body": body,
+        }
+        if previous_etag is None:
+            put_kwargs["IfNoneMatch"] = "*"
+        else:
+            put_kwargs["IfMatch"] = previous_etag
+        attempts = 0
 
+        async def _do_put() -> dict[str, Any]:
+            nonlocal attempts
+            if attempts and self._fence is not None:
+                self._fence()
+            attempts += 1
+            result: dict[str, Any] = await client.put_object(**put_kwargs)
+            return result
+
+        try:
             resp = await _retry_transient(_do_put)
-            self._cache = new_cache
-            self._etag = resp.get("ETag")
+        except Exception as exc:
+            if (
+                _error_code(exc) not in _PRECONDITION_FAILED_CODES
+                and _response_metadata_int(exc, "HTTPStatusCode") != 412
+            ):
+                raise
+            etag = None
+            if attempts > 1 or _response_metadata_int(exc, "RetryAttempts") > 0:
+                etag = await self._verify_write(body, previous_etag)
+            if etag is None:
+                raise StateStoreConflictError(
+                    f"{action} s3://{self._cfg.bucket}/{self._cfg.key} lost a "
+                    "compare-and-swap race — another sf2loki instance is writing "
+                    "the same state object. Two instances sharing S3 checkpoint "
+                    "state would double-ingest and clobber each other's "
+                    "checkpoints; point each instance at its own key."
+                ) from exc
+            if self._fence is not None:
+                self._fence()
+            log.warning("Recovered S3 checkpoint write after losing its acknowledgement")
+        else:
+            etag = resp.get("ETag")
+        self._cache = new_cache
+        self._etag = etag
+
+    async def _verify_write(self, intended: bytes, previous_etag: str | None) -> str | None:
+        try:
+            result = await self._read_object()
+        except Exception:  # noqa: BLE001 - no proof after any failed read; keep the 412
+            return None
+        if result is not None:
+            body, etag = result
+            if body == intended and etag and etag != previous_etag:
+                return etag
+        return None
 
     async def close(self) -> None:
         if self._client_cm is not None:
