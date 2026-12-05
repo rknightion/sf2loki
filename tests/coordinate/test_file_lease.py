@@ -95,6 +95,33 @@ def test_read_unparseable_returns_none(tmp_path: Path) -> None:
     assert coord._read() is None
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param([1, 2], id="not-a-mapping"),
+        pytest.param({"holder": 1, "expires_at": _BASE.isoformat()}, id="non-string-holder"),
+        pytest.param({"holder": "A", "expires_at": 5}, id="non-string-expiry"),
+        pytest.param({"holder": "A", "expires_at": "not-a-timestamp"}, id="invalid-expiry"),
+    ],
+)
+def test_read_rejects_invalid_lease_document(tmp_path: Path, document: object) -> None:
+    path = tmp_path / "l.lease"
+    path.write_text(json.dumps(document))
+    coord = FileLeaseCoordinator(_cfg(path), holder="A")
+    assert coord._read() is None
+
+
+def test_read_normalises_naive_expiry_to_utc(tmp_path: Path) -> None:
+    path = tmp_path / "l.lease"
+    path.write_text(json.dumps({"holder": "A", "expires_at": "2026-01-01T12:00:30"}))
+    coord = FileLeaseCoordinator(_cfg(path), holder="B")
+
+    lease = coord._read()
+    assert lease is not None
+    assert lease.expired(_BASE) is False
+    assert lease.expires_at == _BASE + timedelta(seconds=30)
+
+
 def test_read_missing_epoch_field_defaults_to_zero(tmp_path: Path) -> None:
     """Back-compat: a lease document written before ``epoch`` existed reads as 0."""
     path = tmp_path / "l.lease"
@@ -169,6 +196,40 @@ async def test_reacquisition_rechecks_the_durable_epoch(tmp_path: Path) -> None:
     assert coord.epoch == 13
 
 
+async def test_acquire_retries_takeover_after_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "l.lease"
+    clock = FakeClock()
+    stop = asyncio.Event()
+    cfg = _cfg(path)
+    incumbent = FileLeaseCoordinator(cfg, holder="A", utcnow=clock.utcnow)
+    incumbent._write(_BASE - timedelta(seconds=30), 5)  # expires at t=0
+    sleep = ScriptedSleep([lambda: clock.advance(10), None, stop.set])
+    standby = FileLeaseCoordinator(cfg, holder="B", utcnow=clock.utcnow, sleep=sleep)
+    real_write = standby._write
+    fail_next = True
+
+    def write_after_blip(now: datetime, epoch: int) -> None:
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise OSError("transient storage error")
+        real_write(now, epoch)
+
+    monkeypatch.setattr(standby, "_write", write_after_blip)
+
+    assert await standby._acquire(stop) is True
+    lease = standby._read()
+    assert lease is not None
+    assert (lease.holder, lease.epoch, lease.expires_at) == (
+        "B",
+        6,
+        _BASE + timedelta(seconds=40),
+    )
+    assert standby.epoch == lease.epoch
+
+
 async def test_acquire_returns_false_when_stop_fires_during_standby(tmp_path: Path) -> None:
     """A live foreign holder keeps us standing by; stop ends the wait, no takeover."""
     path = tmp_path / "l.lease"
@@ -212,6 +273,32 @@ async def test_verification_read_race_loser_backs_off(tmp_path: Path) -> None:
 
     assert await coord._acquire(stop) is False
     assert _read_holder(path) == "A"  # winner intact; loser backed off
+
+
+@pytest.mark.parametrize("confirmation", ["unreadable", "expired"])
+async def test_acquire_backs_off_without_a_live_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation: str
+) -> None:
+    path = tmp_path / "l.lease"
+    clock = FakeClock()
+    stop = asyncio.Event()
+
+    def unreadable() -> None:
+        raise _LeaseReadError("transient storage error")
+
+    def during_verify() -> None:
+        if confirmation == "unreadable":
+            monkeypatch.setattr(coord, "_read", unreadable)
+        else:
+            clock.advance(30)
+
+    sleep = ScriptedSleep([during_verify, stop.set])
+    coord = FileLeaseCoordinator(_cfg(path), holder="B", utcnow=clock.utcnow, sleep=sleep)
+
+    assert await coord._acquire(stop) is False
+    assert stop.is_set()  # stop fired during the retry pause, not before contesting
+    assert _read_holder(path) == "B"  # a written claim alone is not a win
+    assert coord.epoch == 0
 
 
 async def test_acquire_backs_off_on_transient_read_error_without_contesting(
@@ -523,6 +610,42 @@ async def test_hold_preserves_epoch_across_renewal(tmp_path: Path) -> None:
     lease = coord._read()
     assert lease is not None
     assert lease.epoch == 5
+
+
+async def test_hold_renews_on_next_tick_after_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "l.lease"
+    clock = FakeClock()
+    stop = asyncio.Event()
+    coord = FileLeaseCoordinator(_cfg(path), holder="B", utcnow=clock.utcnow, sleep=ScriptedSleep())
+    assert await coord._acquire(stop)
+    epoch = coord.epoch
+    real_write = coord._write
+    failed = False
+
+    def write_after_blip(now: datetime, epoch: int) -> None:
+        nonlocal failed
+        if now == _BASE + timedelta(seconds=10):
+            failed = True
+            raise OSError("transient storage error")
+        real_write(now, epoch)
+
+    sleep = ScriptedSleep([lambda: clock.advance(10), lambda: clock.advance(10), stop.set])
+    monkeypatch.setattr(coord, "_sleep", sleep)
+    monkeypatch.setattr(coord, "_write", write_after_blip)
+
+    await coord._hold(stop)
+
+    assert failed
+    assert stop.is_set()  # the failed renewal did not surrender leadership
+    lease = coord._read()
+    assert lease is not None
+    assert (lease.holder, lease.epoch, lease.expires_at) == (
+        "B",
+        epoch,
+        _BASE + timedelta(seconds=50),
+    )
 
 
 async def test_hold_surrenders_on_renewal_failure_past_ttl(tmp_path: Path) -> None:

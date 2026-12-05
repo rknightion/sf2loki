@@ -92,7 +92,7 @@ docker run --rm -v "$PWD/config.yaml:/etc/sf2loki/config.yaml:ro" \
 
 # live preflight (auth, entitlements, Loki write)
 docker run --rm -v "$PWD/config.yaml:/etc/sf2loki/config.yaml:ro" \
-  ghcr.io/rknightion/sf2loki:latest doctor --config /etc/sf2loki/config.yaml
+  ghcr.io/rknightion/sf2loki:latest --config /etc/sf2loki/config.yaml doctor
 ```
 
 The container is the right target for the always-on ingestion daemon and for the one-shot CLI
@@ -320,7 +320,7 @@ don't overlap) — it never touches the network. Once you have real credentials 
 preflight instead:
 
 ```console
-$ sf2loki doctor --config config.yaml
+$ sf2loki --config config.yaml doctor
 name                            status  detail
 config                          PASS    configuration and wiring valid
 auth                            PASS    flow=jwt_bearer instance_url=https://myorg.my.salesforce.com org_id=00D5g000000ABCDEAU

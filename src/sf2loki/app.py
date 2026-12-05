@@ -1017,10 +1017,22 @@ class App:
                 )
             from sf2loki.coordinate.k8s_lease import K8sLeaseCoordinator
 
+            epoch_floor = None
+            if cfg.state.store == "file":
+                epoch_floor = getattr(state, "persisted_epoch", None)
+                if epoch_floor is None:
+                    raise ConfigError(
+                        "k8s_lease with state.store=file needs a durable epoch reader"
+                    )
+                log.warning(
+                    "k8s_lease with state.store=file requires the same checkpoint file on "
+                    "shared storage and a pre-provisioned Lease for all replicas"
+                )
             # Holder defaults to the pod name ($HOSTNAME) inside the coordinator.
-            k8s_lease = K8sLeaseCoordinator(cfg.coordinate.k8s_lease)
+            k8s_lease = K8sLeaseCoordinator(cfg.coordinate.k8s_lease, epoch_floor=epoch_floor)
             coordinator = k8s_lease
             fence = k8s_lease.check_fence
+            epoch_source = lambda: k8s_lease.epoch  # noqa: E731
         else:
             coordinator = NoopCoordinator()
         set_fence = getattr(state, "set_fence", None)

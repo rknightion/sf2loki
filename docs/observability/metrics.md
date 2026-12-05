@@ -50,6 +50,26 @@ reference.
 
 Gauges are queried by their bare name (no suffix) in both cases.
 
+## Querying the build version
+
+The connector keeps `service.version` on the OTLP resource. In Prometheus
+translation, `service.name` and `service.instance.id` identify the `job` and
+`instance`; other resource attributes can be carried on `target_info`. A receiver
+that promotes `service.version` as `service_version` on ordinary series creates
+a new series on upgrade. Configure that promotion at the receiver rather than
+removing the OTLP resource attribute.
+
+Use `sf2loki_build_info` for a panel that needs the version. If each `(job, instance)`
+has one active build-info series, join it without changing the rate:
+
+```promql
+rate(sf2loki_loki_push_total[5m])
+  * on (job, instance) group_left (version) sf2loki_build_info
+```
+
+Scope the join to one active build per instance if old and new versions overlap.
+See the [OpenTelemetry Prometheus conventions](https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/).
+
 ## Instruments
 
 The connector's gauges keep exporting the last written value at each collection.

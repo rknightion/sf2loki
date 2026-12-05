@@ -1139,6 +1139,76 @@ async def test_big_object_ratchets_upper_bound_across_pages(
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_big_object_transient_desc_error_is_isolated_and_retried(tmp_path: Path) -> None:
+    """A 503 after a full DESC page cannot ship a partial sweep or block a sibling."""
+    from contextlib import aclosing
+
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    floor = "2026-06-30T09:00:00.000Z"
+    await store.commit(key, floor)
+    base = datetime(2026, 6, 30, 10, 0, tzinfo=UTC)
+    newest_first = [
+        _big_object_row(f"r{i}", (base + timedelta(seconds=i)).isoformat())
+        for i in range(200, 0, -1)
+    ]
+    older = _big_object_row("older", base.isoformat())
+    sibling = {"Id": "sibling", "EventDate": base.isoformat()}
+    full_page = {"records": newest_first, "done": True}
+    big_object_responses = iter(
+        [
+            httpx.Response(200, json=full_page),
+            httpx.Response(503),
+            httpx.Response(200, json=full_page),
+            httpx.Response(200, json={"records": [older], "done": True}),
+        ]
+    )
+
+    def query_page(request: httpx.Request) -> httpx.Response:
+        query = request.url.params["q"]
+        if "FROM LoginHistory " in query:
+            return httpx.Response(200, json={"records": [sibling], "done": True})
+        assert "FROM LoginEvent " in query and "ORDER BY EventDate DESC" in query
+        assert f"EventDate >= {floor}" in query
+        response = next(big_object_responses, None)
+        assert response is not None, "unexpected Big Object poll after recovery"
+        return response
+
+    respx.get(_query_url()).mock(side_effect=query_page)
+    cfg = make_big_object_cfg()
+    cfg.objects.extend(make_elo_cfg(name="LoginHistory").objects)
+    metrics = Metrics()
+    labels = {"source": "eventlog_objects", "object": "LoginEvent"}
+    stop = asyncio.Event()
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client, metrics=metrics)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], metrics=metrics)
+        async with aclosing(source.events(store, stop)) as events:
+            first = await anext(events)
+            assert json.loads(first.line) == sibling
+            assert await store.load(key) == floor
+            assert metrics.registry.get_sample_value("sf2loki_soql_poll_errors_total", labels) == 1
+
+            expected = [older, *reversed(newest_first)]
+            recovered = [await anext(events) for _ in expected]
+            assert [json.loads(e.line) for e in recovered] == expected
+            assert await store.load(key) == floor
+            checkpoint = recovered[-1].checkpoint
+            assert checkpoint.key == key
+            await store.commit(checkpoint.key, checkpoint.value)  # Simulate the push ack.
+            saved = await store.load(key)
+            assert saved is not None
+            assert json.loads(saved)["last_ts"] == newest_first[0]["EventDate"]
+            stop.set()
+            assert await anext(events, None) is None
+
+    assert metrics.registry.get_sample_value("sf2loki_soql_poll_errors_total", labels) == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_big_object_undrained_tie_does_not_emit_newer_records(tmp_path: Path) -> None:
     """If the tie query ignores the key range, neither newer rows nor ties may ship."""
     from sf2loki.salesforce.soql_client import SoqlClient
@@ -1481,7 +1551,9 @@ async def test_asc_more_than_page_limit_ties_drains_completely(
     assert "r249" in final["ids"]
 
 
-def _mock_big_object_query(records: list[dict[str, str]]) -> list[str]:
+def _mock_big_object_query(
+    records: list[dict[str, str]], *, omit_in_ranges: str | None = None
+) -> list[str]:
     """Serve timestamp-sorted rows under the actual SOQL window and key bounds."""
     range_queries: list[str] = []
     rows = [(to_soql_datetime_literal(row["EventDate"]), row) for row in records]
@@ -1506,6 +1578,7 @@ def _mock_big_object_query(records: list[dict[str, str]]) -> list[str]:
                 r
                 for row_ts, r in rows
                 if row_ts == ts
+                and r["EventIdentifier"] != omit_in_ranges
                 and (lo is None or lo <= r["EventIdentifier"])
                 and (hi is None or r["EventIdentifier"] <= hi)
             ]
@@ -1631,6 +1704,39 @@ async def test_big_object_more_than_page_limit_ties_drains_completely(
     assert emitted[0] == "older"
     assert emitted[-1] == "newer"
     assert sorted(emitted[1:-1]) == ids
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_big_object_bounded_ranges_omit_observed_key(tmp_path: Path) -> None:
+    """Short, in-range pages still cannot prove a tie is drained if a known row is missing."""
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    store = FileCheckpointStore(tmp_path / "state.json")
+    key = "eventlog_objects:LoginEvent"
+    floor = "2026-06-30T09:00:00Z"
+    await store.commit(key, floor)
+    tie_ts = "2026-06-30T10:00:00Z"
+    ties = [_big_object_row(f"tie{i:03d}", tie_ts) for i in range(200)]
+    newer = _big_object_row("newer", "2026-06-30T11:00:00Z")
+    # The last tie is visible in the full tie page, but not in its bounded ranges.
+    ranges = _mock_big_object_query([newer, *ties], omit_in_ranges=ties[-1]["EventIdentifier"])
+    metrics = Metrics()
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client, metrics=metrics)
+        source = EventLogObjectsSource(
+            make_big_object_cfg(), soql, sm_fields=[], metrics=metrics, poll_once=True
+        )
+        assert [e async for e in source.events(store, asyncio.Event())] == []
+
+    assert ranges
+    assert await store.load(key) == floor
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_soql_poll_errors_total", {"source": "eventlog_objects", "object": "LoginEvent"}
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio

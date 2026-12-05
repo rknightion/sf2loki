@@ -38,6 +38,14 @@ class FakeClientError(Exception):
         super().__init__(f"{operation} failed: {code}")
 
 
+class EndpointConnectionError(Exception):
+    """Matches the locked SDK's non-OSError connection exception shape."""
+
+
+class ConnectionClosedError(Exception):
+    """Matches the locked SDK's non-OSError disconnect exception shape."""
+
+
 class ResponseStreamingError(Exception):
     """Matches the SDK's non-OSError streaming exception shape."""
 
@@ -444,8 +452,17 @@ async def test_reset_before_any_load_is_a_noop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_commit_survives_two_transient_errors_then_succeeds(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("failure", "failures"),
+    [
+        pytest.param(FakeClientError("SlowDown", 503), 2, id="slow-down"),
+        pytest.param(FakeClientError("500", 500), 1, id="plain-5xx"),
+        pytest.param(ConnectionResetError(), 1, id="connection-reset"),
+        pytest.param(ConnectionClosedError(), 1, id="sdk-disconnect"),
+    ],
+)
+async def test_commit_retries_transient_errors(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, failures: int
 ) -> None:
     monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
@@ -453,21 +470,22 @@ async def test_commit_survives_two_transient_errors_then_succeeds(
     backend = FakeS3Backend()
     store, _, _ = make_store(backend)
 
-    calls = {"n": 0}
+    calls = 0
     original_put = backend.put_object
 
     async def flaky_put(**kwargs: Any) -> dict[str, Any]:
-        calls["n"] += 1
-        if calls["n"] <= 2:
-            raise FakeClientError("SlowDown", 503, "PutObject")
-        result: dict[str, Any] = await original_put(**kwargs)
-        return result
+        nonlocal calls
+        calls += 1
+        if calls <= failures:
+            raise failure
+        return await original_put(**kwargs)
 
     monkeypatch.setattr(backend, "put_object", flaky_put)
 
     await store.commit("k1", "v1")
-    assert await store.load("k1") == "v1"
-    assert calls["n"] == 3
+    fresh, _, _ = make_store(backend)
+    assert await fresh.load("k1") == "v1"
+    assert calls == failures + 1
 
 
 @pytest.mark.asyncio
@@ -568,8 +586,16 @@ async def test_retry_checks_fence_before_sending_another_put(
 
 
 @pytest.mark.asyncio
-async def test_load_survives_transient_error_then_succeeds(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(FakeClientError("InternalError", 500), id="internal-error"),
+        pytest.param(ConnectionResetError(), id="connection-reset"),
+        pytest.param(EndpointConnectionError(), id="sdk-connect"),
+    ],
+)
+async def test_load_retries_transient_errors(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
     monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 3)
     monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
@@ -579,19 +605,20 @@ async def test_load_survives_transient_error_then_succeeds(
     await seed.commit("k1", "v1")
 
     store, _, _ = make_store(backend)
-    calls = {"n": 0}
+    calls = 0
     original_get = backend.get_object
 
     async def flaky_get(**kwargs: Any) -> dict[str, Any]:
-        calls["n"] += 1
-        if calls["n"] <= 1:
-            raise FakeClientError("InternalError", 500, "GetObject")
-        result: dict[str, Any] = await original_get(**kwargs)
-        return result
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise failure
+        return await original_get(**kwargs)
 
     monkeypatch.setattr(backend, "get_object", flaky_get)
 
     assert await store.load("k1") == "v1"
+    assert calls == 2
 
 
 @pytest.mark.asyncio
@@ -660,6 +687,36 @@ async def test_load_surfaces_stream_error_after_retry_budget(
     assert exc_info.value is failure
     assert backend.get_object_calls == 2
     assert all(body.closed for body in backend.bodies)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(FakeClientError("AccessDenied", 403), id="forbidden"),
+        pytest.param(asyncio.CancelledError(), id="cancelled"),
+    ],
+)
+async def test_commit_does_not_retry_forbidden_or_cancelled_write(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    store, backend, _ = make_store()
+    calls = 0
+
+    async def fail_put(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    monkeypatch.setattr(backend, "put_object", fail_put)
+
+    with pytest.raises(type(failure)) as exc_info:
+        await store.commit("k1", "v1")
+    assert exc_info.value is failure
+    assert calls == 1
 
 
 @pytest.mark.asyncio

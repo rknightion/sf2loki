@@ -9,15 +9,32 @@ helpers, same acquire/hold/run coverage, but the lease lives in an in-memory
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+import json
+import sys
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
+import httpx
 import pytest
 
-from sf2loki.config import K8sLeaseConfig
+from sf2loki import app as app_module
+from sf2loki.app import App
+from sf2loki.config import Config, K8sLeaseConfig
 from sf2loki.coordinate.base import StateFenceError
-from sf2loki.coordinate.k8s_lease import K8sLeaseCoordinator, _Lease, _LeaseBody
+from sf2loki.coordinate.k8s_lease import (
+    K8sLeaseCoordinator,
+    K8sLeaseEpochError,
+    _Lease,
+    _LeaseBody,
+    _RealLeaseAdapter,
+)
+from sf2loki.model import CheckpointToken, LogEntry
+from sf2loki.state.base import CheckpointStore
+from sf2loki.state.file_store import FileCheckpointStore
 
 _BASE = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -96,13 +113,20 @@ class FakeLeaseAdapter:
         self._lease: _Lease | None = None
         self._version = 0
 
-    def seed(self, holder: str, renew_time: datetime | None, duration: float | None) -> None:
+    def seed(
+        self,
+        holder: str,
+        renew_time: datetime | None,
+        duration: float | None,
+        transitions: int | None = None,
+    ) -> None:
         self._version += 1
         self._lease = _Lease(
             holder=holder,
             renew_time=renew_time,
             duration=duration,
             resource_version=str(self._version),
+            transitions=transitions,
         )
 
     async def read_lease(self) -> _Lease | None:
@@ -119,6 +143,7 @@ class FakeLeaseAdapter:
             renew_time=body.renew_time,
             duration=body.duration,
             resource_version=str(self._version),
+            transitions=body.transitions,
         )
         return self._lease
 
@@ -132,6 +157,7 @@ class FakeLeaseAdapter:
             renew_time=body.renew_time,
             duration=body.duration,
             resource_version=str(self._version),
+            transitions=body.transitions,
         )
         return self._lease
 
@@ -198,6 +224,23 @@ async def test_read_absent_returns_none() -> None:
     assert await coord._read() is None
 
 
+async def test_failed_read_is_not_a_confirmed_missing_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = FakeLeaseAdapter()
+    stop = asyncio.Event()
+    coord = _coord(adapter, sleep=ScriptedSleep([stop.set]))
+    read = adapter.read_lease
+
+    async def unreachable() -> _Lease | None:
+        raise FakeApiException(status=500)
+
+    monkeypatch.setattr(adapter, "read_lease", unreachable)
+    assert await coord._acquire(stop) is None
+    with pytest.raises(FakeApiException, match="404"):
+        await read()
+
+
 async def test_read_existing_lease() -> None:
     adapter = FakeLeaseAdapter()
     adapter.seed("A", _BASE, 30)
@@ -206,6 +249,34 @@ async def test_read_existing_lease() -> None:
     assert lease is not None
     assert lease.holder == "A"
     assert lease.resource_version == "1"
+
+
+async def test_read_error_is_treated_as_absent_without_clobbering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = FakeLeaseAdapter()
+    adapter.seed("A", _BASE, 30)
+    read = adapter.read_lease
+    before = await read()
+    assert before is not None and before.holder == "A"
+    stop = asyncio.Event()
+    coord = _coord(adapter, sleep=ScriptedSleep([None, stop.set]))
+    reads = 0
+
+    async def read_after_blip() -> _Lease | None:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise FakeApiException(status=500)
+        return await read()
+
+    monkeypatch.setattr(adapter, "read_lease", read_after_blip)
+
+    assert await coord._acquire(stop) is None
+    assert stop.is_set()
+    assert reads >= 2, "the standby must recover from the read error"
+    # Pin the safety outcome, not the implementation's absent-lease sentinel.
+    assert await read() == before
 
 
 # --------------------------------------------------------------------------
@@ -239,10 +310,12 @@ class _FakeV1Spec:
         holder_identity: str | None = None,
         renew_time: datetime | None = None,
         lease_duration_seconds: int | None = None,
+        lease_transitions: int | None = None,
     ) -> None:
         self.holder_identity = holder_identity
         self.renew_time = renew_time
         self.lease_duration_seconds = lease_duration_seconds
+        self.lease_transitions = lease_transitions
 
 
 class _FakeV1Lease:
@@ -256,8 +329,6 @@ def test_from_v1_lease_tolerates_all_null_optional_fields() -> None:
     ``kubectl create``d Lease, or one written by another controller) must not
     crash the adapter -- it parses into an immediately-claimable, unheld
     ``_Lease``."""
-    from sf2loki.coordinate.k8s_lease import _RealLeaseAdapter
-
     v1_lease = _FakeV1Lease(_FakeV1Spec(), resource_version="7")
 
     lease = _RealLeaseAdapter._from_v1_lease(v1_lease)
@@ -265,6 +336,7 @@ def test_from_v1_lease_tolerates_all_null_optional_fields() -> None:
     assert lease.holder == ""
     assert lease.renew_time is None
     assert lease.duration is None
+    assert lease.transitions is None
     assert lease.resource_version == "7"
     assert lease.is_stale(0.0) is True
 
@@ -301,6 +373,34 @@ def test_from_v1_lease_tolerates_null_renew_time_only() -> None:
     assert lease.is_stale(0.0) is True
 
 
+async def test_adapter_round_trips_transitions_with_resource_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sdk = ModuleType("kubernetes_asyncio")
+    sdk.client = SimpleNamespace(
+        V1Lease=SimpleNamespace, V1ObjectMeta=SimpleNamespace, V1LeaseSpec=SimpleNamespace
+    )
+    monkeypatch.setitem(sys.modules, "kubernetes_asyncio", sdk)
+
+    class Api:
+        async def create_namespaced_lease(self, namespace: str, body: SimpleNamespace):
+            body.metadata.resource_version = "11"
+            return body
+
+        async def replace_namespaced_lease(self, name: str, namespace: str, body: SimpleNamespace):
+            assert body.metadata.resource_version == "11"
+            body.metadata.resource_version = "12"
+            return body
+
+    adapter = _RealLeaseAdapter(Api(), _cfg())
+    created = await adapter.create_lease(_LeaseBody("A", _BASE, 30, None, transitions=1))
+    taken = await adapter.replace_lease(
+        _LeaseBody("B", _BASE, 30, created.resource_version, transitions=2)
+    )
+    assert (created.transitions, taken.transitions) == (1, 2)
+    assert (created.resource_version, taken.resource_version) == ("11", "12")
+
+
 async def test_acquire_takes_over_lease_with_null_renew_time_and_duration() -> None:
     """A pre-existing Lease with a null renewTime/duration is treated as
     expired/claimable -- not a crash, and not a doomed ``create_lease`` call
@@ -316,6 +416,7 @@ async def test_acquire_takes_over_lease_with_null_renew_time_and_duration() -> N
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "B"
+    assert lease.transitions == coord.epoch == 1
 
 
 # --------------------------------------------------------------------------
@@ -330,7 +431,7 @@ async def test_takeover_after_expiry() -> None:
     pattern adopted for #51: the leader's/observer's wall clock is never
     trusted for expiry)."""
     adapter = FakeLeaseAdapter()
-    adapter.seed("A", _BASE, 30)  # renewTime already looks stale by wall clock
+    adapter.seed("A", _BASE, 30, transitions=3)  # renewTime already looks stale by wall clock
 
     clock = FakeClock(_BASE + timedelta(seconds=40))  # observer's wall clock: also past expiry
     mono = FakeMonotonic()
@@ -347,6 +448,7 @@ async def test_takeover_after_expiry() -> None:
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "B"
+    assert lease.transitions == coord.epoch == 4
 
 
 async def test_wall_clock_skew_does_not_trigger_premature_takeover() -> None:
@@ -412,6 +514,7 @@ async def test_acquire_absent_lease() -> None:
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "B"
+    assert lease.transitions == coord.epoch == 1
 
 
 async def test_acquire_returns_false_when_stop_fires_during_standby() -> None:
@@ -430,7 +533,65 @@ async def test_acquire_returns_false_when_stop_fires_during_standby() -> None:
     assert lease.holder == "A"  # never contested a live lease
 
 
-async def test_lost_create_race_backs_off() -> None:
+async def _assert_acquire_recovers_from_write_error(
+    monkeypatch: pytest.MonkeyPatch, *, takeover: bool, stop_on_backoff: bool
+) -> None:
+    adapter = FakeLeaseAdapter()
+    clock = FakeClock()
+    mono = FakeMonotonic()
+    stop = asyncio.Event()
+    operation = "replace_lease" if takeover else "create_lease"
+    actions: list[Callable[[], None] | None] = []
+    if takeover:
+        adapter.seed("A", clock.now, 30)
+        actions.append(lambda: mono.advance(30))
+    before = await adapter.read_lease() if takeover else None
+    write = adapter.replace_lease if takeover else adapter.create_lease
+    attempts: list[_LeaseBody] = []
+
+    async def write_after_blip(body: _LeaseBody) -> _Lease:
+        attempts.append(body)
+        if len(attempts) == 1:
+            raise FakeApiException(status=500)
+        return await write(body)
+
+    actions.extend([stop.set if stop_on_backoff else lambda: clock.advance(10), stop.set])
+    coord = _coord(adapter, utcnow=clock.utcnow, sleep=ScriptedSleep(actions), monotonic=mono)
+    monkeypatch.setattr(adapter, operation, write_after_blip)
+
+    acquired = await coord._acquire(stop)
+
+    expected_version = before.resource_version if before else None
+    assert [body.resource_version for body in attempts] == [expected_version] * (
+        1 if stop_on_backoff else 2
+    )
+    if stop_on_backoff:
+        assert stop.is_set()
+        assert acquired is None
+        if takeover:
+            assert await adapter.read_lease() == before
+        else:
+            with pytest.raises(FakeApiException) as exc:
+                await adapter.read_lease()
+            assert exc.value.status == 404
+    else:
+        assert acquired is not None
+        assert acquired == await adapter.read_lease()
+        assert acquired.holder == coord.holder
+        assert acquired.renew_time == _BASE + timedelta(seconds=10)
+
+
+@pytest.mark.parametrize("stop_on_backoff", [False, True], ids=["retry", "stop"])
+async def test_acquire_retries_on_non_conflict_create_error(
+    monkeypatch: pytest.MonkeyPatch, stop_on_backoff: bool
+) -> None:
+    await _assert_acquire_recovers_from_write_error(
+        monkeypatch, takeover=False, stop_on_backoff=stop_on_backoff
+    )
+
+
+@pytest.mark.parametrize("stop_on_backoff", [False, True], ids=["retry", "stop"])
+async def test_lost_create_race_backs_off(stop_on_backoff: bool) -> None:
     """Two standbys race to create an absent lease; the loser gets 409 and retries
     without ever declaring leadership."""
     adapter = FakeLeaseAdapter()
@@ -441,7 +602,7 @@ async def test_lost_create_race_backs_off() -> None:
         adapter.seed("A", clock.now, 30)
 
     # sleep #0 = back-off after losing the create race; sleep #1 = stop.
-    sleep = ScriptedSleep([None, stop.set])
+    sleep = ScriptedSleep([stop.set] if stop_on_backoff else [None, stop.set])
     coord = _coord(adapter, holder="B", utcnow=clock.utcnow, sleep=sleep)
 
     # Simulate the competitor landing its create just before ours, by seeding
@@ -454,18 +615,29 @@ async def test_lost_create_race_backs_off() -> None:
         call_count += 1
         if call_count == 1:
             competitor_creates()
-            raise FakeApiException(status=409)
         return await orig_create(body)
 
     adapter.create_lease = create_with_race  # type: ignore[method-assign]
 
     assert await coord._acquire(stop) is None
+    assert stop.is_set()
+    assert sleep.calls == (1 if stop_on_backoff else 2)
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "A"
 
 
-async def test_lost_replace_race_backs_off() -> None:
+@pytest.mark.parametrize("stop_on_backoff", [False, True], ids=["retry", "stop"])
+async def test_acquire_retries_on_non_conflict_replace_error(
+    monkeypatch: pytest.MonkeyPatch, stop_on_backoff: bool
+) -> None:
+    await _assert_acquire_recovers_from_write_error(
+        monkeypatch, takeover=True, stop_on_backoff=stop_on_backoff
+    )
+
+
+@pytest.mark.parametrize("stop_on_backoff", [False, True], ids=["retry", "stop"])
+async def test_lost_replace_race_backs_off(stop_on_backoff: bool) -> None:
     """409 on replacing a lease we've observed as stale (via our own
     monotonic clock, see #51) means we lost the CAS."""
     adapter = FakeLeaseAdapter()
@@ -485,7 +657,6 @@ async def test_lost_replace_race_backs_off() -> None:
             # Someone else replaced it first, bumping the resource_version
             # and holder out from under our stale-read body.
             adapter.seed("C", clock.now, 30)
-            raise FakeApiException(status=409)
         return await orig_replace(body)
 
     adapter.replace_lease = replace_with_race  # type: ignore[method-assign]
@@ -496,10 +667,16 @@ async def test_lost_replace_race_backs_off() -> None:
     # sleep #0 = standby wait before our observation window elapses;
     # sleep #1 = back-off after losing the replace race;
     # sleep #2 = C's freshly-renewed lease resets our window -> stop.
-    sleep = ScriptedSleep([advance_past_duration, None, stop.set])
+    sleep = ScriptedSleep(
+        [advance_past_duration, stop.set]
+        if stop_on_backoff
+        else [advance_past_duration, None, stop.set]
+    )
     coord = _coord(adapter, holder="B", utcnow=clock.utcnow, sleep=sleep, monotonic=mono)
 
     assert await coord._acquire(stop) is None
+    assert stop.is_set()
+    assert sleep.calls == (2 if stop_on_backoff else 3)
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "C"
@@ -518,16 +695,18 @@ async def test_hold_renews_until_stop() -> None:
     assert acquired is not None
 
     stop = asyncio.Event()
-    coord._sleep = ScriptedSleep([None, stop.set])  # type: ignore[assignment]
+    coord._sleep = ScriptedSleep([None, None, stop.set])  # type: ignore[assignment]
 
     await coord._hold(stop, acquired)
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "B"  # still ours; stop ended the loop, not a loss
+    assert lease.resource_version == "3"  # create plus two renews reached the fake API
+    assert lease.transitions == coord.epoch == 1
 
 
-async def test_hold_surrenders_when_taken_over() -> None:
-    """A 409 on renew (taken over) surrenders leadership."""
+async def test_hold_surrenders_when_reread_shows_foreign_holder() -> None:
+    """Surrender when the pre-renew read sees a different holder."""
     adapter = FakeLeaseAdapter()
     clock = FakeClock()
     coord = _coord(adapter, holder="B", utcnow=clock.utcnow, sleep=ScriptedSleep())
@@ -537,13 +716,87 @@ async def test_hold_surrenders_when_taken_over() -> None:
     def foreign_takes_over() -> None:
         adapter.seed("A", clock.now, 30)
 
-    coord._sleep = ScriptedSleep([foreign_takes_over])  # type: ignore[assignment]
     stop = asyncio.Event()
+    coord._sleep = ScriptedSleep([foreign_takes_over, stop.set])  # type: ignore[assignment]
 
-    await coord._hold(stop, acquired)  # returns => leadership lost
+    await coord._hold(stop, acquired)
+    assert not stop.is_set(), "a foreign holder must cause surrender before another wait"
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "A"
+
+
+async def test_hold_surrenders_on_renewal_cas_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = FakeLeaseAdapter()
+    clock = FakeClock()
+    stop = asyncio.Event()
+    coord = _coord(adapter, utcnow=clock.utcnow, sleep=ScriptedSleep([None, stop.set]))
+    replace = adapter.replace_lease
+    attempts: list[_LeaseBody] = []
+    transitions: list[str] = []
+
+    async def replace_after_competitor(body: _LeaseBody) -> _Lease:
+        current = await adapter.read_lease()
+        assert current is not None
+        assert current.holder == coord.holder == body.holder
+        assert body.resource_version == current.resource_version
+        attempts.append(body)
+        # The write between our read and replace makes the fake API reject the CAS.
+        adapter.seed("A", clock.now, 30)
+        return await replace(body)
+
+    async def on_acquire() -> None:
+        coord.check_fence()
+        transitions.append("acquire")
+
+    async def on_lose() -> None:
+        assert not stop.is_set(), "renewal conflict must demote before another wait"
+        assert not coord.is_leader
+        with pytest.raises(StateFenceError):
+            coord.check_fence()
+        transitions.append("lose")
+
+    monkeypatch.setattr(adapter, "replace_lease", replace_after_competitor)
+    await coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
+
+    assert len(attempts) == 1
+    assert transitions == ["acquire", "lose"]
+    lease = await adapter.read_lease()
+    assert lease is not None and lease.holder == "A"
+
+
+async def test_hold_tolerates_transient_error_below_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = FakeLeaseAdapter()
+    clock = FakeClock()
+    stop = asyncio.Event()
+    sleep = ScriptedSleep([lambda: clock.advance(5), lambda: clock.advance(5), stop.set])
+    coord = _coord(adapter, utcnow=clock.utcnow, sleep=sleep)
+    replace = adapter.replace_lease
+    attempts = 0
+
+    async def replace_after_blip(body: _LeaseBody) -> _Lease:
+        nonlocal attempts
+        attempts += 1
+        coord.check_fence()  # Both attempts must be made with leadership.
+        if attempts == 1:
+            raise FakeApiException(status=500)
+        return await replace(body)
+
+    async def on_acquire() -> None:
+        coord.check_fence()
+
+    async def on_lose() -> None:
+        assert stop.is_set(), "a single transient renewal failure must not demote"
+
+    monkeypatch.setattr(adapter, "replace_lease", replace_after_blip)
+    await coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
+
+    assert attempts == 2
+    lease = await adapter.read_lease()
+    assert lease is not None and lease.holder == coord.holder
+    assert lease.renew_time == _BASE + timedelta(seconds=10)
 
 
 async def test_hold_tolerates_transient_api_error_then_surrenders_past_duration() -> None:
@@ -589,6 +842,23 @@ async def test_hold_surrenders_immediately_when_lease_deleted() -> None:
     stop = asyncio.Event()
 
     await coord._hold(stop, acquired)  # returns promptly => surrendered on the 404
+
+
+async def test_hold_does_not_adopt_a_replaced_lease_with_the_same_identity() -> None:
+    adapter = FakeLeaseAdapter()
+    stop = asyncio.Event()
+    coord = _coord(
+        adapter,
+        sleep=ScriptedSleep([lambda: adapter.seed("B", _BASE, 30, transitions=1), stop.set]),
+    )
+    acquired = await coord._acquire(stop)
+    assert acquired is not None
+
+    await coord._hold(stop, acquired)
+    lease = await adapter.read_lease()
+    assert lease is not None
+    assert lease.resource_version == "2"  # replacement was not renewed by the old holder
+    assert not stop.is_set()  # surrendered, rather than the next wait ending the run
 
 
 async def test_hold_returns_when_stop_fires() -> None:
@@ -657,6 +927,28 @@ async def test_run_pairs_acquire_and_lose() -> None:
     assert coord.is_leader is False
 
 
+async def test_run_rejects_unconfirmed_claim_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = FakeLeaseAdapter()
+    create = adapter.create_lease
+
+    async def create_without_transitions(body: _LeaseBody) -> _Lease:
+        acquired = await create(body)
+        return replace(acquired, transitions=None)
+
+    monkeypatch.setattr(adapter, "create_lease", create_without_transitions)
+    coord = _coord(adapter)
+
+    async def unexpected_callback() -> None:
+        pytest.fail("the write response did not confirm leadership")
+
+    with pytest.raises(K8sLeaseEpochError, match="did not confirm holder and epoch 1"):
+        await coord.run(
+            on_acquire=unexpected_callback, on_lose=unexpected_callback, stop=asyncio.Event()
+        )
+    assert not coord.is_leader
+    assert coord.epoch == 0
+
+
 async def test_run_enters_and_exits_api_factory() -> None:
     """The injected factory's CM must be entered on start and exited when run
     returns, so the aiohttp session backing the real adapter can't leak."""
@@ -686,6 +978,170 @@ async def test_run_enters_and_exits_api_factory() -> None:
     await coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
     assert factory.entered
     assert factory.exited
+
+
+class _OneEventSource:
+    name = "test"
+
+    async def events(self, state: CheckpointStore, stop: asyncio.Event) -> AsyncIterator[LogEntry]:
+        yield LogEntry(
+            timestamp=_BASE,
+            labels={},
+            line="test event",
+            structured_metadata={},
+            checkpoint=CheckpointToken(key="cursor", value="latest"),
+        )
+
+
+class _FakeTokens:
+    async def token(self) -> object:
+        return object()
+
+    async def org_id(self) -> str:
+        return ""
+
+
+def _build_k8s_app(
+    state_path: Path, monkeypatch: pytest.MonkeyPatch, adapter: FakeLeaseAdapter
+) -> App:
+    cfg = Config(
+        salesforce={"client_id": "cid", "username": "svc@example.invalid", "private_key": "DUMMY"},
+        sink={"loki": {"url": "http://loki.invalid/loki/api/v1/push"}},
+        service={"health_addr": "127.0.0.1:0"},
+        state={"store": "file", "file": {"path": state_path}},
+        coordinate={"type": "k8s_lease", "k8s_lease": {"identity": "B"}},
+        sources={
+            "pubsub": {"enabled": False},
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": False},
+        },
+    )
+    find_spec = app_module.importlib.util.find_spec
+    monkeypatch.setattr(
+        app_module.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "kubernetes_asyncio" else find_spec(name),
+    )
+    monkeypatch.setattr(
+        K8sLeaseCoordinator, "_default_api_factory", lambda self: RecordingApiFactory(adapter)()
+    )
+    appn = App.build(cfg)
+    appn._tokens = _FakeTokens()  # type: ignore[assignment]
+    appn._pipeline._sources = [_OneEventSource()]
+    return appn
+
+
+@pytest.mark.parametrize("previous_epoch", [None, 7], ids=["bootstrap", "resume"])
+async def test_k8s_app_persists_verified_epoch_only_after_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous_epoch: int | None
+) -> None:
+    state_path = tmp_path / "checkpoints.json"
+    original = {"cursor": "previous", "untouched": "keep"}
+    if previous_epoch is not None:
+        original["__fence_epoch__"] = str(previous_epoch)
+    state_path.write_text(json.dumps(original))
+    adapter = FakeLeaseAdapter()
+    adapter.seed("", None, None, transitions=previous_epoch)
+    appn = _build_k8s_app(state_path, monkeypatch, adapter)
+    store = appn._pipeline._state
+    with pytest.raises(StateFenceError):
+        await store.commit("cursor", "not leader")
+
+    def push(_request: httpx.Request) -> httpx.Response:
+        assert json.loads(state_path.read_text()) == original
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(push)) as client:
+        appn._pipeline._sink._client = client  # type: ignore[attr-defined]
+        await asyncio.wait_for(appn.run(), timeout=5)
+
+    assert json.loads(state_path.read_text()) == {
+        "__fence_epoch__": str((previous_epoch or 0) + 1),
+        "cursor": "latest",
+        "untouched": "keep",
+    }
+
+
+@pytest.mark.parametrize(
+    ("lease", "state_contents", "reason"),
+    [
+        ("missing", '{"__fence_epoch__": "7"}', "Lease is missing"),
+        ("missing", "{}", "Lease is missing"),
+        ("no-transitions", '{"__fence_epoch__": "7"}', "below the known epoch 7"),
+        ("present", None, "cannot verify checkpoint epoch"),
+        ("present", '{"__fence_epoch__": "bad"}', "cannot verify checkpoint epoch"),
+    ],
+    ids=["deleted", "ambiguous-bootstrap", "reset", "unreadable", "invalid-epoch"],
+)
+async def test_k8s_app_refuses_unverified_epoch_before_claim_or_push(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lease: str,
+    state_contents: str | None,
+    reason: str,
+) -> None:
+    state_path = tmp_path / "checkpoints.json"
+    if state_contents is None:
+        state_path.mkdir()  # actual read failure, not a mocked epoch hook
+    else:
+        state_path.write_text(state_contents)
+    adapter = FakeLeaseAdapter()
+    if lease != "missing":
+        adapter.seed("", None, None, transitions=7 if lease == "present" else None)
+    appn = _build_k8s_app(state_path, monkeypatch, adapter)
+    pushes: list[httpx.Request] = []
+
+    def push(request: httpx.Request) -> httpx.Response:
+        pushes.append(request)
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(push)) as client:
+        appn._pipeline._sink._client = client  # type: ignore[attr-defined]
+        try:
+            with pytest.raises(K8sLeaseEpochError, match=reason):
+                await asyncio.wait_for(appn.run(), timeout=5)
+        finally:
+            assert pushes == [], "attempted a Loki push without a verified fence epoch"
+    if lease == "missing":
+        with pytest.raises(FakeApiException, match="404"):
+            await adapter.read_lease()
+    else:
+        current = await adapter.read_lease()
+        assert current is not None
+        assert current.resource_version == "1"  # no claim was written
+
+
+async def test_newer_k8s_epoch_fences_checkpoint_while_old_holder_still_leads(
+    tmp_path: Path,
+) -> None:
+    adapter = FakeLeaseAdapter()
+    old = _coord(adapter, holder="A")
+    mono = FakeMonotonic()
+    new = _coord(
+        adapter, holder="B", monotonic=mono, sleep=ScriptedSleep([lambda: mono.advance(30)])
+    )
+    state_path = tmp_path / "checkpoints.json"
+    old_store = FileCheckpointStore(state_path, exclusive_lock=False)
+    old_store.set_fence(old.check_fence)
+    old_store.set_epoch(lambda: old.epoch)
+    new_store = FileCheckpointStore(state_path, exclusive_lock=False)
+    new_store.set_epoch(lambda: new.epoch)
+    stop = asyncio.Event()
+
+    async def old_acquired() -> None:
+        await old_store.commit("cursor", "previous")
+        assert await new._acquire(stop) is not None
+        await new_store.commit("cursor", "latest")
+        old.check_fence()  # the old holder does not know that it has lost
+        with pytest.raises(StateFenceError, match="epoch"):
+            await old_store.commit("cursor", "stale")
+        stop.set()
+
+    async def old_lost() -> None:
+        pass
+
+    await asyncio.wait_for(old.run(on_acquire=old_acquired, on_lose=old_lost, stop=stop), timeout=5)
+    assert json.loads(state_path.read_text()) == {"__fence_epoch__": "2", "cursor": "latest"}
 
 
 # --------------------------------------------------------------------------

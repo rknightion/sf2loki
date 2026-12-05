@@ -25,7 +25,7 @@ docker run --rm -v "$PWD/config.yaml:/etc/sf2loki/config.yaml:ro" \
 
 # live preflight (auth, entitlements, Loki write)
 docker run --rm -v "$PWD/config.yaml:/etc/sf2loki/config.yaml:ro" \
-  ghcr.io/rknightion/sf2loki:latest doctor --config /etc/sf2loki/config.yaml
+  ghcr.io/rknightion/sf2loki:latest --config /etc/sf2loki/config.yaml doctor
 ```
 
 The container is the right target for the always-on ingestion daemon and for the one-shot CLI

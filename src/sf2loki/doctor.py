@@ -708,7 +708,16 @@ async def _check_coordinator(cfg: Config) -> CheckResult:
         )
     if coord.type == "file_lease":
         return _check_coordinator_file_lease(coord.file_lease)
-    return await _check_coordinator_k8s_lease(coord.k8s_lease)
+    shared_file = cfg.state.store == "file"
+    result = await _check_coordinator_k8s_lease(coord.k8s_lease, shared_file=shared_file)
+    if not shared_file:
+        return result
+    return replace(
+        result,
+        status="WARN" if result.status == "PASS" else result.status,
+        detail=f"k8s_lease with state.store=file needs the same shared checkpoint file "
+        f"on every replica; this probe cannot verify the mount. {result.detail}",
+    )
 
 
 def _check_coordinator_file_lease(cfg: FileLeaseConfig) -> CheckResult:
@@ -796,6 +805,7 @@ def _default_k8s_api_factory(cfg: K8sLeaseConfig) -> Callable[[], AbstractAsyncC
 async def _check_coordinator_k8s_lease(
     cfg: K8sLeaseConfig,
     *,
+    shared_file: bool = False,
     api_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
 ) -> CheckResult:
     """Prove get/create/update RBAC on the configured Lease without ever taking
@@ -827,6 +837,13 @@ async def _check_coordinator_k8s_lease(
                         "FAIL",
                         f"cannot read Lease {lease_ref}: {exc}. The pod's ServiceAccount "
                         "needs get/create/update on leases in this namespace.",
+                    )
+                if shared_file:
+                    return CheckResult(
+                        "coordinator",
+                        "FAIL",
+                        f"Lease {lease_ref} is missing. Stop all replicas and provision or "
+                        "restore the Lease using the high availability recovery steps.",
                     )
                 try:
                     await api.create_namespaced_lease(

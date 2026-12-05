@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock, Mock
@@ -37,6 +38,123 @@ sink:
 """.lstrip()
     )
     return p
+
+
+@pytest.mark.parametrize(
+    ("org_args", "org_name", "legacy_fallback", "configured_type"),
+    [
+        pytest.param(["--org", "emea"], "emea", False, "Report", id="explicit-second"),
+        pytest.param(["--org", "prod"], "prod", True, "Login", id="explicit-first"),
+        pytest.param([], "prod", True, "Login", id="implicit-first"),
+    ],
+)
+def test_backfill_dispatches_selected_org(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    org_args: list[str],
+    org_name: str,
+    legacy_fallback: bool,
+    configured_type: str,
+) -> None:
+    key = tmp_path / "key.pem"
+    key.write_text("PK")
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"""
+orgs:
+  - name: prod
+    salesforce:
+      client_id: cid-prod
+      username: svc@example.com
+      private_key_file: {key}
+    sources:
+      pubsub:
+        enabled: false
+      eventlogfile:
+        event_types: [Login]
+  - name: emea
+    salesforce:
+      client_id: cid-emea
+      username: svc@example.com
+      private_key_file: {key}
+    sources:
+      pubsub:
+        enabled: false
+      eventlogfile:
+        event_types: [Report]
+sink:
+  loki:
+    url: http://loki:3100/loki/api/v1/push
+""".lstrip()
+    )
+    runner = AsyncMock(return_value=0)
+    monkeypatch.setattr("sf2loki.backfill.run_backfill", runner)
+
+    assert main(["--config", str(path), "backfill", "--since", "2026-01-01", *org_args]) == 0
+
+    runner.assert_awaited_once()
+    assert runner.await_args is not None
+    (cfg,) = runner.await_args.args
+    assert runner.await_args.kwargs == {
+        "org_name": org_name,
+        "legacy_fallback": legacy_fallback,
+        "since": datetime(2026, 1, 1, tzinfo=UTC),
+        "until": None,
+        "event_types": None,
+        "interval": "Daily",
+        "ingest_timestamps": False,
+        "concurrency": 2,
+        "dry_run": False,
+        "json_output": False,
+    }
+    assert cfg.orgs == []
+    assert cfg.salesforce.client_id == f"cid-{org_name}"
+    assert [item.name for item in cfg.sources.eventlogfile.event_types] == [configured_type]
+    err = capsys.readouterr().err
+    assert "multiple orgs configured" in err
+    assert f"'{org_name}' only" in err
+    assert "--org" in err
+
+
+def test_backfill_dispatches_explicit_flags_in_single_org_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = AsyncMock(return_value=0)
+    monkeypatch.setattr("sf2loki.backfill.run_backfill", runner)
+
+    assert (
+        main(
+            [
+                "--config",
+                str(_valid_config(tmp_path)),
+                "backfill",
+                "--since",
+                "2026-01-01",
+                "--until",
+                "2026-02-01",
+                "--event-types",
+                "Login, Report",
+                "--interval",
+                "Hourly",
+                "--ingest-timestamps",
+                "--concurrency",
+                "4",
+            ]
+        )
+        == 0
+    )
+
+    runner.assert_awaited_once()
+    assert runner.await_args is not None
+    flags = runner.await_args.kwargs
+    assert flags["org_name"] == ""
+    assert flags["since"] == datetime(2026, 1, 1, tzinfo=UTC)
+    assert flags["until"] == datetime(2026, 2, 1, tzinfo=UTC)
+    assert flags["event_types"] == ["Login", "Report"]
+    assert flags["interval"] == "Hourly"
+    assert flags["ingest_timestamps"] is True
+    assert flags["concurrency"] == 4
 
 
 @pytest.mark.parametrize("flags", [[], ["--dry-run"], ["--dry-run", "--json"]])
