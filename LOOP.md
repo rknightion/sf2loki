@@ -2,6 +2,7 @@
 tier: guarded
 gate: just check
 ci-required: ci-success
+ci-budget: 7m
 grafana-stack: rkaidev
 tracker: github
 landing: pr
@@ -35,8 +36,8 @@ The tracker working model is `~/repos/agent-docs/docs/github-tracker.md` (mainta
   Real-Time Event Monitoring: every Event Manager stream and its storage are on, Event Log File
   generation, Login Forensics, Transaction Security, Lightning Logger events and Test Threat Detection
   (beta) are on. It has no "View Real-Time Event Monitoring Data" permission; the integration user reads
-  the stored events through View All Data. Whether it produces Hourly Event Log Files is not settled:
-  the org was new on 2026-12-05 and had produced no files yet.
+  the stored events through View All Data. The DEV org produces both Hourly and Daily Event Log Files.
+  Before a live check, verify rows exist for the interval and event types under test.
 - Auth: one External Client App, `sf2loki`, with JWT bearer (certificate uploaded) and client
   credentials both enabled, scopes `api`, `refresh_token` and `openid`, permitted users "admin
   approved" through the `sf2loki_Integration` permission set, client credentials Run As the integration
