@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -37,11 +37,28 @@ class FakeClientError(Exception):
         super().__init__(f"{operation} failed: {code}")
 
 
+class ResponseStreamingError(Exception):
+    """Matches the SDK's non-OSError streaming exception shape."""
+
+
+class IncompleteReadError(Exception):
+    """Matches the SDK's content-length mismatch exception shape."""
+
+
 class FakeStreamingBody:
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, before_read: Callable[[], None]) -> None:
         self._data = data
+        self._before_read = before_read
+        self.closed = False
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.closed = True
 
     async def read(self) -> bytes:
+        self._before_read()
         return self._data
 
 
@@ -52,6 +69,8 @@ class FakeS3Backend:
         self._objects: dict[tuple[str, str], tuple[bytes, str]] = {}
         self._etag_counter = 0
         self.get_object_calls = 0
+        self.bodies: list[FakeStreamingBody] = []
+        self.before_read: Callable[[], None] = lambda: None
         self.put_object_calls = 0
         self.concurrent_puts = 0
         self.max_concurrent_puts = 0
@@ -66,7 +85,9 @@ class FakeS3Backend:
         if obj is None:
             raise FakeClientError("NoSuchKey", 404, "GetObject")
         body, etag = obj
-        return {"Body": FakeStreamingBody(body), "ETag": etag}
+        stream = FakeStreamingBody(body, self.before_read)
+        self.bodies.append(stream)
+        return {"Body": stream, "ETag": etag}
 
     async def put_object(
         self,
@@ -286,6 +307,25 @@ async def test_non_object_state_document_raises_actionable_error() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [b'{"k1": "v1"', b"\xff\xfe", b'{"k1": "\xed\xa0\x80"}'],
+    ids=["truncated", "invalid-bom", "invalid-utf8-in-json"],
+)
+async def test_load_reports_corrupt_object_without_retrying(body: bytes) -> None:
+    store, backend, _ = make_store()
+    backend._objects[("test-bucket", "sf2loki/state.json")] = (body, "etag-x")
+
+    with pytest.raises(StateObjectCorruptError) as err:
+        await store.load("k1")
+
+    assert "s3://test-bucket/sf2loki/state.json" in str(err.value)
+    assert "restore a known-good copy" in str(err.value)
+    assert backend.get_object_calls == 1
+    assert backend.bodies[0].closed
+
+
+@pytest.mark.asyncio
 async def test_close_exits_client_context() -> None:
     store, _, factory = make_store()
     await store.load("k1")  # forces the client to be created (entered)
@@ -474,6 +514,55 @@ async def test_commit_exhausts_retries_and_raises_underlying_error(
 
     with pytest.raises(FakeClientError):
         await store.commit("k1", "v1")
+
+
+@pytest.mark.asyncio
+async def test_load_reissues_get_after_stream_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    store, backend, _ = make_store()
+    address = ("test-bucket", "sf2loki/state.json")
+    backend._objects[address] = (b'{"k1": "old"}', "etag-old")
+
+    def fail_first_read() -> None:
+        if backend.get_object_calls == 1:
+            backend._objects[address] = (b'{"k1": "new"}', "etag-new")
+            raise ResponseStreamingError("connection dropped during read")
+        assert backend.bodies[0].closed
+
+    backend.before_read = fail_first_read
+
+    assert await store.load("k1") == "new"
+    assert backend.get_object_calls == 2
+    assert all(body.closed for body in backend.bodies)
+    await store.commit("k2", "v2")  # only the ETag from the second GET will pass CAS
+    fresh, _, _ = make_store(backend)
+    assert await fresh.load("k1") == "new"
+    assert await fresh.load("k2") == "v2"
+
+
+@pytest.mark.asyncio
+async def test_load_surfaces_stream_error_after_retry_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    store, backend, _ = make_store()
+    backend._objects[("test-bucket", "sf2loki/state.json")] = (b'{"k1": "v1"}', "etag-x")
+    failure = IncompleteReadError("body did not match Content-Length")
+
+    def fail_read() -> None:
+        raise failure
+
+    backend.before_read = fail_read
+
+    with pytest.raises(IncompleteReadError) as exc_info:
+        await store.load("k1")
+
+    assert exc_info.value is failure
+    assert backend.get_object_calls == 2
+    assert all(body.closed for body in backend.bodies)
 
 
 @pytest.mark.asyncio

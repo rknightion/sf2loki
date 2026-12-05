@@ -57,6 +57,26 @@ class StateObjectCorruptError(RuntimeError):
     """The checkpoint object exists but does not contain a valid JSON object."""
 
 
+def _decode_state_object(body: bytes, location: str) -> dict[str, str]:
+    """Decode the persisted UTF-8 JSON document without exposing corrupt contents."""
+    try:
+        data = json.loads(body.decode("utf-8-sig"))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        reason = "must contain valid UTF-8 JSON"
+    else:
+        if isinstance(data, dict):
+            return data
+        reason = f"must contain a JSON object, got {type(data).__name__}"
+
+    # Raise outside the handler: parser exceptions can retain the raw document.
+    raise StateObjectCorruptError(
+        f"state object {location} is corrupt ({reason}). Stop all writers and "
+        "restore a known-good copy. If none is available, back up and remove the "
+        "object in storage to reset all checkpoints. `sf2loki state delete` "
+        "cannot read a corrupt document."
+    )
+
+
 def _error_code(exc: Exception) -> str | None:
     """Extract the botocore-style error code from a ``ClientError``-shaped exception.
 
@@ -109,6 +129,19 @@ _TRANSIENT_CODES = frozenset(
 )
 
 
+# The locked SDK's aiohttp transport can surface these errors without a
+# response dict or OSError base. Its read/connect timeouts already match OSError.
+_TRANSIENT_TRANSPORT_ERRORS = frozenset(
+    {
+        "ClientPayloadError",
+        "ConnectionClosedError",
+        "EndpointConnectionError",
+        "IncompleteReadError",
+        "ResponseStreamingError",
+    }
+)
+
+
 def _is_transient(exc: BaseException) -> bool:
     """True for a transient object-store error that is safe to retry.
 
@@ -119,14 +152,17 @@ def _is_transient(exc: BaseException) -> bool:
     """
     if not isinstance(exc, Exception):
         return False
-    if _error_code(exc) in _TRANSIENT_CODES:
-        return True
+    code = _error_code(exc)
     status = _status_code(exc)
-    if status is not None and status >= 500:
+    if (
+        isinstance(exc, StateStoreConflictError)
+        or code in _PRECONDITION_FAILED_CODES
+        or status == 412
+    ):
+        return False
+    if code in _TRANSIENT_CODES or (status is not None and status >= 500):
         return True
-    # TCP resets / connection drops surface as bare OSError-family exceptions
-    # with no botocore response shape at all.
-    return isinstance(exc, TimeoutError | ConnectionError | OSError)
+    return isinstance(exc, OSError) or type(exc).__name__ in _TRANSIENT_TRANSPORT_ERRORS
 
 
 async def _retry_transient(attempt: Callable[[], Any]) -> Any:
@@ -225,31 +261,31 @@ class S3CheckpointStore:
             return
         client = await self._get_client()
 
-        async def _do_get() -> dict[str, Any] | None:
+        async def _do_get() -> tuple[bytes, str | None] | None:
             try:
-                result: dict[str, Any] = await client.get_object(
+                resp: dict[str, Any] = await client.get_object(
                     Bucket=self._cfg.bucket, Key=self._cfg.key
                 )
-                return result
             except Exception as exc:
                 if _error_code(exc) in _NOT_FOUND_CODES:
                     return None
                 raise
 
-        resp = await _retry_transient(_do_get)
-        if resp is None:
+            # A failed read must close the stream before the next GET. Keep the
+            # bytes and ETag from the same response so the subsequent CAS is safe.
+            stream = resp["Body"]
+            async with stream:
+                body: bytes = await stream.read()
+            return body, resp.get("ETag")
+
+        result: tuple[bytes, str | None] | None = await _retry_transient(_do_get)
+        if result is None:
             self._cache = {}
             self._etag = None
             return
-        body = await resp["Body"].read()
-        data = json.loads(body)
-        if not isinstance(data, dict):
-            raise StateObjectCorruptError(
-                f"state object s3://{self._cfg.bucket}/{self._cfg.key} must contain a "
-                f"JSON object, got {type(data).__name__}."
-            )
-        self._cache = data
-        self._etag = resp.get("ETag")
+        body, etag = result
+        self._cache = _decode_state_object(body, f"s3://{self._cfg.bucket}/{self._cfg.key}")
+        self._etag = etag
 
     async def load(self, key: str) -> str | None:
         async with self._lock:
