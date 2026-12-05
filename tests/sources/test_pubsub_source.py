@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -714,6 +715,111 @@ async def test_stop_or_close_with_full_bridge(bridge_max_bytes: int, graceful: b
     assert closed.is_set()
     assert not unexpected_read.is_set()
     assert not (asyncio.all_tasks() - other_tasks), "shutdown left pending tasks"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge_max_bytes", [1, 0], ids=["bounded", "disabled"])
+async def test_pubsub_reuses_source_after_abandoning_buffered_entries(
+    bridge_max_bytes: int,
+) -> None:
+    buffered = asyncio.Event()
+    closed = asyncio.Event()
+
+    class BufferedClient:
+        async def subscribe(self, topic: str, **_options: object) -> AsyncIterator[DecodedEvent]:
+            if closed.is_set():
+                yield make_event(topic, b"next run")
+                await asyncio.Event().wait()
+            else:
+                try:
+                    yield make_event(topic, b"first")
+                    yield make_event(topic, b"unread")
+                    # The producer requests more only after enqueueing the unread entry.
+                    buffered.set()
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+    src = PubSubSource(
+        make_cfg(),
+        BufferedClient(),
+        sm_fields=[],
+        queue_maxsize=1,
+        bridge_max_bytes=bridge_max_bytes,
+    )
+    state = FakeCheckpointStore()
+    async with aclosing(src.events(state, asyncio.Event())) as entries:
+        async with asyncio.timeout(5):
+            assert base64.b64decode((await anext(entries)).checkpoint.value) == b"first"
+            await buffered.wait()
+    assert closed.is_set()
+
+    async with aclosing(src.events(state, asyncio.Event())) as entries:
+        fresh = await asyncio.wait_for(anext(entries), timeout=1)
+        assert base64.b64decode(fresh.checkpoint.value) == b"next run"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_reuses_pubsub_source_after_cancelling_mid_drain() -> None:
+    buffered = asyncio.Event()
+    closed = asyncio.Event()
+    first_push = asyncio.Event()
+    next_stop = asyncio.Event()
+    pushed: list[bytes] = []
+    state = FakeCheckpointStore()
+    key = f"pubsub:{TOPIC}"
+
+    class BufferedClient:
+        async def subscribe(self, topic: str, **_options: object) -> AsyncIterator[DecodedEvent]:
+            if closed.is_set():
+                yield make_event(topic, b"next run")
+                await asyncio.Event().wait()
+            else:
+                try:
+                    for replay_id in (b"sink", b"lane", b"producer", b"bridge"):
+                        yield make_event(topic, replay_id)
+                    # First entry is at the sink, second fills the lane's byte
+                    # budget, third is blocked entering the lane, fourth buffered.
+                    buffered.set()
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+    class BlockingSink:
+        async def push(self, batch: Batch) -> None:
+            if not closed.is_set():
+                first_push.set()
+                await asyncio.Event().wait()
+            pushed.extend(base64.b64decode(entry.checkpoint.value) for entry in batch.entries)
+            next_stop.set()
+
+        async def aclose(self) -> None:
+            pass
+
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(), BufferedClient(), sm_fields=[], bridge_max_bytes=1, metrics=metrics
+    )
+    pipeline = Pipeline(
+        sources=[src],
+        sink=BlockingSink(),
+        state=state,
+        batch=LokiBatchConfig(max_entries=1, queue_max_bytes=1),
+        metrics=metrics,
+    )
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        first_run = tasks.create_task(pipeline.run(asyncio.Event()))
+        await first_push.wait()
+        await buffered.wait()
+        first_run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_run
+        await closed.wait()
+    assert await state.load(key) is None
+
+    await asyncio.wait_for(pipeline.run(next_stop), timeout=1)
+    assert pushed == [b"next run"]
+    assert await state.load(key) == base64.b64encode(b"next run").decode("ascii")
 
 
 # ---------------------------------------------------------------------------
