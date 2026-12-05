@@ -18,19 +18,23 @@ import tempfile
 from collections.abc import AsyncIterator, Buffer
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import SupportsFloat, SupportsIndex, cast
+from typing import TYPE_CHECKING, SupportsFloat, SupportsIndex, cast
 
 import httpx
 
 from sf2loki.auth.jwt_auth import TokenProvider
 from sf2loki.config import SalesforceConfig
 from sf2loki.obs.metrics import Metrics
+from sf2loki.obs.tracing import Tracing
 from sf2loki.salesforce.soql_client import (
     SoqlClient,
     SoqlError,
     SoqlThrottledError,
     to_soql_datetime_literal,
 )
+
+if TYPE_CHECKING:
+    from opentelemetry.context import Context
 
 # Downloaded CSV bodies up to this size stay in memory; larger ones spill to a
 # temp file on disk (Salesforce documents ELF blobs exceeding 100MB — buffering
@@ -106,7 +110,9 @@ class EventLogFileClient:
         client: httpx.AsyncClient,
         *,
         metrics: Metrics | None = None,
+        tracing: Tracing | None = None,
     ) -> None:
+        self._tracing = tracing if tracing is not None else Tracing()
         self._cfg = sf_cfg
         self._tokens = tokens
         self._client = client
@@ -230,7 +236,9 @@ class EventLogFileClient:
             return EventLogFileThrottledError(f"{context}: {exc}")
         return EventLogFileError(f"{context}: {exc}")
 
-    async def download(self, file_meta: EventLogFileMeta) -> AsyncIterator[dict[str, str]]:
+    async def download(
+        self, file_meta: EventLogFileMeta, *, trace_context: Context | None = None
+    ) -> AsyncIterator[dict[str, str]]:
         """Download the CSV body for *file_meta*, yielding one dict per row.
 
         The body is **streamed** to a spooled temp file (in-memory up to
@@ -248,7 +256,9 @@ class EventLogFileClient:
         a ``None`` key/value that breaks downstream JSON serialization.
         """
         try:
-            spool, total_bytes = await self._fetch_to_spool(file_meta)
+            with self._tracing.span("elf.download", context=trace_context) as span:
+                spool, total_bytes = await self._fetch_to_spool(file_meta)
+                span.set_attribute("byte_count", total_bytes)
         except httpx.HTTPError as exc:
             self._metrics.eventlogfile_download_errors.labels(reason="transport").inc()
             raise EventLogFileError(
@@ -260,7 +270,7 @@ class EventLogFileClient:
         )
         self._metrics.eventlogfile_files_processed.labels(event_type=file_meta.event_type).inc()
 
-        with spool:
+        with spool, self._tracing.span("elf.parse", context=trace_context):
             text = io.TextIOWrapper(spool, encoding="utf-8", errors="replace", newline="")
             reader: csv.DictReader[str] = csv.DictReader(text, restkey=_OVERFLOW_KEY, restval="")
             try:

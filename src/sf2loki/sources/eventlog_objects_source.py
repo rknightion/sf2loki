@@ -50,6 +50,7 @@ from datetime import UTC, datetime
 from sf2loki.config import EventLogObjectConfig, EventLogObjectsConfig
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
+from sf2loki.obs.tracing import Tracing
 from sf2loki.salesforce.soql_client import (
     SoqlClient,
     SoqlError,
@@ -152,7 +153,9 @@ class EventLogObjectsSource:
         metrics: Metrics | None = None,
         poll_once: bool = False,
         transform_salt: str = "",
+        tracing: Tracing | None = None,
     ) -> None:
+        self._tracing = tracing if tracing is not None else Tracing()
         self._cfg = cfg
         self._soql = soql
         self._sm_fields = sm_fields
@@ -309,9 +312,11 @@ class EventLogObjectsSource:
 
         if obj.big_object:
             try:
-                records = await self._drain_big_object(
-                    obj, watermark, set(window), stop, settled_before=settled_before
-                )
+                with self._tracing.span("eventlog_objects.drain_segment") as span:
+                    records = await self._drain_big_object(
+                        obj, watermark, set(window), stop, settled_before=settled_before
+                    )
+                    span.set_attribute("record_count", len(records))
             except SoqlThrottledError as exc:
                 self._cycle_throttled = True
                 self._metrics.soql_poll_errors.labels(

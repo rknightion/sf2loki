@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 from sf2loki.auth.jwt_auth import AuthError
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
+from sf2loki.sources._lifecycle import closing_events
 from sf2loki.state.org_view import OrgCheckpointView, org_prefix
 
 if TYPE_CHECKING:
@@ -182,17 +183,18 @@ class OrgSource:
         backoff = _RETRY_BACKOFF_BASE
         while not stop.is_set():
             try:
-                async for entry in self._inner.events(view, stop):
-                    if not entry.checkpoint_only:
-                        extra = {"org": self._org, "environment": self._environment}
-                        org_id = await self._resolve_org_id()
-                        if org_id:
-                            extra["sf_org_id"] = org_id
-                        entry.labels = {**entry.labels, **extra}
-                    entry.checkpoint = CheckpointToken(
-                        key=self._prefix + entry.checkpoint.key, value=entry.checkpoint.value
-                    )
-                    yield entry
+                async with closing_events(self._inner.events(view, stop)) as events:
+                    async for entry in events:
+                        if not entry.checkpoint_only:
+                            extra = {"org": self._org, "environment": self._environment}
+                            org_id = await self._resolve_org_id()
+                            if org_id:
+                                extra["sf_org_id"] = org_id
+                            entry.labels = {**entry.labels, **extra}
+                        entry.checkpoint = CheckpointToken(
+                            key=self._prefix + entry.checkpoint.key, value=entry.checkpoint.value
+                        )
+                        yield entry
                 return  # inner source exhausted normally (finite run)
             except AuthError as exc:
                 log.error(

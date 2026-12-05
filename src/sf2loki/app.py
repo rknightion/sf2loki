@@ -24,6 +24,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 import httpx
@@ -49,8 +50,10 @@ from sf2loki.obs.logging import (
     url_userinfo_warnings,
 )
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
+from sf2loki.obs.tracing import Tracing
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
+from sf2loki.sources._lifecycle import closing_events
 from sf2loki.sources.apexlog_source import ApexLogSource
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.sources.eventlogfile_source import EventLogFileSource
@@ -189,7 +192,9 @@ class Pipeline:
         static_labels: Mapping[str, str] | None = None,
         queue_maxsize: int | None = None,
         governor: EgressGovernor | None = None,
+        tracing: Tracing | None = None,
     ) -> None:
+        self._tracing = tracing if tracing is not None else Tracing()
         self._sources = list(sources)
         self._sink = sink
         self._state = state
@@ -311,23 +316,24 @@ class Pipeline:
             await asyncio.gather(*workers, producers_done, consumers_done, return_exceptions=True)
 
     async def _produce(self, source: Source, lane: _LaneState, stop: asyncio.Event) -> None:
-        async for entry in source.events(self._state, stop):
-            if not entry.checkpoint_only:
-                if self._static_labels:
-                    entry.labels = {**entry.labels, **self._static_labels}
-                event_type = entry.labels.get("event_type", "unknown")
-                self._metrics.events_ingested.labels(
-                    source=source.name, event_type=event_type
-                ).inc()
-                lag = (datetime.now(UTC) - entry.timestamp).total_seconds()
-                self._metrics.ingest_lag.labels(source=source.name, event_type=event_type).observe(
-                    lag
-                )
-            await self._charge(lane, entry)
-            await lane.queue.put(entry)
-            # Also updated here (not just in the consumer) so the gauge keeps
-            # tracking queue growth while the consumer is stuck in sink retry.
-            self._publish_queue_depth(lane)
+        async with closing_events(source.events(self._state, stop)) as events:
+            async for entry in events:
+                if not entry.checkpoint_only:
+                    if self._static_labels:
+                        entry.labels = {**entry.labels, **self._static_labels}
+                    event_type = entry.labels.get("event_type", "unknown")
+                    self._metrics.events_ingested.labels(
+                        source=source.name, event_type=event_type
+                    ).inc()
+                    lag = (datetime.now(UTC) - entry.timestamp).total_seconds()
+                    self._metrics.ingest_lag.labels(
+                        source=source.name, event_type=event_type
+                    ).observe(lag)
+                await self._charge(lane, entry)
+                await lane.queue.put(entry)
+                # Also updated here (not just in the consumer) so the gauge keeps
+                # tracking queue growth while the consumer is stuck in sink retry.
+                self._publish_queue_depth(lane)
         # Only exhaustion needs a sentinel. On cancellation/failure there may
         # be nobody left draining this bounded queue.
         await lane.queue.put(_SENTINEL)
@@ -524,7 +530,8 @@ class Pipeline:
         # for any store (e.g. a test fake) that doesn't implement it.
         commit_many = getattr(self._state, "commit_many", None)
         if commit_many is not None:
-            await commit_many(last)
+            with self._tracing.span("checkpoint.commit_many", attributes={"key_count": len(last)}):
+                await commit_many(last)
         else:
             for key, value in last.items():
                 await self._state.commit(key, value)
@@ -627,6 +634,13 @@ async def _drain_with_grace(awaitable: Awaitable[None], stop: asyncio.Event, gra
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+    except asyncio.CancelledError:
+        # Cancellation of the owner is distinct from a graceful stop. The
+        # worker must still finish unwinding before its clients/exporter close.
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        raise
     finally:
         if not stop_waiter.done():
             stop_waiter.cancel()
@@ -747,6 +761,7 @@ def _build_org_sources(
     metrics: Metrics,
     sf_http: httpx.AsyncClient,
     sm_fields: Sequence[str],
+    tracing: Tracing,
 ) -> _OrgSources:
     """Construct one org's enabled sources (raw, pre-OrgSource wrapping).
 
@@ -831,6 +846,7 @@ def _build_org_sources(
                 sm_fields=sm_fields,
                 metrics=metrics,
                 transform_salt=transform_salt,
+                tracing=tracing,
             )
         )
 
@@ -845,7 +861,7 @@ def _build_org_sources(
                 + [category_of_stored_object(o) for o in stored_objects]
             )
 
-        elf_client = EventLogFileClient(sf_cfg, tokens, sf_http, metrics=metrics)
+        elf_client = EventLogFileClient(sf_cfg, tokens, sf_http, metrics=metrics, tracing=tracing)
         sources.append(
             EventLogFileSource(
                 org.sources.eventlogfile,
@@ -855,6 +871,7 @@ def _build_org_sources(
                 exclude_categories=elf_owned,
                 transform_salt=transform_salt,
                 label_value_limit=org.sources.label_value_limit,
+                tracing=tracing,
             )
         )
 
@@ -947,7 +964,11 @@ class App:
         limits_pollers: Sequence[LimitsPoller] = (),
         degraded_orgs: dict[str, TokenProvider] | None = None,
         startup: _StartupInfo | None = None,
+        tracing: Tracing | None = None,
+        start_tracing: Callable[[], None] | None = None,
     ) -> None:
+        self._tracing = tracing if tracing is not None else Tracing()
+        self._start_tracing = start_tracing
         self._cfg = cfg
         self._pipeline = pipeline
         # Primary org's token provider. For single-org (legacy) this is the only
@@ -972,16 +993,30 @@ class App:
         resolved = cfg.resolved_orgs()
         _check_org_wildcard_overlap(resolved)
         configure_logging(cfg.service.log_level, cfg.service.log_format)
-        metrics = Metrics(
-            telemetry=cfg.service.telemetry,
-            otlp_headers=telemetry_headers(cfg.service.telemetry, cfg.sink.loki),
+        telemetry = cfg.service.telemetry
+        trace_endpoint = telemetry.resolved_traces_endpoint()
+        headers = telemetry_headers(telemetry, cfg.sink.loki)
+        metrics = Metrics(telemetry=telemetry, otlp_headers=headers)
+        # The composition can be built just to validate config. Only run() owns
+        # a trace exporter; a failed build or doctor check starts no trace worker.
+        tracing = Tracing()
+        start_tracing = (
+            partial(
+                tracing.start,
+                endpoint=trace_endpoint,
+                headers=headers,
+                sample_ratio=telemetry.trace_sample_ratio,
+                resource_attributes=telemetry.resource_attributes,
+            )
+            if trace_endpoint
+            else None
         )
         health = Health()
 
         sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
 
         loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-        sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics)
+        sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics, tracing=tracing)
 
         # A real coordinator (not noop) is the exclusivity mechanism, so the file
         # store must NOT also take its process-lifetime sidecar flock: under a
@@ -1066,7 +1101,12 @@ class App:
             )
             org_auths.append(_OrgAuth(org.name, org_tokens, org.salesforce.environment, identity))
             built = _build_org_sources(
-                org, tokens=org_tokens, metrics=org_metrics, sf_http=sf_http, sm_fields=sm_fields
+                org,
+                tokens=org_tokens,
+                metrics=org_metrics,
+                sf_http=sf_http,
+                sm_fields=sm_fields,
+                tracing=tracing,
             )
             closers.extend(built.closers)
             agg_topics.extend(built.pubsub_topics)
@@ -1121,6 +1161,7 @@ class App:
             batch=cfg.sink.loki.batch,  # queue_maxsize/queue_max_bytes ride in here
             metrics=metrics,
             governor=governor,
+            tracing=tracing,
         )
 
         # Readiness degradation: a composite of independent predicates, first
@@ -1173,6 +1214,8 @@ class App:
             coordinator=coordinator,
             limits_pollers=limits_pollers,
             degraded_orgs=degraded_orgs,
+            tracing=tracing,
+            start_tracing=start_tracing,
             startup=_StartupInfo(
                 orgs=[o.name for o in resolved],
                 pubsub_topics=agg_topics,
@@ -1201,7 +1244,28 @@ class App:
         )
 
     async def run(self) -> None:
-        """Install signal handlers, run the pipeline under the coordinator, shut down."""
+        """Own exporters through startup, leadership changes and final drain."""
+        try:
+            if self._start_tracing is not None:
+                self._start_tracing()
+            await self._run()
+        finally:
+            try:
+                self._metrics.leader.set(0)
+                self._health.set_not_ready()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._shutdown(), timeout=_CLOSE_TIMEOUT)
+                await self._health.stop()
+            finally:
+                try:
+                    # The batch processor drains on shutdown. Run that blocking
+                    # SDK step off the loop; force_flush has no useful time bound.
+                    if self._tracing.active:
+                        await asyncio.to_thread(self._tracing.shutdown)
+                finally:
+                    self._metrics.shutdown()
+
+    async def _run(self) -> None:
         self._emit_startup_log()
 
         stop = asyncio.Event()
@@ -1317,12 +1381,6 @@ class App:
             # Drain the active acquisition (if any) even when the coordinator
             # returns without an on_lose (e.g. NoopCoordinator on global stop).
             await _stop_acquisition()
-            self._metrics.leader.set(0)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._shutdown(), timeout=_CLOSE_TIMEOUT)
-            self._health.set_not_ready()
-            await self._health.stop()
-            self._metrics.shutdown()
 
         # Surface a pipeline crash after clean resource shutdown so the process
         # exits nonzero (and is restarted) rather than exiting 0 on a failure.

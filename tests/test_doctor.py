@@ -248,6 +248,7 @@ sink:
         "loki",
         "transforms",
         "telemetry",
+        "traces",
         "state",
         "coordinator",
         "limits",
@@ -311,6 +312,7 @@ async def test_auth_failure_skips_sf_dependents_but_runs_loki_and_state(
     assert "PASS" in lines["state"]
     assert "SKIP" in lines["transforms"]  # no hash rules configured
     assert "SKIP" in lines["telemetry"]  # telemetry disabled by default
+    assert "SKIP" in lines["traces"]
     assert "SKIP" in lines["coordinator"]  # coordinate.type is 'noop' by default
 
 
@@ -1341,6 +1343,46 @@ OTLP_URL = "http://otlp.example/v1/metrics"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 401, 403, 500, None])
+@respx.mock
+async def test_trace_probe_uses_safe_details_and_the_selected_route(
+    base_config: Callable[..., Config], status: int | None
+) -> None:
+    explicit = "https://trace.invalid/private-route?marker=endpoint-value"
+    cfg = base_config(
+        service={
+            "telemetry": {
+                "enabled": True,
+                "endpoint": OTLP_URL,
+                "auth": "basic",
+                "traces_enabled": True,
+                "traces_endpoint": explicit if status in (401, 403) else "",
+                "basic_auth_user": "test-user",
+                "basic_auth_token": "test-token",
+            }
+        }
+    )
+    endpoint = explicit if status in (401, 403) else "http://otlp.example/v1/traces"
+    probe = respx.post(endpoint)
+    if status is None:
+        probe.mock(side_effect=httpx.ConnectError("private-exception-marker"))
+    else:
+        probe.mock(return_value=httpx.Response(status, text="private-response-marker"))
+    result = await doctor_module._check_traces(cfg)
+    assert result.status == ("PASS" if status == 200 else "FAIL")
+    (call,) = probe.calls
+    assert call.request.content == b""
+    assert call.request.headers["Content-Type"] == "application/x-protobuf"
+    assert call.request.headers["Authorization"] == "Basic dGVzdC11c2VyOnRlc3QtdG9rZW4="
+    if status in (401, 403):
+        assert str(status) in result.detail and "permission" in result.detail
+    assert not any(
+        forbidden in result.detail
+        for forbidden in (endpoint, "private-", "test-token", "test-user")
+    )
+
+
+@pytest.mark.asyncio
 async def test_telemetry_disabled_is_skipped(base_config: Callable[..., Config]) -> None:
     cfg = base_config()
     result = await doctor_module._check_telemetry(cfg)
@@ -1895,8 +1937,18 @@ def test_all_orgs_runs_per_org_checks_and_one_deployment_probe(
     salesforce = data.pop("salesforce")
     sources = data.pop("sources")
     endpoint = "https://telemetry.example/v1/metrics"
-    data["service"] = {"telemetry": {"enabled": True, "endpoint": endpoint, "auth": "none"}}
+    data["service"] = {
+        "telemetry": {
+            "enabled": True,
+            "endpoint": endpoint,
+            "auth": "none",
+            "traces_enabled": True,
+        }
+    }
     otlp = respx.post(endpoint).mock(return_value=httpx.Response(200))
+    traces = respx.post("https://telemetry.example/v1/traces").mock(
+        return_value=httpx.Response(200)
+    )
     loki = _mock_loki_ok()
     data["orgs"] = []
     for name in ("a", "b", "c"):
@@ -1985,6 +2037,7 @@ def test_all_orgs_runs_per_org_checks_and_one_deployment_probe(
         for check, status in [
             ("loki", "PASS"),
             ("telemetry", "PASS"),
+            ("traces", "PASS"),
             ("state", "PASS"),
             ("coordinator", "SKIP"),
         ]
@@ -1994,7 +2047,7 @@ def test_all_orgs_runs_per_org_checks_and_one_deployment_probe(
     labels, metadata = _decode_loki_probe(call.request)
     assert labels == '{job="sf2loki",service_name="sf2loki",source="sf2loki-doctor"}'
     assert metadata == {"sf2loki_doctor": "1"}
-    assert otlp.call_count == 1
+    assert otlp.call_count == traces.call_count == 1
 
 
 @respx.mock

@@ -12,7 +12,7 @@ from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import httpx
 import pytest
@@ -37,6 +37,9 @@ from sf2loki.sources.overlap import OverlapError
 from sf2loki.sources.pubsub_source import PubSubSource
 from sf2loki.state.base import CheckpointStore
 from sf2loki.state.file_store import FileCheckpointStore, StateFileCorruptError
+
+if TYPE_CHECKING:
+    from opentelemetry.context import Context
 
 
 def _cfg(**over: Any) -> Config:
@@ -326,7 +329,10 @@ async def test_allowed_dual_wildcard_produces_entries_from_both_channels(
         return [EventLogFileMeta("fixture-file", event_type, interval, date, date, 0, 100)]
 
     async def download(
-        _client: EventLogFileClient, _meta: EventLogFileMeta
+        _client: EventLogFileClient,
+        _meta: EventLogFileMeta,
+        *,
+        trace_context: Context | None = None,
     ) -> AsyncIterator[dict[str, str]]:
         yield {"TIMESTAMP": now.strftime("%Y%m%d%H%M%S.000"), "EVENT_TYPE": "Login"}
 

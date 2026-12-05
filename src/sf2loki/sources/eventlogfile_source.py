@@ -74,7 +74,9 @@ import random
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+from opentelemetry.trace import StatusCode
 
 from sf2loki.config import (
     DEFAULT_LABEL_VALUE_LIMIT,
@@ -84,6 +86,7 @@ from sf2loki.config import (
 )
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
+from sf2loki.obs.tracing import Tracing, child_context
 from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileError,
     EventLogFileMeta,
@@ -99,6 +102,10 @@ from sf2loki.shaping import (
 from sf2loki.sources.overlap import category_of_elf
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
+
+if TYPE_CHECKING:
+    from opentelemetry.context import Context
+    from opentelemetry.trace import Span
 
 # Cap for carried (id, created_date) pairs OLDER than the current watermark.
 # Pairs AT the watermark are always all kept — the next listing is
@@ -259,7 +266,9 @@ class _EventLogFileClientLike(Protocol):
 
     async def list_event_types(self, interval: str) -> list[str]: ...
 
-    def download(self, file_meta: EventLogFileMeta) -> AsyncIterator[dict[str, str]]: ...
+    def download(
+        self, file_meta: EventLogFileMeta, *, trace_context: Context | None = None
+    ) -> AsyncIterator[dict[str, str]]: ...
 
     def clock_skew(self) -> timedelta | None: ...
 
@@ -289,7 +298,9 @@ class EventLogFileSource:
         exclude_categories: frozenset[str] = frozenset(),
         transform_salt: str = "",
         label_value_limit: int = DEFAULT_LABEL_VALUE_LIMIT,
+        tracing: Tracing | None = None,
     ) -> None:
+        self._tracing = tracing if tracing is not None else Tracing()
         self._cfg = cfg
         self._client = client
         self._sm_fields = sm_fields
@@ -321,23 +332,28 @@ class EventLogFileSource:
         self,
         state: CheckpointStore,
         stop: asyncio.Event,
-    ) -> AsyncIterator[LogEntry]:
+    ) -> AsyncGenerator[LogEntry]:
         while True:
             if stop.is_set():
                 return
 
-            self._cycle_throttled = False
-            type_cfgs = await self._resolve_event_types()
-            # Once per cycle (after discovery, whose response may have updated
-            # the client's last-seen Date header): how far the local clock is
-            # from Salesforce server time.
-            self._cycle_skew = self._compute_cycle_skew()
+            with self._tracing.span("elf.poll_cycle") as span:
+                self._cycle_throttled = False
+                type_cfgs = await self._resolve_event_types(span)
+                span.set_attribute("type_count", len(type_cfgs))
+                # Once per cycle (after discovery, whose response may have updated
+                # the client's last-seen Date header): how far the local clock is
+                # from Salesforce server time.
+                self._cycle_skew = self._compute_cycle_skew()
 
-            cycle_start = time.monotonic()
-            async with contextlib.aclosing(self._process_cycle(type_cfgs, state, stop)) as cycle:
-                async for entry in cycle:
-                    yield entry
-            self._metrics.eventlogfile_cycle_seconds.set(time.monotonic() - cycle_start)
+                cycle_start = time.monotonic()
+                entries = self._process_cycle(type_cfgs, state, stop, child_context(span))
+                async with contextlib.aclosing(entries):
+                    async for entry in entries:
+                        yield entry
+                self._metrics.eventlogfile_cycle_seconds.set(time.monotonic() - cycle_start)
+                if self._cycle_throttled:
+                    span.set_status(StatusCode.ERROR)
 
             if self._poll_once:
                 return
@@ -354,6 +370,7 @@ class EventLogFileSource:
         type_cfgs: list[EventLogFileTypeConfig],
         state: CheckpointStore,
         stop: asyncio.Event,
+        parent: Context | None,
     ) -> AsyncGenerator[LogEntry]:
         """Process every configured type this cycle, up to ``cfg.concurrency`` at once.
 
@@ -392,10 +409,11 @@ class EventLogFileSource:
                 # this type was queued behind the semaphore.
                 if throttle_event.is_set() or stop.is_set():
                     return
-                entries = self._process_event_type(type_cfg, state, stop)
-                async with contextlib.aclosing(entries):
-                    async for entry in entries:
-                        await queue.put(entry)
+                with self._tracing.span("elf.event_type", context=parent) as span:
+                    entries = self._process_event_type(type_cfg, state, stop, span)
+                    async with contextlib.aclosing(entries):
+                        async for entry in entries:
+                            await queue.put(entry)
                 if self._cycle_throttled:
                     throttle_event.set()
 
@@ -438,7 +456,7 @@ class EventLogFileSource:
                 # this type's failure genuinely couldn't affect another's.
                 raise result
 
-    async def _resolve_event_types(self) -> list[EventLogFileTypeConfig]:
+    async def _resolve_event_types(self, cycle: Span | None = None) -> list[EventLogFileTypeConfig]:
         """The EventTypes to ingest this cycle.
 
         Without the ``"*"`` wildcard this is just the explicitly-configured types.
@@ -456,6 +474,8 @@ class EventLogFileSource:
         try:
             discovered = await self._client.list_event_types(self._cfg.interval)
         except EventLogFileError as exc:
+            if cycle is not None:
+                cycle.set_status(StatusCode.ERROR)
             self._metrics.soql_poll_errors.labels(source="eventlogfile", object="discovery").inc()
             if isinstance(exc, EventLogFileThrottledError):
                 self._cycle_throttled = True
@@ -543,7 +563,9 @@ class EventLogFileSource:
         type_cfg: EventLogFileTypeConfig,
         state: CheckpointStore,
         stop: asyncio.Event,
+        span: Span,
     ) -> AsyncGenerator[LogEntry]:
+        parent = child_context(span)
         event_type = type_cfg.name
         # Per-type structured-metadata override; None means "use the global set".
         sm_fields = (
@@ -591,6 +613,7 @@ class EventLogFileSource:
                 event_type, self._cfg.interval, since, self._cfg.page_size
             )
         except EventLogFileError as exc:
+            span.set_status(StatusCode.ERROR)
             # Listing failure (SOQL/HTTP/transport) is contained: skip this
             # type for the cycle; the unchanged checkpoint retries it next poll.
             self._metrics.soql_poll_errors.labels(source="eventlogfile", object=event_type).inc()
@@ -601,6 +624,7 @@ class EventLogFileSource:
         # the freshest CreatedDate is what future skips compare against.
         seen: dict[str, str | None] = dict(current_ids)
         files = [f for f in files if not _is_already_processed(f, seen)]
+        span.set_attribute("file_count", len(files))
 
         settle_window = self._cfg.settle_window
         download_max_age = self._cfg.download_max_age
@@ -625,7 +649,7 @@ class EventLogFileSource:
                 )
                 continue
 
-            row_iter = aiter(self._client.download(file_meta))
+            row_iter = aiter(self._client.download(file_meta, trace_context=parent))
             try:
                 try:
                     pending: dict[str, str] = await anext(row_iter)
@@ -634,6 +658,7 @@ class EventLogFileSource:
                     # module docstring); skip without advancing `current`.
                     continue
                 except EventLogFileError as exc:
+                    span.set_status(StatusCode.ERROR)
                     if isinstance(exc, EventLogFileThrottledError):
                         self._record_cycle_failure(event_type, "download", exc)
                         return
@@ -708,6 +733,7 @@ class EventLogFileSource:
                             yield last_entry
                         break
                     except EventLogFileError as exc:
+                        span.set_status(StatusCode.ERROR)
                         if isinstance(exc, EventLogFileThrottledError):
                             self._record_cycle_failure(
                                 event_type, f"download of {file_meta.id} (mid-file)", exc

@@ -21,9 +21,9 @@ from opentelemetry.sdk.metrics.export import (
     MetricReader,
     PeriodicExportingMetricReader,
 )
-from opentelemetry.sdk.resources import Resource
 
 from sf2loki import __version__
+from sf2loki.obs.resource import build_resource
 
 if TYPE_CHECKING:
     from sf2loki.config import TelemetryConfig
@@ -316,15 +316,9 @@ class Metrics:
                 )
             )
 
-        resource_attrs: dict[str, str] = {
-            "service.name": "sf2loki",
-            "service.version": version,
-        }
-        if telemetry is not None:
-            resource_attrs.update(telemetry.resource_attributes)
-
         self._provider = MeterProvider(
-            metric_readers=readers, resource=Resource.create(resource_attrs)
+            metric_readers=readers,
+            resource=build_resource(version, telemetry.resource_attributes if telemetry else None),
         )
         meter = self._provider.get_meter("sf2loki")
         self.registry = _MetricsView(self._in_memory)

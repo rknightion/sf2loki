@@ -1307,7 +1307,7 @@ class CoordinateConfig(StrictModel):
 
 
 class TelemetryConfig(StrictModel):
-    """OTLP metrics egress (self-observability + Salesforce product metrics).
+    """OTLP/HTTP metrics and optional stage traces.
 
     When ``enabled`` is false, metrics are still recorded in-process (cheap, used
     by tests via the in-memory reader) but exported nowhere — there is no
@@ -1323,6 +1323,22 @@ class TelemetryConfig(StrictModel):
             "for a local Alloy otelcol.receiver.otlp, e.g. http://alloy:4318/v1/metrics."
         ),
         examples=["https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics"],
+    )
+    traces_enabled: bool = Field(
+        default=False, description="Export stage traces via OTLP/HTTP; requires enabled."
+    )
+    traces_endpoint: str = Field(
+        default="",
+        description=(
+            "Full OTLP/HTTP traces URL. If blank, derive it by replacing the terminal "
+            "/v1/metrics path with /v1/traces (no query on the metrics URL)."
+        ),
+    )
+    trace_sample_ratio: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Fraction of root stage traces to sample when enabled (0 to 1 inclusive).",
     )
     auth: Literal["basic", "none"] = Field(
         default="basic",
@@ -1363,6 +1379,19 @@ class TelemetryConfig(StrictModel):
         description="Extra OTel resource attributes merged onto the defaults (service.name, etc.).",
     )
 
+    def resolved_traces_endpoint(self) -> str:
+        """Return the trace route when enabled, otherwise leave it unused."""
+        if not self.traces_enabled:
+            return ""
+        if not self.enabled:
+            raise ConfigError("service.telemetry.enabled must be true to enable traces")
+        from sf2loki.obs.tracing import resolve_traces_endpoint
+
+        try:
+            return resolve_traces_endpoint(self.endpoint, self.traces_endpoint)
+        except ValueError as exc:
+            raise ConfigError(f"service.telemetry.traces_endpoint: {exc}") from None
+
 
 def _lowercase_str(value: object) -> object:
     return value.lower() if isinstance(value, str) else value
@@ -1397,7 +1426,7 @@ class ServiceConfig(StrictModel):
         ),
     )
     telemetry: TelemetryConfig = Field(
-        default_factory=TelemetryConfig, description="OTLP metrics egress settings."
+        default_factory=TelemetryConfig, description="OTLP metrics and optional stage traces."
     )
 
 
@@ -1740,6 +1769,7 @@ def load(path: Path | None = None) -> Config:
         cfg = Config(**data)
     except ValidationError as exc:
         raise ConfigError(f"invalid configuration:\n{_format_validation_error(exc)}") from exc
+    cfg.service.telemetry.resolved_traces_endpoint()
     return resolve_secrets(cfg)
 
 
