@@ -427,7 +427,17 @@ class EventLogObjectConfig(StrictModel):
     )
     lookback: Duration = Field(
         default=timedelta(hours=1),
-        description="Initial window to fetch on first run (no checkpoint).",
+        description="Initial history to fetch without a checkpoint, measured back from the cutoff.",
+    )
+    settle_window: Duration = Field(
+        default=timedelta(0),
+        ge=timedelta(0),
+        description=(
+            "Poll only timestamps strictly before local UTC now minus this duration. "
+            "Adds ingest delay to reduce the risk of missing late-visible rows. "
+            "Defaults to 5m for big_object: true and 0 for standard and custom objects. "
+            "Set explicitly to 0 to disable."
+        ),
     )
     sample: SampleRate = Field(
         default=1.0,
@@ -460,6 +470,12 @@ class EventLogObjectConfig(StrictModel):
             "ASC path (streamed page-by-page, already bounded)."
         ),
     )
+
+    @model_validator(mode="after")
+    def _default_big_object_settle_window(self) -> EventLogObjectConfig:
+        if self.big_object and "settle_window" not in self.model_fields_set:
+            self.settle_window = timedelta(minutes=5)
+        return self
 
 
 class EventLogObjectsConfig(StrictModel):
