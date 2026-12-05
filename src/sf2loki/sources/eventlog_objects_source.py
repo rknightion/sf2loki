@@ -40,7 +40,6 @@ import contextlib
 import json
 import logging
 import random
-import re
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -65,12 +64,6 @@ _PAGE_LIMIT = 200
 # Rolling Id tail for the ASC path only. Big Objects keep the whole current
 # boundary and do not carry keys from older timestamps.
 _MAX_CARRIED_IDS = 500
-
-# Fixed-width hex identifiers sort in the same order as their string bounds.
-# Only the tied-timestamp escape needs this domain; ordinary short pages don't.
-_TIE_IDENTIFIER = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-_TIE_FIRST = "00000000-0000-0000-0000-000000000000"
-_TIE_LAST = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
 # Consecutive per-object cycle failures at which the skip log escalates to ERROR.
 _ERROR_LOG_THRESHOLD = 3
@@ -667,40 +660,39 @@ class EventLogObjectsSource:
         timestamp = seed[0].timestamp
         literal = to_soql_datetime_literal(timestamp.isoformat())
         # The original full page already proves the whole domain needs splitting.
-        pending: list[tuple[str, str, bool, list[_BigObjectRow] | None]] = [
-            (_TIE_FIRST, _TIE_LAST, True, seed)
+        pending: list[tuple[str | None, str | None, list[_BigObjectRow] | None]] = [
+            (None, None, seed)
         ]
         expected = boundary_keys | {r.identifier for r in seed}
-        if any(not _TIE_IDENTIFIER.fullmatch(k) for k in expected):
-            raise SoqlError("Big Object tie requires fixed-width hex EventIdentifier values")
         while pending and not stop.is_set():
-            lower, upper, include_lower, page = pending.pop()
+            lower, upper, page = pending.pop()
             if page is None:
-                page = await self._query_big_object_page(
-                    obj,
-                    f"{obj.timestamp_field} = {literal} "
-                    f"AND EventIdentifier >= '{lower}' AND EventIdentifier <= '{upper}'",
-                )
+                where = f"{obj.timestamp_field} = {literal}"
+                if lower is not None:
+                    where += f" AND EventIdentifier >= '{_escape_soql_string(lower)}'"
+                if upper is not None:
+                    where += f" AND EventIdentifier <= '{_escape_soql_string(upper)}'"
+                page = await self._query_big_object_page(obj, where)
             if any(
                 r.timestamp != timestamp
-                or not _TIE_IDENTIFIER.fullmatch(r.identifier)
-                or not lower <= r.identifier <= upper
+                or (lower is not None and r.identifier < lower)
+                or (upper is not None and r.identifier > upper)
                 for r in page
             ):
                 raise SoqlError("Big Object tie page did not respect its timestamp or key bounds")
             if len(page) >= _PAGE_LIMIT:
                 keys = sorted(r.identifier for r in page)
                 pivot = keys[len(keys) // 2]
-                if not lower < pivot < upper:
+                if (lower is not None and pivot <= lower) or (upper is not None and pivot >= upper):
                     raise SoqlError("Big Object tie range cannot be split safely")
                 # The pivot must be returned by its owning leaf before the
-                # other leaf can ignore the overlap.
+                # neighbouring leaf can ignore the overlap.
                 expected.add(pivot)
-                pending.append((pivot, upper, False, None))
-                pending.append((lower, pivot, include_lower, None))
+                pending.append((pivot, upper, None))
+                pending.append((lower, pivot, None))
             else:
                 for row in page:
-                    if include_lower or row.identifier != lower:
+                    if lower is None or row.identifier != lower:
                         expected.discard(row.identifier)
                         yield row
 

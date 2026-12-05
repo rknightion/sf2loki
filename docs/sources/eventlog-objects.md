@@ -137,11 +137,10 @@ boundary but does not ship recorded keys again.
 
 Big Objects reject ascending or compound ordering and have no query locator. The source pages
 newest-first by timestamp, including the last timestamp of each full page in the next query.
-If an entire page shares that timestamp, the source splits the RTEM UUID-style
-`EventIdentifier` range into smaller queries at that timestamp before moving below it. This
-escape requires lower-case, fixed-width hexadecimal keys, as shown in the
-[Salesforce ApiEvent reference](https://developer.salesforce.com/docs/atlas.en-us.platform_events.meta/platform_events/sforce_api_objects_apievent.htm).
-If a returned row has no usable key or timestamp, or a range query cannot drain the boundary,
+If an entire page shares that timestamp, the source uses `EventIdentifier` ranges at that
+timestamp to finish the boundary without an ever-growing exclusion list. It takes the range
+bounds from returned keys and does not assume a fixed identifier format. If a returned row
+has no usable key or timestamp, or a range query cannot drain the boundary,
 the poll fails and retains the stored checkpoint. Check the per-object SOQL warnings for the cause.
 
 The source sweeps the window before shipping, then buffers at most `max_catchup_records`

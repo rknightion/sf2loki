@@ -1391,7 +1391,7 @@ async def test_big_object_more_than_page_limit_ties_drains_completely(
     key = "eventlog_objects:LoginEvent"
     await store.commit(key, "2026-06-30T08:00:00Z")
     tie_ts = "2026-06-30T10:00:00.000+0000"
-    ids = [f"{i:08x}-0000-4000-8000-000000000000" for i in range(tie_count)]
+    ids = [f"000-boundary-{i:04d}" for i in range(tie_count - 1)] + ["zzz-boundary"]
     records = [
         _big_object_row("newer", "2026-06-30T11:00:00.000+0000"),
         *(_big_object_row(identifier, tie_ts) for identifier in reversed(ids)),
@@ -1408,8 +1408,8 @@ async def test_big_object_more_than_page_limit_ties_drains_completely(
         assert where is not None
         clause = where[1]
         partition = re.fullmatch(
-            r"EventDate = (\S+) AND EventIdentifier >= '([^']+)' "
-            r"AND EventIdentifier <= '([^']+)'",
+            r"EventDate = (\S+)(?: AND EventIdentifier >= '([^']+)')?"
+            r"(?: AND EventIdentifier <= '([^']+)')?",
             clause,
         )
         if partition:
@@ -1419,7 +1419,8 @@ async def test_big_object_more_than_page_limit_ties_drains_completely(
                 r
                 for r in records
                 if to_soql_datetime_literal(r["EventDate"]) == ts
-                and lo <= r["EventIdentifier"] <= hi
+                and (lo is None or lo <= r["EventIdentifier"])
+                and (hi is None or r["EventIdentifier"] <= hi)
             ]
         else:
             window = re.fullmatch(r"EventDate >= (\S+)(?: AND EventDate (<|<=) (\S+))?", clause)
