@@ -939,7 +939,9 @@ class App:
         if cfg.coordinate.type == "file_lease":
             fl_cfg = cfg.coordinate.file_lease
             holder = fl_cfg.holder_id or f"{socket.gethostname()}-{os.getpid()}"
-            file_lease = FileLeaseCoordinator(fl_cfg, holder=holder)
+            file_lease = FileLeaseCoordinator(
+                fl_cfg, holder=holder, epoch_floor=getattr(state, "persisted_epoch", None)
+            )
             coordinator = file_lease
             fence = file_lease.check_fence
             # Durable epoch fence for the CAS-less shared-file store: a stale

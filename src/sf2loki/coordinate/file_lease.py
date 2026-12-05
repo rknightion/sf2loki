@@ -25,9 +25,9 @@ contesting in ``_acquire``, and go through the same pause+verify discipline as
 a contested rename in ``_hold`` rather than blindly rewriting).
 
 ``epoch`` is a monotonically increasing integer fence token written into the
-lease: it bumps by one on every *winning* acquire/takeover and is otherwise
-preserved verbatim across renewals in ``_hold``. It is exposed via the
-``epoch`` property so a checkpoint store can reject a stale leader's commit
+lease: each winning acquisition advances it past the previous lease epoch
+and any supplied durable checkpoint epoch. Renewals in ``_hold`` preserve
+it verbatim. The ``epoch`` property lets checkpoint stores reject a stale commit
 even when the leader's local ``is_leader`` boolean hasn't yet noticed it lost
 the lease (see ``base.StateFenceError`` / README HA section).
 """
@@ -93,6 +93,9 @@ class FileLeaseCoordinator:
     (injected in tests); ``sleep`` performs the interval waits (injected so
     tests never sleep for real). ``holder`` is the identity written into the
     lease — the app derives ``hostname-pid`` when config leaves it blank.
+    ``epoch_floor``, when supplied, reads the current durable checkpoint epoch
+    at each claim attempt. If it raises, acquisition fails before the lease is
+    written or the pipeline can start with an unverified epoch.
     """
 
     def __init__(
@@ -102,7 +105,9 @@ class FileLeaseCoordinator:
         holder: str | None = None,
         utcnow: Callable[[], datetime] = _default_utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        epoch_floor: Callable[[], int | None] | None = None,
     ) -> None:
+        self._epoch_floor = epoch_floor
         self._path: Path = cfg.path
         self._ttl: float = cfg.ttl.total_seconds()
         self._renew: float = cfg.renew_interval.total_seconds()
@@ -200,11 +205,28 @@ class FileLeaseCoordinator:
                 continue
             now = self._utcnow()
             if lease is None or lease.expired(now):
-                # Contest the (absent/expired) lease, then verify we won the
-                # rename race before declaring leadership. The new epoch is
-                # one past whatever epoch the lease we're superseding carried
-                # (0 if it was genuinely absent).
-                new_epoch = (lease.epoch if lease is not None else 0) + 1
+                # Reconcile with durable state before contesting the lease.
+                # Guessing when the floor is unreadable could start a pipeline
+                # that pushes to Loki before its first checkpoint is fenced.
+                lease_epoch = lease.epoch if lease is not None else 0
+                floor = None
+                if self._epoch_floor is not None:
+                    try:
+                        floor = self._epoch_floor()
+                    except Exception as exc:
+                        log.error(
+                            "cannot read checkpoint epoch floor; refusing to acquire file lease",
+                            error_type=type(exc).__name__,
+                        )
+                        raise
+                if floor is not None and floor > lease_epoch:
+                    log.warning(
+                        "checkpoint epoch floor exceeds file lease epoch; advancing past it",
+                        lease_epoch=lease_epoch,
+                        checkpoint_epoch=floor,
+                    )
+                    lease_epoch = floor
+                new_epoch = lease_epoch + 1
                 try:
                     self._write(now, new_epoch)
                 except OSError as exc:
@@ -336,13 +358,13 @@ class FileLeaseCoordinator:
         """
         try:
             raw = self._path.read_text()
-        except FileNotFoundError:
+        except FileNotFoundError, UnicodeDecodeError:
             return None
         except OSError as exc:
             raise _LeaseReadError(str(exc)) from exc
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError, UnicodeDecodeError:
+        except json.JSONDecodeError:
             return None
         if not isinstance(data, dict):
             return None
