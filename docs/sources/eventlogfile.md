@@ -29,6 +29,12 @@ Checkpointing is per file: `{last_created, ids}`, carried forward by a file's la
 partially-consumed file resumes without re-emitting already-shipped rows and a crash mid-download
 re-lists from the last committed file.
 
+A bare timestamp is also a valid checkpoint, but has no completed-file IDs. If a checkpoint
+cannot be decoded, the daemon warns and resumes from the configured `lookback`; backfill uses
+its `--since` boundary instead. Files in that window can be replayed. A failed push still
+leaves the stored checkpoint untouched. For a recurring warning, inspect the checkpoint with
+[`sf2loki state show`](../deployment/state.md) before attempting a repair.
+
 ## Pick one interval
 
 Ingest exactly **one** of `Hourly` or `Daily` — they're redundant copies of the same events, so

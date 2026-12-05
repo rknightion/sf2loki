@@ -56,6 +56,7 @@ from sf2loki.salesforce.eventlogfile_client import (
 from sf2loki.shaping import extract_timestamp_checked, promote_labels, route_fields
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
+from sf2loki.sources.eventlogfile_source import _parse_checkpoint
 from sf2loki.state.file_store import FileCheckpointStore
 from sf2loki.transforms import compile_rules
 
@@ -573,22 +574,31 @@ async def _process_event_type(
     listing or download failure just stops this type — see module docstring).
     """
     key = _backfill_checkpoint_key(interval, event_type, org_name)
-    raw = await store.load(key)
+    load_key = key
+    raw = await store.load(load_key)
     if raw is None and org_name and legacy_fallback:
         # Transparent migration, mirroring state/org_view.py's OrgCheckpointView:
         # the first configured org falls back to the pre-existing unprefixed
         # legacy key on a load miss. `key` (already the prefixed form) is what
         # gets committed below, so the next commit completes the migration.
-        raw = await store.load(f"backfill:{interval}:{event_type}")
-    if raw is not None:
-        parsed: dict[str, object] = json.loads(raw)
-        raw_ids = parsed.get("done_ids", [])
+        load_key = f"backfill:{interval}:{event_type}"
+        raw = await store.load(load_key)
+    checkpoint = _parse_checkpoint(raw) if raw is not None else None
+    cursor = _TypeCursor(last_created=None)
+    if checkpoint is not None:
+        last_created, parsed = checkpoint
+        raw_ids = parsed.get("done_ids")
         cursor = _TypeCursor(
-            last_created=(str(parsed["last_created"]) if parsed.get("last_created") else None),
+            last_created=last_created,
             done_ids=[str(i) for i in raw_ids] if isinstance(raw_ids, list) else [],
         )
-    else:
-        cursor = _TypeCursor(last_created=None, done_ids=[])
+    elif raw is not None:
+        msg = (
+            f"{_LOG_PREFIX}: invalid checkpoint {load_key}; restarting this type from --since "
+            "without completed ids. Check the backfill state file if this repeats"
+        )
+        log.warning(msg)
+        print(msg, file=sys.stderr)
 
     sm_fields, label_fields = _resolve_type_overrides(cfg, event_type)
     page_size = cfg.sources.eventlogfile.page_size

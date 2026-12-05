@@ -126,7 +126,7 @@ class EgressGovernor:
         # Daily-budget day-scoped state (initialised in start()).
         self._date: date = self._utcnow().date()
         self._used: int = 0
-        self._paused: bool = False
+        self._pause_waiters: int = 0
         # One-shot latches, re-armed on UTC-day rollover.
         self._warned_80: bool = False
         self._pause_logged: bool = False
@@ -204,28 +204,34 @@ class EgressGovernor:
             )
 
     async def _pause_until_rollover_or_stop(self, stop: asyncio.Event) -> None:
-        self._paused = True
-        self._metrics.egress_paused.set(1)
-        if not self._pause_logged:
-            self._pause_logged = True
-            log.error(
-                "daily byte budget exhausted; pausing pushes until next UTC day",
-                budget=self._budget,
-                used=self._used,
-            )
-        while not stop.is_set():
-            now = self._utcnow()
-            timeout = _seconds_until_next_utc_midnight(now)
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=timeout)
-                return  # stop fired during the pause
-            except TimeoutError:
-                pass
-            if self._utcnow().date() != self._date:
-                self._rollover_to(self._utcnow().date())
-                self._paused = False
+        paused_date = self._date
+        self._pause_waiters += 1
+        try:
+            if self._pause_waiters == 1:
+                self._metrics.egress_paused.set(1)
+            if not self._pause_logged:
+                self._pause_logged = True
+                log.error(
+                    "daily byte budget exhausted; pausing pushes until next UTC day",
+                    budget=self._budget,
+                    used=self._used,
+                )
+            while not stop.is_set():
+                now = self._utcnow()
+                if now.date() != paused_date:
+                    # Another waiter may already have rolled the shared counter forward.
+                    self._maybe_rollover()
+                    return
+                timeout = _seconds_until_next_utc_midnight(now)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=timeout)
+                    return  # stop fired during the pause
+                except TimeoutError:
+                    continue
+        finally:
+            self._pause_waiters -= 1
+            if self._pause_waiters == 0:
                 self._metrics.egress_paused.set(0)
-                return
 
     async def _throttle(self, lines: int, bytes_: int, stop: asyncio.Event) -> None:
         if self._line_bucket is None and self._byte_bucket is None:
@@ -269,7 +275,7 @@ class EgressGovernor:
 
     def degraded_reason(self) -> str | None:
         """Readiness reason while paused by the budget (pause mode only), else None."""
-        if self._budget <= 0 or self._action != "pause" or not self._paused:
+        if self._pause_waiters == 0:
             return None
         next_day = (self._date + timedelta(days=1)).isoformat()
         return f"degraded: daily byte budget exhausted, pushes paused until {next_day}"

@@ -42,6 +42,22 @@ def test_helm_values_config_matches_generator():
     assert values[start:stop] == configdoc.helm_values_config()
 
 
+def test_helm_values_ship_hardened_security_contexts():
+    values = yaml.safe_load((ROOT / "deploy/helm/values.yaml").read_text())
+    pod = values["podSecurityContext"]
+    assert pod["runAsNonRoot"] is True
+    assert pod["runAsUser"] == 10001
+    assert pod["runAsGroup"] == 10001
+    assert pod["fsGroup"] == 10001
+    assert pod["seccompProfile"]["type"] == "RuntimeDefault"
+
+    container = values["securityContext"]
+    assert container["readOnlyRootFilesystem"] is True
+    assert container["allowPrivilegeEscalation"] is False
+    assert container.get("privileged", False) is False
+    assert container["capabilities"]["drop"] == ["ALL"]
+
+
 def _known_keys(model: type[Any]) -> set[str]:
     return set(model.model_fields)
 

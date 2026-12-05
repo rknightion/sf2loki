@@ -9,7 +9,11 @@ against a real in-process gRPC servicer.
 
 from __future__ import annotations
 
+import errno
+import fcntl
+import io
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -19,9 +23,10 @@ import pytest
 import respx
 
 from sf2loki import doctor as doctor_module
-from sf2loki.config import Config
+from sf2loki.config import Config, FileLeaseConfig, FileStateConfig
 from sf2loki.doctor import _auth_failure_hint, run_doctor
 from sf2loki.salesforce._generated import pubsub_api_pb2 as pb
+from sf2loki.state.file_store import FileCheckpointStore
 
 INSTANCE_URL = "https://inst.my.salesforce.com"
 LOGIN_URL = "https://myorg.my.salesforce.com"
@@ -521,6 +526,51 @@ async def test_entitlement_warns_for_type_with_no_files(
     assert "ReportExport" in line
 
 
+@pytest.mark.parametrize(
+    ("interval", "records", "status"),
+    [
+        pytest.param("Hourly", [], "WARN", id="empty-hourly"),
+        pytest.param("Daily", [], "WARN", id="empty-daily"),
+        pytest.param("Hourly", [{"EventType": "Login"}], "PASS", id="populated"),
+    ],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_entitlement_wildcard_reports_discovery(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    interval: str,
+    records: list[dict[str, str]],
+    status: str,
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    respx.get(QUERY_URL).mock(
+        return_value=httpx.Response(200, json={"records": records, "done": True})
+    )
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": False},
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": True, "interval": interval, "event_types": ["*"]},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg))
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("entitlement"))
+
+    assert rc == 0
+    assert line.split()[1] == status
+    assert f"{len(records)} {interval} EventType(s)" in line
+    if not records:
+        assert "check Event Monitoring entitlement" in line
+        if interval == "Hourly":
+            assert "hourly opt-in" in line
+            assert "Daily files" in line
+
+
 # ---------------------------------------------------------------------------
 # Loki check
 # ---------------------------------------------------------------------------
@@ -576,7 +626,7 @@ async def test_loki_401_fails_with_tenant_hint(
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_state_dir_probe_passes_and_cleans_up(
+async def test_state_file_absent_still_passes(
     base_config: Callable[..., Config], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _mock_token_ok()
@@ -592,7 +642,9 @@ async def test_state_dir_probe_passes_and_cleans_up(
 
     assert rc == 0
     assert "PASS" in line
-    assert not (state_dir / ".sf2loki-doctor-probe").exists()
+    assert f"{cfg.state.file.path} does not exist yet" in line
+    assert f"{cfg.state.file.path}.lock does not exist yet" in line
+    assert not list(state_dir.iterdir())
 
 
 @pytest.mark.asyncio
@@ -619,6 +671,160 @@ async def test_state_dir_permission_denied_fails(
     assert rc == 1
     assert "FAIL" in line
     assert "uid 10001" in line
+
+
+def _deny_file_open(
+    monkeypatch: pytest.MonkeyPatch, path: Path, *, write_only: bool = False
+) -> None:
+    """Enforce the test file's mode even if the process can bypass permissions."""
+    real_open = os.open
+    real_io_open = io.open
+
+    def denied(file: Any, *, writing: bool) -> bool:
+        return (
+            (not write_only or writing)
+            and not isinstance(file, int)
+            and os.fsdecode(file) == os.fspath(path)
+        )
+
+    def os_open(file: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if denied(file, writing=flags & os.O_ACCMODE != os.O_RDONLY):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(file, flags, *args, **kwargs)
+
+    def io_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if denied(file, writing=any(flag in mode for flag in "+wax")):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_io_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", os_open)
+    monkeypatch.setattr(io, "open", io_open)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_state_file_unreadable_fails(
+    base_config: Callable[..., Config],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    cfg = base_config()
+    path = cfg.state.file.path
+    config_path = path.parent.parent / "config.yaml"
+    config_path.write_text(cfg.model_dump_json())
+    writer = FileCheckpointStore(path)
+    try:
+        await writer.commit("stream", "checkpoint")
+    finally:
+        writer.close()
+    path.chmod(0o000)
+    _deny_file_open(monkeypatch, path)
+    reader = FileCheckpointStore(path)
+
+    try:
+        with pytest.raises(PermissionError) as error:
+            await reader.load("stream")
+        rc = await run_doctor(config_path, json_output=True)
+    finally:
+        reader.close()
+        path.chmod(0o600)
+
+    assert error.value.filename == path
+    assert rc == 1
+    result = next(
+        row for row in json.loads(capsys.readouterr().out)["checks"] if row["name"] == "state"
+    )
+    assert result["status"] == "FAIL"
+    assert str(path) in result["detail"]
+    assert all(hint in result["detail"] for hint in ("uid 10001", "chmod", "chown"))
+
+
+def test_state_lock_sidecar_unreadable_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = FileStateConfig(path=tmp_path / "checkpoints.json")
+    cfg.path.write_text("{}")
+    lock_path = tmp_path / "checkpoints.json.lock"
+    lock_path.touch()
+    # A read-only open would succeed. The daemon needs both read and write access.
+    lock_path.chmod(0o444)
+    _deny_file_open(monkeypatch, lock_path, write_only=True)
+    try:
+        result = doctor_module._check_state_file(cfg)
+    finally:
+        lock_path.chmod(0o600)
+
+    assert result.status == "FAIL"
+    assert str(lock_path) in result.detail
+    assert "reading and writing" in result.detail
+
+
+def test_state_file_not_a_regular_file_fails(tmp_path: Path) -> None:
+    cfg = FileStateConfig(path=tmp_path / "checkpoints.json")
+    cfg.path.mkdir()
+
+    result = doctor_module._check_state_file(cfg)
+
+    assert result.status == "FAIL"
+    assert str(cfg.path) in result.detail
+    assert "not a regular file" in result.detail
+
+
+def test_state_file_read_only_passes_with_daemon_lock_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Even a configured path that used to be the scratch probe name is safe.
+    cfg = FileStateConfig(path=tmp_path / ".sf2loki-doctor-probe")
+    lock_path = tmp_path / ".sf2loki-doctor-probe.lock"
+    data = b'{"stream": "checkpoint"}'
+    cfg.path.write_bytes(data)
+    cfg.path.chmod(0o444)
+    _deny_file_open(monkeypatch, cfg.path, write_only=True)
+    lock_path.write_bytes(b"sidecar")
+    real_flock = fcntl.flock
+    live_inode = lock_path.stat().st_ino
+
+    def flock(fd: int, operation: int) -> None:
+        assert os.fstat(fd).st_ino != live_inode, "doctor must not flock the real sidecar"
+        real_flock(fd, operation)
+
+    with lock_path.open("r+") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with monkeypatch.context() as patch:
+            patch.setattr(fcntl, "flock", flock)
+            result = doctor_module._check_state_file(cfg)
+        with lock_path.open("r+") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    assert result.status == "PASS"
+    assert f"{cfg.path} is readable;" in result.detail
+    assert f"{lock_path} is readable and writable" in result.detail
+    assert cfg.path.read_bytes() == data
+    assert lock_path.read_bytes() == b"sidecar"
+    assert set(tmp_path.iterdir()) == {cfg.path, lock_path}
+
+
+@pytest.mark.asyncio
+async def test_coordinated_state_does_not_require_the_unused_lock(
+    base_config: Callable[..., Config], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = base_config(coordinate={"type": "file_lease"})
+    path = cfg.state.file.path
+    path.parent.mkdir()
+    path.write_text("{}")
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.touch()
+    _deny_file_open(monkeypatch, lock_path)
+
+    result = await doctor_module._check_state(cfg)
+
+    assert result.status == "PASS"
+    assert f"{path} is readable" in result.detail
+    assert str(lock_path) not in result.detail
 
 
 # ---------------------------------------------------------------------------
@@ -945,20 +1151,17 @@ async def test_coordinator_noop_is_skipped(base_config: Callable[..., Config]) -
 
 
 def test_coordinator_file_lease_dir_writable_passes_and_cleans_up(tmp_path: Path) -> None:
-    from sf2loki.config import FileLeaseConfig
-
     lease_dir = tmp_path / "lease"
     cfg = FileLeaseConfig(path=lease_dir / "leader.lease")
 
     result = doctor_module._check_coordinator_file_lease(cfg)
 
     assert result.status == "PASS"
-    assert not (lease_dir / doctor_module._COORDINATOR_LEASE_PROBE_NAME).exists()
+    assert f"{cfg.path} does not exist yet" in result.detail
+    assert not list(lease_dir.iterdir())
 
 
 def test_coordinator_file_lease_dir_permission_denied_fails(tmp_path: Path) -> None:
-    from sf2loki.config import FileLeaseConfig
-
     lease_dir = tmp_path / "locked"
     lease_dir.mkdir()
     lease_dir.chmod(0o000)
@@ -971,6 +1174,44 @@ def test_coordinator_file_lease_dir_permission_denied_fails(tmp_path: Path) -> N
 
     assert result.status == "FAIL"
     assert "shared, writable storage" in result.detail
+
+
+def test_coordinator_lease_file_unreadable_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = FileLeaseConfig(path=tmp_path / "leader.lease")
+    cfg.path.touch()
+    cfg.path.chmod(0o000)
+    _deny_file_open(monkeypatch, cfg.path)
+
+    try:
+        result = doctor_module._check_coordinator_file_lease(cfg)
+    finally:
+        cfg.path.chmod(0o600)
+
+    assert result.status == "FAIL"
+    assert str(cfg.path) in result.detail
+    assert "no replica can become leader" in result.detail
+
+
+def test_coordinator_readable_lease_is_not_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Using the former probe name also catches accidental writes and unlinks.
+    cfg = FileLeaseConfig(path=tmp_path / ".sf2loki-doctor-coordinator-probe")
+    data = b'{"holder": "replica", "expires_at": "2030-01-01T00:00:00Z", "epoch": 1}'
+    cfg.path.write_bytes(data)
+    cfg.path.chmod(0o444)
+    _deny_file_open(monkeypatch, cfg.path, write_only=True)
+    before = cfg.path.stat()
+
+    result = doctor_module._check_coordinator_file_lease(cfg)
+
+    assert result.status == "PASS"
+    assert f"{cfg.path} is readable" in result.detail
+    assert cfg.path.read_bytes() == data
+    assert cfg.path.stat().st_mtime_ns == before.st_mtime_ns
+    assert list(tmp_path.iterdir()) == [cfg.path]
 
 
 @pytest.mark.asyncio

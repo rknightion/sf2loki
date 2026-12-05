@@ -19,6 +19,8 @@ import fnmatch
 import importlib.util
 import json
 import os
+import stat
+import tempfile
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -66,19 +68,11 @@ from sf2loki.transforms import unsalted_hash_warnings
 # coupling to App's internals beyond the App.build() call itself.
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
 
-# Probe file name for the "state" check (file backend) — deliberately NOT the
-# real state file name: the running daemon may hold an flock on that one.
-_STATE_PROBE_NAME = ".sf2loki-doctor-probe"
-
 # Probe object suffix for the "state" check (s3/gcs backends) — appended to
 # the real key/object name so the probe lives at a doctor-namespaced
 # location in the SAME bucket, never the real checkpoint object.
 _STATE_OBJECT_PROBE_SUFFIX = ".sf2loki-doctor-probe"
 _STATE_OBJECT_PROBE_KEY = "doctor"
-
-# Probe file name for the "coordinator" check (file_lease backend) —
-# deliberately NOT the real lease file: a live leader may be renewing it.
-_COORDINATOR_LEASE_PROBE_NAME = ".sf2loki-doctor-coordinator-probe"
 
 # WARN threshold for the "limits" check: DailyApiRequests remaining/max ratio.
 _LOW_LIMIT_RATIO = 0.2
@@ -309,7 +303,7 @@ async def _check_entitlement(
     http_client: httpx.AsyncClient,
     metrics: Metrics,
 ) -> CheckResult:
-    """Report configured explicit EventTypes that have produced no files."""
+    """Warn about missing explicit EventTypes or an empty wildcard discovery."""
     elf_cfg = cfg.sources.eventlogfile
     if not elf_cfg.enabled:
         return CheckResult("entitlement", "SKIP", "eventlogfile source disabled")
@@ -328,8 +322,15 @@ async def _check_entitlement(
             f"; no {elf_cfg.interval} files found for {', '.join(missing)} — check Event "
             "Monitoring entitlement or the type name"
         )
+    if not produced and any(t.name == EVENT_TYPE_WILDCARD for t in elf_cfg.event_types):
+        detail += "; files may not have arrived yet; check Event Monitoring entitlement"
+        if elf_cfg.interval == "Hourly":
+            detail += (
+                "; check the hourly opt-in in Salesforce Setup or set interval: Daily "
+                "if the org only produces Daily files"
+            )
         return CheckResult("entitlement", "WARN", detail)
-    return CheckResult("entitlement", "PASS", detail)
+    return CheckResult("entitlement", "WARN" if missing else "PASS", detail)
 
 
 # ---------------------------------------------------------------------------
@@ -503,24 +504,53 @@ async def _check_state(cfg: Config) -> CheckResult:
     deployments, which never touch that local directory.
     """
     if cfg.state.store == "file":
-        return _check_state_file(cfg.state.file)
+        return _check_state_file(cfg.state.file, exclusive_lock=cfg.coordinate.type == "noop")
     return await _check_state_object(cfg.state)
 
 
-def _check_state_file(file_cfg: FileStateConfig) -> CheckResult:
-    """Create+lock+delete a probe file in the state directory (never the real state file)."""
-    state_dir = file_cfg.path.parent
-    probe_path = state_dir / _STATE_PROBE_NAME
+def _probe_local_directory(directory: Path, *, lock: bool = False) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    # Create a fresh file atomically. A fixed name might be a configured path
+    # or already in use by another doctor run.
+    fd, probe_path = tempfile.mkstemp(prefix=".sf2loki-doctor-probe-", dir=directory)
     try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(probe_path, os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            os.write(fd, b"sf2loki doctor probe")
-            os.fsync(fd)
+        os.write(fd, b"sf2loki doctor probe")
+        os.fsync(fd)
+        if lock:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        try:
+            os.close(fd)  # releases the probe lock, if taken
         finally:
-            os.close(fd)
+            with contextlib.suppress(OSError):
+                Path(probe_path).unlink()
+
+
+def _probe_existing_file(path: Path, *, writable: bool = False) -> str:
+    """Check access to a regular file without reading, writing or locking it."""
+    flags = os.O_RDWR if writable else os.O_RDONLY
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise OSError("not a regular file")
+        # Do not block opening a FIFO if the path changed after stat().
+        fd = os.open(path, flags | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return f"{path} does not exist yet"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+    finally:
+        os.close(fd)
+    mode = "readable and writable" if writable else "readable"
+    return f"{path} is {mode}"
+
+
+def _check_state_file(file_cfg: FileStateConfig, *, exclusive_lock: bool = True) -> CheckResult:
+    """Probe the directory, then check access to the files the store opens."""
+    state_path = file_cfg.path
+    state_dir = state_path.parent
+    try:
+        _probe_local_directory(state_dir, lock=exclusive_lock)
     except PermissionError as exc:
         return CheckResult(
             "state",
@@ -533,13 +563,38 @@ def _check_state_file(file_cfg: FileStateConfig) -> CheckResult:
         )
     except OSError as exc:
         return CheckResult("state", "FAIL", f"state directory {state_dir} is not usable: {exc}")
-    finally:
-        # Best-effort cleanup only: on the PermissionError path above the
-        # directory may deny unlink too — never let cleanup mask the FAIL
-        # result already produced (or crash a PASS result) by re-raising.
-        with contextlib.suppress(OSError):
-            probe_path.unlink(missing_ok=True)
-    return CheckResult("state", "PASS", f"state directory {state_dir} is writable and lockable")
+
+    detail = f"state directory {state_dir} is writable"
+    if exclusive_lock:
+        detail += " and lockable"
+    try:
+        detail += f"; {_probe_existing_file(state_path)}"
+    except PermissionError as exc:
+        return CheckResult(
+            "state",
+            "FAIL",
+            f"cannot read state file {state_path}: {exc}. The container service runs as uid "
+            "10001; use `chown 10001` and `chmod 640` on the file. Running `sf2loki state set` "
+            "or `sf2loki state delete` as another user can rewrite it with that user's ownership.",
+        )
+    except OSError as exc:
+        return CheckResult("state", "FAIL", f"state file {state_path} is not usable: {exc}")
+
+    if exclusive_lock:
+        lock_path = state_path.with_name(state_path.name + ".lock")
+        try:
+            detail += f"; {_probe_existing_file(lock_path, writable=True)}"
+        except PermissionError as exc:
+            return CheckResult(
+                "state",
+                "FAIL",
+                f"cannot open state lock file {lock_path} for reading and writing: {exc}. "
+                "The container service runs as uid 10001; use `chown 10001` and `chmod 640` "
+                "on the lock file.",
+            )
+        except OSError as exc:
+            return CheckResult("state", "FAIL", f"state lock file {lock_path} is not usable: {exc}")
+    return CheckResult("state", "PASS", detail)
 
 
 def _probe_state_config(state: StateConfig) -> StateConfig:
@@ -620,18 +675,10 @@ async def _check_coordinator(cfg: Config) -> CheckResult:
 
 
 def _check_coordinator_file_lease(cfg: FileLeaseConfig) -> CheckResult:
-    """Create+delete a probe file in the lease directory (never the real lease file —
-    a live leader may be renewing it)."""
+    """Check directory writes and lease readability without contesting the lease."""
     lease_dir = cfg.path.parent
-    probe_path = lease_dir / _COORDINATOR_LEASE_PROBE_NAME
     try:
-        lease_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(probe_path, os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            os.write(fd, b"sf2loki doctor coordinator probe")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        _probe_local_directory(lease_dir)
     except PermissionError as exc:
         return CheckResult(
             "coordinator",
@@ -644,10 +691,19 @@ def _check_coordinator_file_lease(cfg: FileLeaseConfig) -> CheckResult:
         return CheckResult(
             "coordinator", "FAIL", f"lease directory {lease_dir} is not usable: {exc}"
         )
-    finally:
-        with contextlib.suppress(OSError):
-            probe_path.unlink(missing_ok=True)
-    return CheckResult("coordinator", "PASS", f"lease directory {lease_dir} is writable")
+
+    try:
+        detail = _probe_existing_file(cfg.path)
+    except OSError as exc:
+        return CheckResult(
+            "coordinator",
+            "FAIL",
+            f"cannot read lease file {cfg.path}: {exc}. Replicas that cannot read the lease "
+            "keep backing off without contesting it; if all are affected, no replica can "
+            "become leader and ingestion stalls. In the container the service runs as uid "
+            "10001; make the file readable by every replica (check `chown` and `chmod`).",
+        )
+    return CheckResult("coordinator", "PASS", f"lease directory {lease_dir} is writable; {detail}")
 
 
 def _k8s_lease_probe_body(cfg: K8sLeaseConfig) -> dict[str, Any]:

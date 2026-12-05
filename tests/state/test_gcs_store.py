@@ -290,6 +290,25 @@ async def test_non_object_state_document_raises_actionable_error() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [b'{"k1": "v1"', b"\xff\xfe", b'{"k1": "\xed\xa0\x80"}'],
+    ids=["truncated", "invalid-bom", "invalid-utf8-in-json"],
+)
+async def test_load_reports_corrupt_object_without_retrying(body: bytes) -> None:
+    store, backend, _ = make_store()
+    backend._objects[("test-bucket", "sf2loki/state.json")] = (body, 1)
+
+    with pytest.raises(StateObjectCorruptError) as err:
+        await store.load("k1")
+
+    assert "gs://test-bucket/sf2loki/state.json" in str(err.value)
+    assert "restore a known-good copy" in str(err.value)
+    assert backend.download_metadata_calls == 1
+    assert backend.download_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_close_exits_client_context() -> None:
     store, _, factory = make_store()
     await store.load("k1")  # forces the client to be created (entered)
@@ -436,6 +455,107 @@ async def test_commit_survives_two_transient_errors_then_succeeds(
     await store.commit("k1", "v1")
     assert await store.load("k1") == "v1"
     assert calls["n"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["create", "delete"])
+async def test_lost_write_acknowledgement_refreshes_generation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mutation: str
+) -> None:
+    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    store, backend, _ = make_store()
+    if mutation == "delete":
+        await store.commit("k1", "v1")
+    upload = backend.upload
+    conditions = []
+
+    async def drop_first_response(
+        bucket: str, object_name: str, data: bytes, *, parameters: dict[str, str]
+    ) -> dict[str, Any]:
+        conditions.append(parameters["ifGenerationMatch"])
+        result = await upload(bucket, object_name, data, parameters=parameters)
+        if len(conditions) == 1:
+            raise FakeGcsError(500, "internal error")
+        return result
+
+    monkeypatch.setattr(backend, "upload", drop_first_response)
+    if mutation == "delete":
+        await store.delete("k1")
+    else:
+        await store.commit("k1", "v1")
+    await store.commit("k2", "v2")
+
+    first_condition = "0" if mutation == "create" else "1"
+    assert conditions[:2] == [first_condition, first_condition]
+    fresh, _, _ = make_store(backend)
+    assert await fresh.load("k1") == ("v1" if mutation == "create" else None)
+    assert await fresh.load("k2") == "v2"
+    assert any(r.levelname == "WARNING" and "acknowledgement" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner_value", ["same", "different"])
+@pytest.mark.parametrize("retried", [False, True], ids=["first-attempt", "retry"])
+async def test_write_conflict_cannot_adopt_another_writers_generation(
+    monkeypatch: pytest.MonkeyPatch, winner_value: str, *, retried: bool
+) -> None:
+    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    loser, backend, _ = make_store()
+    winner, _, _ = make_store(backend)
+    await loser.load("k1")
+    await winner.commit("k1", winner_value)
+    metadata_reads = backend.download_metadata_calls
+    body_reads = backend.download_calls
+    upload = backend.upload
+    lose_ack = retried
+
+    async def upload_after_failure(
+        bucket: str, object_name: str, data: bytes, *, parameters: dict[str, str]
+    ) -> dict[str, Any]:
+        nonlocal lose_ack
+        if lose_ack:
+            lose_ack = False
+            raise FakeGcsError(500, "internal error")
+        return await upload(bucket, object_name, data, parameters=parameters)
+
+    monkeypatch.setattr(backend, "upload", upload_after_failure)
+    with pytest.raises(StateStoreConflictError):
+        await loser.commit("k1", "same")
+    assert backend.download_metadata_calls == metadata_reads + int(retried)
+    assert backend.download_calls == body_reads + int(retried)
+
+
+@pytest.mark.asyncio
+async def test_recovery_rejects_generation_change_during_body_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    store, backend, _ = make_store()
+    upload = backend.upload
+    download = backend.download
+
+    async def drop_first_response(
+        bucket: str, object_name: str, data: bytes, *, parameters: dict[str, str]
+    ) -> dict[str, Any]:
+        result = await upload(bucket, object_name, data, parameters=parameters)
+        if backend.upload_calls == 1:
+            raise FakeGcsError(500, "internal error")
+        return result
+
+    async def replace_after_read(bucket: str, object_name: str) -> bytes:
+        body = await download(bucket, object_name)
+        await upload(bucket, object_name, b'{"k1":"other"}', parameters={"ifGenerationMatch": "1"})
+        return body
+
+    monkeypatch.setattr(backend, "upload", drop_first_response)
+    monkeypatch.setattr(backend, "download", replace_after_read)
+    with pytest.raises(StateStoreConflictError):
+        await store.commit("k1", "v1")
+    assert backend.upload_calls == 3  # applied, stale retry, competing replacement
+    assert backend.download_calls == 1
 
 
 @pytest.mark.asyncio

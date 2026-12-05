@@ -110,16 +110,78 @@ gen-check:
     done
     echo "generated artifacts are up to date"
 
-# assert the Helm chart rejects replicaCount>1 unless active-passive HA is enabled
+# check the Helm chart's replica and HA ServiceAccount contracts
 [group('infra')]
 [script('bash')]
 helm-render-guard:
     set -euo pipefail
+    # Check each security-context diagnostic without emitting the rendered manifests.
+    opt_out=unsafeAllowPrivilegedSecurityContext
+    failed=0
+    for override in securityContext.privileged=true securityContext.allowPrivilegeEscalation=true \
+        podSecurityContext.runAsNonRoot=false podSecurityContext.runAsUser=0; do
+        if diagnostic=$(helm template sf2loki deploy/helm --set "$override" 2>&1 >/dev/null); then
+            echo "security-context render guard did not reject $override" >&2
+            failed=1
+        elif [[ "$diagnostic" != *"$override"*"$opt_out=true"* ]]; then
+            printf 'Expected the security-context diagnostic for %s, got:\n%s\n' "$override" "$diagnostic" >&2
+            failed=1
+        else
+            grep -F "$override" <<< "$diagnostic"
+            helm template sf2loki deploy/helm --set "$override" --set "$opt_out=true" >/dev/null
+        fi
+    done
+    (( failed == 0 ))
+
+    helm template sf2loki deploy/helm --set securityContext.readOnlyRootFilesystem=false >/dev/null
+    helm template sf2loki deploy/helm --set podSecurityContext.runAsUser=10002 \
+        --set 'securityContext.capabilities.add={NET_BIND_SERVICE}' >/dev/null
+    echo "security-context render checks passed"
+
     if helm template sf2loki deploy/helm --set replicaCount=2 >/dev/null 2>&1; then
         echo "render guard did not fire: replicaCount>1 without ha.enabled must fail" >&2
         exit 1
     fi
     echo "render guard fired as expected"
+
+    ha=(--set ha.enabled=true --set replicaCount=2)
+    reject_default_sa() {
+        local output
+        if output=$(helm template sf2loki deploy/helm "${ha[@]}" "$@" 2>&1); then
+            echo "HA ServiceAccount guard did not fire: $*" >&2
+            return 1
+        fi
+        if [[ "$output" != *serviceAccount.name* || "$output" != *'shared default ServiceAccount'* ]]; then
+            printf 'Expected the HA ServiceAccount diagnostic for %s, got:\n%s\n' "$*" "$output" >&2
+            return 1
+        fi
+    }
+    reject_default_sa --set serviceAccount.create=false
+    reject_default_sa --set serviceAccount.create=false --set serviceAccount.name=default
+    reject_default_sa --set serviceAccount.name=default
+    reject_default_sa --set fullnameOverride=default
+
+    assert_ha_sa() {
+        local expected=$1 manifest subjects
+        shift
+        manifest=$(helm template sf2loki deploy/helm "${ha[@]}" "$@")
+        subjects=$(grep -A2 -Fx 'subjects:' <<< "$manifest")
+        if ! grep -Fxq -e "    name: $expected" -e "    name: \"$expected\"" <<< "$subjects" ||
+            ! grep -Fxq -e "      serviceAccountName: $expected" -e "      serviceAccountName: \"$expected\"" <<< "$manifest"; then
+            echo "expected the HA lease RoleBinding and Deployment to use $expected" >&2
+            return 1
+        fi
+    }
+    assert_ha_sa sf2loki
+    assert_ha_sa sf2loki-external --set serviceAccount.create=false --set serviceAccount.name=sf2loki-external
+
+    standalone=$(helm template sf2loki deploy/helm --set serviceAccount.create=false)
+    if ! grep -Fxq -e '      serviceAccountName: default' -e '      serviceAccountName: "default"' <<< "$standalone" ||
+        grep -Exq 'kind: (Role|RoleBinding)' <<< "$standalone"; then
+        echo "expected the standalone default ServiceAccount fallback without lease RBAC" >&2
+        exit 1
+    fi
+    echo "HA ServiceAccount render checks passed"
 
 # lint the Helm chart and kubeconform-validate every CI permutation with CRD schemas
 [group('infra')]
@@ -140,6 +202,7 @@ helm-lint: helm-render-guard
     }
     validate
     validate --set ha.enabled=true --set replicaCount=2 --set networkPolicy.enabled=true
+    validate --set ha.enabled=true --set replicaCount=2 --set serviceAccount.create=false --set serviceAccount.name=sf2loki-external
     validate --set externalSecrets.enabled=true --set externalSecrets.aws.region=eu-west-1 --set serviceAccount.esoName=sf2loki-eso --set secrets.create=true
 
 # build the sdist and wheel into dist/

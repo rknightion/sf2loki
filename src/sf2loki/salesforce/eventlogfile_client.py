@@ -161,6 +161,9 @@ class EventLogFileClient:
     ) -> list[EventLogFileMeta]:
         """List EventLogFile records for *event_type*/*interval* created since *since*.
 
+        A row without a usable Id fails the listing with :class:`EventLogFileError`
+        rather than returning a partial list that could advance the checkpoint past it.
+
         *since* is a SOQL datetime literal and must NOT be quoted in the generated SOQL
         (CreatedDate is a datetime field, not a string). It is passed through
         :func:`to_soql_datetime_literal` so a raw Salesforce CreatedDate echoed back from
@@ -178,9 +181,13 @@ class EventLogFileClient:
         files: list[EventLogFileMeta] = []
         try:
             async for record in self._soql.query(soql):
+                file_id = record.get("Id")
+                if not isinstance(file_id, str) or not file_id.strip():
+                    self._metrics.eventlogfile_download_errors.labels(reason="listing").inc()
+                    raise EventLogFileError("EventLogFile listing contains a missing or invalid Id")
                 files.append(
                     EventLogFileMeta(
-                        id=str(record["Id"]),
+                        id=file_id,
                         event_type=str(record.get("EventType", event_type)),
                         interval=str(record.get("Interval", interval)),
                         log_date=str(record.get("LogDate", "")),
@@ -289,7 +296,7 @@ class EventLogFileClient:
             async with self._client.stream("GET", url, headers=headers) as response:
                 self._record_server_date(response)
                 if response.status_code == 401 and attempt == 0:
-                    self._tokens.invalidate()
+                    self._tokens.invalidate(tok)
                     tok = await self._tokens.token()
                     continue
 
