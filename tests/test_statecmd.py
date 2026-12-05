@@ -7,12 +7,13 @@ Three layers:
    lock-refusal-unless-`--force`, and object-store conflict-safety, with
    `build_store` monkeypatched (mirrors tests/test_doctor.py's pattern) so
    s3/gcs paths run without the optional extras installed.
-3. `cli.main`'s `state` subcommand argument parsing/dispatch, in
-   tests/test_cli.py (not here).
+3. `cli.main`'s forced fence-epoch repair against a real file. General
+   `state` argument parsing and dispatch are covered in tests/test_cli.py.
 """
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -498,6 +499,26 @@ async def test_run_state_set_refuses_reserved_key(
     rc = await run_state_set(cfg_path, "__fence_epoch__", "99")
     assert rc != 0
     assert "reserved" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["99", "-1", "invalid"], ids=["valid", "negative", "not-integer"])
+def test_state_cli_force_repairs_only_valid_file_epoch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    from sf2loki.cli import main
+
+    cfg_path = _file_config(tmp_path)
+    path = tmp_path / "state.json"
+    path.write_text('{"cursor":"previous","__fence_epoch__":"broken"}')
+    rc = main(["--config", str(cfg_path), "state", "set", "__fence_epoch__", value, "--force"])
+    state = json.loads(path.read_text())
+    if value == "99":
+        assert rc == 0
+        assert state == {"cursor": "previous", "__fence_epoch__": "99"}
+    else:
+        assert rc != 0
+        assert "non-negative integer" in capsys.readouterr().err
+        assert state == {"cursor": "previous", "__fence_epoch__": "broken"}
 
 
 @pytest.mark.asyncio

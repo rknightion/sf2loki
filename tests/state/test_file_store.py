@@ -285,6 +285,13 @@ async def test_exclusive_lock_default_true_still_fails_fast(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
+async def test_persisted_epoch_is_absent_for_a_missing_file_or_key(tmp_path: Path) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json", exclusive_lock=False)
+    assert store.persisted_epoch() is None
+    await store.commit("k", "v")
+    assert store.persisted_epoch() is None
+
+
 @pytest.mark.asyncio
 async def test_commit_records_epoch_when_set(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
