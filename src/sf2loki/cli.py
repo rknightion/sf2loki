@@ -161,7 +161,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--concurrency",
         type=int,
         default=2,
-        help="Concurrent file downloads (each spools up to 8 MiB).",
+        help=(
+            "Maximum open files, including the file being pushed (spools roll to disk after "
+            "8 MiB each; rows stream into one batch at a time)."
+        ),
     )
     backfill_parser.add_argument(
         "--org",
