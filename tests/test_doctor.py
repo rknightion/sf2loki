@@ -1699,6 +1699,26 @@ async def test_coordinator_k8s_lease_dispatches_from_check_coordinator(
     assert result.status == "PASS"
 
 
+@pytest.mark.parametrize("missing", [False, True], ids=["existing", "missing"])
+async def test_doctor_names_k8s_shared_file_topology_and_requires_a_lease(
+    base_config: Callable[..., Config], monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    cfg = base_config(state={"store": "file"}, coordinate={"type": "k8s_lease"})
+    api = _FakeK8sApi(read_error=_FakeK8sApiException(404) if missing else None)
+    monkeypatch.setattr(doctor_module.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(
+        doctor_module, "_default_k8s_api_factory", lambda cfg: _fake_k8s_api_factory(api)
+    )
+
+    result = await doctor_module._check_coordinator(cfg)
+
+    assert result.status == ("FAIL" if missing else "WARN")
+    assert "k8s_lease" in result.detail and "state.store=file" in result.detail
+    assert not api.create_calls
+    if not missing:
+        assert api.replace_calls[0]["dry_run"] == "All"
+
+
 # ---------------------------------------------------------------------------
 # Limits check
 # ---------------------------------------------------------------------------
