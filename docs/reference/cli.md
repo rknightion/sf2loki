@@ -52,10 +52,17 @@ sf2loki --check --config config.yaml
 
 Live end-to-end preflight: authenticates for real, checks the integration user's permissions,
 probes Pub/Sub topic reachability, reports which configured EventLogFile types the org has
-produced files for, and pushes exactly **one** test line to Loki (labelled
-`source=sf2loki-doctor`) to confirm the write path. Prints a PASS/WARN/FAIL table and exits `1`
-if anything FAILed, `0` otherwise (WARNs are fine). Checks run in dependency order; a check whose
-dependency FAILed reports SKIP instead of failing confusingly.
+produced files for, and pushes a synthetic test line to Loki. The probe uses deployment labels
+for the selected org (omitting an unknown `sf_org_id`) and `source=sf2loki-doctor`. The probe
+carries a sample metadata field when a source is enabled or the config selects metadata fields.
+Enabled sources can send built-in metadata, such as log level, even without explicit field
+routing. The probe checks backend acceptance, not Salesforce field mapping.
+If Loki returns HTTP 400 for a probe with structured metadata, `doctor` tries the same line once
+without metadata. A bare line that succeeds in this case still produces a Loki FAIL.
+
+`doctor` prints a PASS/WARN/FAIL table and exits `1` if anything FAILed, `0` otherwise (WARNs are
+fine). Checks that need a failed dependency report SKIP; the Loki check still runs if Salesforce
+authentication fails.
 
 Run `doctor` as the service user with the same mounts. For file-backed state and file leases,
 it uses scratch files to test the directories and checks that the service can open the
