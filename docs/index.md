@@ -49,8 +49,8 @@ docker run --rm -v "$(pwd)/config.yaml:/etc/sf2loki/config.yaml:ro" \
 - **S3 and GCS checkpoint stores** — for stateless deployments (Fargate, Cloud Run, ECS with
   ephemeral storage) that can't mount a persistent volume, with compare-and-swap commits so two
   instances can't silently clobber each other's checkpoints.
-- **Active-passive HA** — a shared file lease or a Kubernetes `coordination.k8s.io` `Lease` elects
-  exactly one leader, with commit fencing so a stale leader can't race the new one's checkpoints.
+- **[Active-passive HA](deployment/high-availability.md)** - a shared file, Kubernetes,
+  S3 or GCS lease elects the leader. Delivery remains at-least-once during takeover.
 - **OTLP self-metrics** — connector health and Salesforce org limits (API usage, storage,
   streaming events) push via OTLP/HTTP, no scrape port needed.
 - **PII redaction and sampling** — declarative hash/mask/drop-field/drop-row/regex transforms plus

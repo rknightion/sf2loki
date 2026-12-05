@@ -12,6 +12,7 @@ Salesforce probes; independent local and deployment checks still run.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fcntl
 import importlib.util
@@ -21,7 +22,8 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import AsyncGenerator, Callable, Sequence
+import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -34,6 +36,8 @@ from sf2loki.app import App, build_static_labels, deployment_static_labels
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
+    LEASE_PROBE_PREFIX,
+    STATE_PROBE_SUFFIX,
     Config,
     ConfigError,
     FileLeaseConfig,
@@ -50,6 +54,9 @@ from sf2loki.config import (
     select_org,
     telemetry_headers,
 )
+from sf2loki.coordinate._object_lease import _AccessDenied, _Adapter, _Conflict
+from sf2loki.coordinate.gcs_lease import _gcs_client, _GcsAdapter
+from sf2loki.coordinate.s3_lease import _s3_client, _S3Adapter
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import redact_url_userinfo, url_userinfo_warnings
 from sf2loki.obs.metrics import Metrics
@@ -72,10 +79,6 @@ from sf2loki.transforms import unsalted_hash_warnings
 # coupling to App's internals beyond the App.build() call itself.
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
 
-# Probe object suffix for the "state" check (remote backends) — appended to
-# the real key/object name so the probe lives at a doctor-namespaced
-# location in the SAME bucket, never the real checkpoint object.
-_STATE_OBJECT_PROBE_SUFFIX = ".sf2loki-doctor-probe"
 _STATE_OBJECT_PROBE_KEY = "doctor"
 
 # WARN threshold for the "limits" check: DailyApiRequests remaining/max ratio.
@@ -702,17 +705,17 @@ def _probe_state_config(state: StateConfig) -> StateConfig:
     so the probe never reads or writes the real checkpoint document.
     """
     if state.store == "s3":
-        probe_key = f"{state.s3.key}{_STATE_OBJECT_PROBE_SUFFIX}"
+        probe_key = f"{state.s3.key}{STATE_PROBE_SUFFIX}"
         probe_s3 = state.s3.model_copy(update={"key": probe_key})
         return state.model_copy(update={"s3": probe_s3})
     if state.store == "gcs":
         probe_gcs = state.gcs.model_copy(
-            update={"object_name": f"{state.gcs.object_name}{_STATE_OBJECT_PROBE_SUFFIX}"}
+            update={"object_name": f"{state.gcs.object_name}{STATE_PROBE_SUFFIX}"}
         )
         return state.model_copy(update={"gcs": probe_gcs})
     if state.store == "azure":
         probe_azure = state.azure.model_copy(
-            update={"blob_name": f"{state.azure.blob_name}{_STATE_OBJECT_PROBE_SUFFIX}"}
+            update={"blob_name": f"{state.azure.blob_name}{STATE_PROBE_SUFFIX}"}
         )
         return state.model_copy(update={"azure": probe_azure})
     return state
@@ -775,6 +778,8 @@ async def _check_coordinator(cfg: Config) -> CheckResult:
         )
     if coord.type == "file_lease":
         return _check_coordinator_file_lease(coord.file_lease)
+    if coord.type in {"s3_lease", "gcs_lease"}:
+        return await _check_coordinator_object_lease(cfg)
     shared_file = cfg.state.store == "file"
     result = await _check_coordinator_k8s_lease(coord.k8s_lease, shared_file=shared_file)
     if not shared_file:
@@ -785,6 +790,103 @@ async def _check_coordinator(cfg: Config) -> CheckResult:
         detail=f"k8s_lease with state.store=file needs the same shared checkpoint file "
         f"on every replica; this probe cannot verify the mount. {result.detail}",
     )
+
+
+async def _check_coordinator_object_lease(cfg: Config) -> CheckResult:
+    """Use the runtime transport, but never open the live lease or checkpoint."""
+    key = f"{LEASE_PROBE_PREFIX}{uuid.uuid4().hex}"
+    try:
+        async with asyncio.timeout(30):
+            if cfg.coordinate.type == "s3_lease":
+                s3 = cfg.coordinate.s3_lease.model_copy(update={"key": key})
+                async with _s3_client(s3) as client:
+
+                    async def remove_s3(version: str) -> None:
+                        await client.delete_object(Bucket=s3.bucket, Key=key, IfMatch=version)
+
+                    return await _probe_object_lease(_S3Adapter(client, s3), remove_s3)
+            gcs = cfg.coordinate.gcs_lease.model_copy(update={"object_name": key})
+            async with _gcs_client(gcs) as client:
+
+                async def remove_gcs(version: str) -> None:
+                    await client.delete(gcs.bucket, key, params={"ifGenerationMatch": version})
+
+                return await _probe_object_lease(_GcsAdapter(client, gcs), remove_gcs)
+    # SDK setup and shutdown failures belong to this row. Raw errors may contain secrets.
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(
+            "coordinator",
+            "FAIL",
+            f"cannot open or close the object lease probe ({type(exc).__name__})",
+        )
+
+
+async def _probe_object_lease(
+    adapter: _Adapter, remove: Callable[[str], Awaitable[None]]
+) -> CheckResult:
+    created, updated = b'{"probe":1}', b'{"probe":2}'
+    version: str | None = None
+    stage = "create-only write"
+    access_denied = False
+
+    async def expect_rejection(body: bytes, expected: str | None) -> None:
+        nonlocal version
+        try:
+            version = await adapter.write(body, expected=expected)
+        except _Conflict as exc:
+            if exc.status != 412:
+                raise
+        else:
+            msg = "the endpoint accepted a write with an unmet precondition"
+            raise ValueError(msg)
+
+    try:
+        async with asyncio.timeout(15):
+            version = await adapter.write(created, expected=None)
+            stage = "read back bytes and version"
+            observed = await adapter.read()
+            if observed is None or observed.body != created or observed.version != version:
+                msg = "the probe read did not match the acknowledged write"
+                raise ValueError(msg)
+            stage = "duplicate create rejection"
+            await expect_rejection(updated, None)
+            stage = "exact-version update"
+            version = await adapter.write(updated, expected=observed.version)
+            if version == observed.version:
+                msg = "the probe update did not return a new version"
+                raise ValueError(msg)
+            stage = "stale-version rejection"
+            await expect_rejection(created, observed.version)
+    except _AccessDenied as exc:
+        access_denied = True
+        result = CheckResult("coordinator", "FAIL", f"{stage}: {exc}")
+    # No raw SDK messages here (request URLs or auth errors can contain secrets).
+    except Exception as exc:  # noqa: BLE001
+        result = CheckResult(
+            "coordinator",
+            "FAIL",
+            f"object lease probe failed at {stage} ({type(exc).__name__}); "
+            "check permissions and conditional-write support",
+        )
+    else:
+        result = CheckResult(
+            "coordinator",
+            "PASS",
+            "create-only write, versioned read/update and stale-version rejection OK",
+        )
+    if version is not None and not access_denied:
+        try:
+            async with asyncio.timeout(5):
+                await remove(version)
+        # Cleanup is version-conditional and cannot guess past an ambiguous acknowledgement.
+        except Exception:  # noqa: BLE001
+            return replace(
+                result,
+                status="FAIL",
+                detail=f"{result.detail}; probe cleanup failed; "
+                "check delete permissions and lifecycle for the doctor probe prefix",
+            )
+    return result
 
 
 def _check_coordinator_file_lease(cfg: FileLeaseConfig) -> CheckResult:

@@ -301,16 +301,17 @@ real `Coordinator` with zero changes to sources, sink, or state:
   step. Staleness is judged on each replica's own monotonic clock against `resourceVersion`
   changes, not the Lease's wall-clock `renewTime` — so cross-host clock skew can't cause a
   premature or delayed takeover.
+- **`S3LeaseCoordinator` / `GcsLeaseCoordinator`** - elect a leader on a separate
+  object using S3 ETags or GCS generations as conditional-write tokens. The observer
+  times how long the version stays unchanged, not when the leader says it expires.
+  This fits stateless platforms without Kubernetes or a shared volume.
 
-Both wire into checkpoint commits via **fencing**: `StateFenceError` (defined in
-`coordinate/base.py`) is raised when an instance that has lost leadership — e.g. during a GC pause
-— tries to commit a checkpoint anyway. `app.py` plugs a coordinator's fence check into the state
-store via the store's duck-typed `set_fence(...)` hook, so a stale leader can never advance
-checkpoints and race the new leader. A fenced commit is not data loss: the batch already landed in
-Loki, so the cost is at most a bounded re-ingest (up to one lease `ttl`/`lease_duration`) after the
-new leader resumes — the same at-least-once guarantee that governs ordinary retries. The S3/GCS
-stores don't need the epoch/fence mechanism at all: their own ETag/generation compare-and-swap
-already rejects a losing writer independently.
+`app.py` connects a coordinator's local fence to the store's optional `set_fence(...)`
+without extending either protocol. `StateFenceError` refuses new checkpoint commits
+once the local confirmation is no longer valid. Object-lease epochs are diagnostic;
+checkpoints check their own version, not the lease object's version. A handover
+cannot revoke a checkpoint write or Loki push already admitted. See the
+[at-least-once boundary](deployment/high-availability.md#fencing) for what that permits.
 
 See [High Availability](deployment/high-availability.md) for the full failover walkthrough,
 config, and the `/readyz`-vs-`/healthz` probe split that makes a standby's permanent `503` safe.

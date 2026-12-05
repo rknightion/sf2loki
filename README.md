@@ -625,33 +625,24 @@ compose `stop_grace_period`) if you raise `shutdown_grace`.
 
 **Run exactly one ACTIVE replica** (stop-then-start rollout, not overlapping) — the Pub/Sub API
 delivers events independently per subscriber connection, so a second active instance
-double-delivers. For automatic failover, run an active-passive pair with the file-lease or
-Kubernetes-Lease coordinator (next section); see [the HA docs](docs/deployment/high-availability.md)
-for the full HA/replica model.
+double-delivers. For automatic failover, choose a [file, Kubernetes or object-store
+lease](docs/deployment/high-availability.md) and run an active-passive pair.
 
 > **Loki requirement**: structured metadata needs schema **v13 + TSDB + `allow_structured_metadata:
 > true`** (default on Grafana Cloud; must be enabled self-hosted / in Alloy's Loki).
 
 ## High availability (active-passive)
 
-By default sf2loki runs standalone: a single instance is always the leader and streams
-continuously. For hands-off failover, run **two replicas** in an active-passive pair coordinated by
-a **file lease** on shared storage. Exactly one replica (the leader) ingests at a time; the other
-stands by and takes over within one lease `ttl` if the leader dies.
+By default sf2loki runs standalone. For automatic failover, run **two replicas** with a
+shared lease and shared checkpoints. Pick a file lease on shared storage, a Kubernetes
+Lease on Kubernetes, or an S3 or GCS lease on a stateless platform. Delivery is
+[at-least-once](docs/deployment/high-availability.md#fencing): in-flight work can overlap
+or be replayed when the standby takes over.
 
-The leader owns a small JSON lease file — `{holder, expires_at, epoch}` — on storage shared by both
-replicas (NFS/EFS/a shared volume), renewing it every `renew_interval`; the standby polls the lease
-and takes over once it has gone stale. Takeover is resolved by atomic tmp+rename with a verification
-re-read, so two standbys contending for an expired lease never both win. Failover is protected by
-**fencing**: `epoch` is a fence token that increments on every winning acquire/takeover, and the
-**shared-file checkpoint store re-reads the lease fresh at commit time** (bypassing its own cache) to
-reject a commit whose writer's epoch is behind the lease's current epoch — this catches a stale
-leader even before its own local "am I still the leader?" flag has caught up (which only refreshes
-once per `renew_interval`), so a leader that lost the lease during a GC or scheduling pause cannot
-race the new leader's checkpoints. The remote state stores don't need the epoch mechanism: their own
-ETag/generation-preconditioned compare-and-swap already rejects a losing writer independently.
-Semantics are **at-least-once**: a mid-batch takeover may re-ingest up to one `ttl` of events, but
-acknowledged data is never lost.
+### Shared-file lease
+
+Use a file lease when both replicas mount the same writable storage. The standby
+polls the lease file and takes over once it goes stale.
 
 ```yaml
 coordinate:
@@ -676,19 +667,38 @@ Operational caveats:
   comfortably exceed worst-case inter-host clock skew.
 - **Failover time = `ttl`.** Lower it for faster takeover, at the cost of tighter clock-skew and
   renew-latency margins (`renew_interval` must stay below `ttl/2`).
-- **Duplicates, not loss.** Expect a bounded re-ingest window (up to one `ttl`) around a takeover;
-  downstream should tolerate duplicate log lines.
 
-Observability: `sf2loki_leader` is `1` on the active leader (and on any standalone instance), `0`
-on the standby — `sum(sf2loki_leader)` should always be exactly `1`, and the shipped alert pack
-fires on anything else (leaderless gap or split-brain). The standby reports `503 standby` on
-`/readyz` (a load balancer routes only to the leader) while staying `200` on `/healthz`.
+Observability: `sf2loki_leader` is `1` on the active leader (and on any standalone
+instance), `0` on the standby. The standby reports `503 standby` on `/readyz` while
+staying `200` on `/healthz`.
 
 > **Sharp edge — `/readyz` on the standby is 503 forever, by design.** That's correct for a load
 > balancer / target-group health check (routes traffic only to the leader), but it is **never**
 > safe as a liveness/instance-restart check on an HA replica — a restart-on-`/readyz`-failure
 > policy restart-loops the standby forever and defeats failover. See the ECS paragraph above and
 > the Kubernetes probes below for the concrete readiness-vs-liveness split.
+
+### Stateless HA (object lease)
+
+For example, run both ECS Fargate tasks with the `sf2loki[s3]` extra and these
+settings. They share one checkpoint key and compete for a different lease key:
+
+```yaml
+state:
+  store: s3
+  s3:
+    bucket: example-checkpoints
+    key: connector/state.json
+coordinate:
+  type: s3_lease
+  s3_lease:
+    bucket: example-checkpoints
+    key: connector/leader.lease
+```
+
+For GCS, use `gcs_lease` and `sf2loki[gcs]`. See [High Availability](docs/deployment/high-availability.md#operating-an-object-lease)
+for provider permissions, `doctor` probes and lifecycle rules. A lease change is not
+an atomic fence for a separate checkpoint object or a Loki push.
 
 ### Kubernetes-native (Lease coordinator)
 
