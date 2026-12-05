@@ -1,9 +1,8 @@
 """`sf2loki backfill`: one-shot historical EventLogFile backfill into Loki.
 
-Separate from the daemon: its own state file (the daemon holds an exclusive
-flock on the main one) with a ``backfill:`` checkpoint namespace, so it is
-resumable and safe to run while the service is up. Solves Loki's out-of-order
-window explicitly — either distinct ``backfill="true"`` streams (default) or
+Resumable and safe to run alongside the daemon: uses the configured state
+backend with a separate checkpoint document and a ``backfill:`` key namespace.
+Solves Loki's out-of-order window with distinct ``backfill="true"`` streams (default) or
 ingest-time timestamps with the true event time in structured metadata.
 
 Checkpoint format (JSON, per ``backfill:{interval}:{event_type}`` key —
@@ -33,10 +32,13 @@ page (or the ``until`` cutoff) signals the window is exhausted.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -44,7 +46,13 @@ from typing import Any
 import httpx
 
 from sf2loki.auth.jwt_auth import TokenProvider
-from sf2loki.config import EVENT_TYPE_WILDCARD, Config, EventLogFileTypeConfig
+from sf2loki.config import (
+    EVENT_TYPE_WILDCARD,
+    Config,
+    ConfigError,
+    EventLogFileTypeConfig,
+    StateConfig,
+)
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics
@@ -57,12 +65,16 @@ from sf2loki.shaping import extract_timestamp_checked, promote_labels, route_fie
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.eventlogfile_source import _parse_checkpoint
-from sf2loki.state.file_store import FileCheckpointStore
+from sf2loki.state import build_store
+from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
 
 log = get_logger(__name__)
 
 _LOG_PREFIX = "sf2loki backfill"
+
+# Same bad-config exit code as the CLI's other entry points.
+_CONFIG_ERROR_EXIT_CODE = 2
 
 # Same shared-client timeout as the daemon (app.py._HTTP_TIMEOUT) — large ELF
 # blobs and slow Loki pushes churn as transport errors under httpx's 5s default.
@@ -407,7 +419,7 @@ async def _process_file(
     key: str,
     cfg: Config,
     sink: LokiSink,
-    store: FileCheckpointStore,
+    store: CheckpointStore,
     metrics: Metrics,
     sm_fields: Sequence[str],
     label_fields: Sequence[str],
@@ -491,7 +503,7 @@ async def _process_files(
     cfg: Config,
     client: EventLogFileClient,
     sink: LokiSink,
-    store: FileCheckpointStore,
+    store: CheckpointStore,
     metrics: Metrics,
     sm_fields: Sequence[str],
     label_fields: Sequence[str],
@@ -554,7 +566,7 @@ async def _process_event_type(
     cfg: Config,
     client: EventLogFileClient,
     sink: LokiSink,
-    store: FileCheckpointStore,
+    store: CheckpointStore,
     metrics: Metrics,
     since: datetime,
     until: datetime | None,
@@ -716,6 +728,28 @@ def _print_summary(stats: _RunStats, metrics: Metrics, elapsed: float) -> None:
     )
 
 
+def _backfill_state_config(state: StateConfig) -> StateConfig:
+    """Keep backend settings but isolate the document from the daemon's lock or CAS."""
+    if state.store == "s3":
+        s3 = state.s3.model_copy(update={"key": f"{state.s3.key}-backfill"})
+        return state.model_copy(update={"s3": s3})
+    if state.store == "gcs":
+        gcs = state.gcs.model_copy(update={"object_name": f"{state.gcs.object_name}-backfill"})
+        return state.model_copy(update={"gcs": gcs})
+    path = state.file.path
+    target = path.with_name(f"{path.stem}-backfill{path.suffix}")
+    return state.model_copy(update={"file": state.file.model_copy(update={"path": target})})
+
+
+async def _close_store(store: CheckpointStore) -> None:
+    # The file backend releases its flock synchronously; the cloud clients are async.
+    close = getattr(store, "close", None)
+    if close is not None:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+
+
 async def run_backfill(
     cfg: Config,
     *,
@@ -744,32 +778,54 @@ async def run_backfill(
     deployment resumes from its pre-existing unprefixed state.
     """
     assert cfg.salesforce is not None, "run_backfill needs a single-org config view"
-    _warn_retention(since, ingest_timestamps)
-
-    sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-    loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-    metrics = Metrics()
-    tokens = TokenProvider(cfg.salesforce, sf_http, metrics=metrics)
-    client = EventLogFileClient(cfg.salesforce, tokens, sf_http, metrics=metrics)
-    sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics)
-
-    state_path = cfg.state.file.path
-    backfill_state_path = state_path.with_name(f"{state_path.stem}-backfill{state_path.suffix}")
-    store = FileCheckpointStore(backfill_state_path)
-
-    stats = _RunStats()
-    ingest_clock = _IngestClock(datetime.now(UTC))
-    static_labels = dict(cfg.sink.loki.labels)
-    # Same redaction/filter rules the daemon's EventLogFile source applies —
-    # backfilled history must not leak fields the live path redacts.
-    salt = cfg.sources.transform_salt.get_secret_value() if cfg.sources.transform_salt else ""
-    pipeline = compile_rules(
-        cfg.sources.eventlogfile.transforms, salt=salt, source="eventlogfile", metrics=metrics
-    )
-    row_filter: RowFilter = pipeline.apply if pipeline else _apply_row_filters
-    t0 = time.monotonic()
-    exit_code = 0
+    state = _backfill_state_config(cfg.state)
     try:
+        store = build_store(state)
+    except ConfigError as exc:
+        print(
+            f"{_LOG_PREFIX}: {exc} "
+            f"(for pip, install the extra: pip install 'sf2loki[{state.store}]')",
+            file=sys.stderr,
+        )
+        return _CONFIG_ERROR_EXIT_CODE
+
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(_close_store, store)
+        if state.store == "file":
+            # Load the document and acquire the sidecar lock before any network I/O.
+            # This also keeps the OSError handler scoped to the file backend.
+            try:
+                await store.load("")
+            except OSError as exc:
+                print(
+                    f"{_LOG_PREFIX}: cannot use state directory {state.file.path.parent} "
+                    f"as uid {os.geteuid()}: {exc.strerror or exc}. "
+                    "Set state.file.path to a readable, writable location or fix its permissions.",
+                    file=sys.stderr,
+                )
+                return _CONFIG_ERROR_EXIT_CODE
+
+        _warn_retention(since, ingest_timestamps)
+        sf_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
+        loki_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
+        metrics = Metrics()
+        tokens = TokenProvider(cfg.salesforce, sf_http, metrics=metrics)
+        client = EventLogFileClient(cfg.salesforce, tokens, sf_http, metrics=metrics)
+        sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics)
+        stack.push_async_callback(sink.aclose)
+
+        stats = _RunStats()
+        ingest_clock = _IngestClock(datetime.now(UTC))
+        static_labels = dict(cfg.sink.loki.labels)
+        # Same redaction/filter rules the daemon's EventLogFile source applies —
+        # backfilled history must not leak fields the live path redacts.
+        salt = cfg.sources.transform_salt.get_secret_value() if cfg.sources.transform_salt else ""
+        pipeline = compile_rules(
+            cfg.sources.eventlogfile.transforms, salt=salt, source="eventlogfile", metrics=metrics
+        )
+        row_filter: RowFilter = pipeline.apply if pipeline else _apply_row_filters
+        t0 = time.monotonic()
+        exit_code = 0
         resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
         for event_type in resolved_types:
             ok = await _process_event_type(
@@ -794,11 +850,6 @@ async def run_backfill(
             if not ok:
                 exit_code = 1
                 break
-    finally:
-        store.close()
-        await sink.aclose()
-        await sf_http.aclose()
-        await loki_http.aclose()
 
     _print_summary(stats, metrics, time.monotonic() - t0)
     return exit_code

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Never
@@ -36,6 +37,55 @@ sink:
 """.lstrip()
     )
     return p
+
+
+def test_backfill_reports_missing_s3_extra(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _valid_config(tmp_path)
+    blocker = tmp_path / "unused-local"
+    blocker.touch()
+    state_dir = blocker / "state"
+    path.write_text(
+        path.read_text() + "state:\n  store: s3\n  s3:\n    bucket: test-bucket\n"
+        f"  file:\n    path: {state_dir / 'state.json'}\n"
+    )
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args: None if name == "aiobotocore" else find_spec(name, *args),
+    )
+
+    rc = main(
+        ["--config", str(path), "backfill", "--since", "2026-06-01", "--event-types", "Login"]
+    )
+
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "install the extra: pip install 'sf2loki[s3]'" in err
+    assert "Traceback" not in err
+    assert not state_dir.exists()
+
+
+def test_backfill_reports_unusable_file_state_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _valid_config(tmp_path)
+    state_dir = tmp_path / "not-a-directory"
+    state_dir.touch()  # A file at the directory path fails even if pytest runs as root.
+    path.write_text(path.read_text() + f"state:\n  file:\n    path: {state_dir / 'state.json'}\n")
+
+    rc = main(
+        ["--config", str(path), "backfill", "--since", "2026-06-01", "--event-types", "Login"]
+    )
+
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert len(err.splitlines()) == 1
+    assert str(state_dir) in err
+    assert "uid" in err
+    assert "Traceback" not in err
 
 
 def test_check_ok_returns_zero(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

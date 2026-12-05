@@ -79,8 +79,10 @@ for what to check, or [Troubleshooting](../troubleshooting.md) for other WARN/FA
 
 ## `sf2loki backfill`
 
-One-shot, resumable historical EventLogFile backfill into Loki. Uses its own checkpoint file (a
-`-backfill` sibling of the daemon's state file), so it's safe to run alongside the running service.
+One-shot, resumable historical EventLogFile backfill into Loki. Uses the configured checkpoint
+backend, but writes to a separate target: a `-backfill` sibling file (before the extension),
+an S3 key ending in `-backfill`, or a GCS object name ending in `-backfill`. See the
+[backfill checkpoint runbook](../deployment/state.md#backfill-checkpoints) for upgrade guidance.
 
 | Flag | Default | Description |
 |---|---|---|
