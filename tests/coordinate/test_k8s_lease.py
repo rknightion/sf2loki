@@ -208,6 +208,34 @@ async def test_read_existing_lease() -> None:
     assert lease.resource_version == "1"
 
 
+async def test_read_error_is_treated_as_absent_without_clobbering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = FakeLeaseAdapter()
+    adapter.seed("A", _BASE, 30)
+    read = adapter.read_lease
+    before = await read()
+    assert before is not None and before.holder == "A"
+    stop = asyncio.Event()
+    coord = _coord(adapter, sleep=ScriptedSleep([None, stop.set]))
+    reads = 0
+
+    async def read_after_blip() -> _Lease | None:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise FakeApiException(status=500)
+        return await read()
+
+    monkeypatch.setattr(adapter, "read_lease", read_after_blip)
+
+    assert await coord._acquire(stop) is None
+    assert stop.is_set()
+    assert reads >= 2, "the standby must recover from the read error"
+    # Pin the safety outcome, not the implementation's absent-lease sentinel.
+    assert await read() == before
+
+
 # --------------------------------------------------------------------------
 # Optional Lease fields (#62): holderIdentity/renewTime/leaseDurationSeconds
 # are all OPTIONAL in coordination.k8s.io/v1
@@ -430,7 +458,65 @@ async def test_acquire_returns_false_when_stop_fires_during_standby() -> None:
     assert lease.holder == "A"  # never contested a live lease
 
 
-async def test_lost_create_race_backs_off() -> None:
+async def _assert_acquire_recovers_from_write_error(
+    monkeypatch: pytest.MonkeyPatch, *, takeover: bool, stop_on_backoff: bool
+) -> None:
+    adapter = FakeLeaseAdapter()
+    clock = FakeClock()
+    mono = FakeMonotonic()
+    stop = asyncio.Event()
+    operation = "replace_lease" if takeover else "create_lease"
+    actions: list[Callable[[], None] | None] = []
+    if takeover:
+        adapter.seed("A", clock.now, 30)
+        actions.append(lambda: mono.advance(30))
+    before = await adapter.read_lease() if takeover else None
+    write = adapter.replace_lease if takeover else adapter.create_lease
+    attempts: list[_LeaseBody] = []
+
+    async def write_after_blip(body: _LeaseBody) -> _Lease:
+        attempts.append(body)
+        if len(attempts) == 1:
+            raise FakeApiException(status=500)
+        return await write(body)
+
+    actions.extend([stop.set if stop_on_backoff else lambda: clock.advance(10), stop.set])
+    coord = _coord(adapter, utcnow=clock.utcnow, sleep=ScriptedSleep(actions), monotonic=mono)
+    monkeypatch.setattr(adapter, operation, write_after_blip)
+
+    acquired = await coord._acquire(stop)
+
+    expected_version = before.resource_version if before else None
+    assert [body.resource_version for body in attempts] == [expected_version] * (
+        1 if stop_on_backoff else 2
+    )
+    if stop_on_backoff:
+        assert stop.is_set()
+        assert acquired is None
+        if takeover:
+            assert await adapter.read_lease() == before
+        else:
+            with pytest.raises(FakeApiException) as exc:
+                await adapter.read_lease()
+            assert exc.value.status == 404
+    else:
+        assert acquired is not None
+        assert acquired == await adapter.read_lease()
+        assert acquired.holder == coord.holder
+        assert acquired.renew_time == _BASE + timedelta(seconds=10)
+
+
+@pytest.mark.parametrize("stop_on_backoff", [False, True], ids=["retry", "stop"])
+async def test_acquire_retries_on_non_conflict_create_error(
+    monkeypatch: pytest.MonkeyPatch, stop_on_backoff: bool
+) -> None:
+    await _assert_acquire_recovers_from_write_error(
+        monkeypatch, takeover=False, stop_on_backoff=stop_on_backoff
+    )
+
+
+@pytest.mark.parametrize("stop_on_backoff", [False, True], ids=["retry", "stop"])
+async def test_lost_create_race_backs_off(stop_on_backoff: bool) -> None:
     """Two standbys race to create an absent lease; the loser gets 409 and retries
     without ever declaring leadership."""
     adapter = FakeLeaseAdapter()
@@ -441,7 +527,7 @@ async def test_lost_create_race_backs_off() -> None:
         adapter.seed("A", clock.now, 30)
 
     # sleep #0 = back-off after losing the create race; sleep #1 = stop.
-    sleep = ScriptedSleep([None, stop.set])
+    sleep = ScriptedSleep([stop.set] if stop_on_backoff else [None, stop.set])
     coord = _coord(adapter, holder="B", utcnow=clock.utcnow, sleep=sleep)
 
     # Simulate the competitor landing its create just before ours, by seeding
@@ -454,18 +540,29 @@ async def test_lost_create_race_backs_off() -> None:
         call_count += 1
         if call_count == 1:
             competitor_creates()
-            raise FakeApiException(status=409)
         return await orig_create(body)
 
     adapter.create_lease = create_with_race  # type: ignore[method-assign]
 
     assert await coord._acquire(stop) is None
+    assert stop.is_set()
+    assert sleep.calls == (1 if stop_on_backoff else 2)
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "A"
 
 
-async def test_lost_replace_race_backs_off() -> None:
+@pytest.mark.parametrize("stop_on_backoff", [False, True], ids=["retry", "stop"])
+async def test_acquire_retries_on_non_conflict_replace_error(
+    monkeypatch: pytest.MonkeyPatch, stop_on_backoff: bool
+) -> None:
+    await _assert_acquire_recovers_from_write_error(
+        monkeypatch, takeover=True, stop_on_backoff=stop_on_backoff
+    )
+
+
+@pytest.mark.parametrize("stop_on_backoff", [False, True], ids=["retry", "stop"])
+async def test_lost_replace_race_backs_off(stop_on_backoff: bool) -> None:
     """409 on replacing a lease we've observed as stale (via our own
     monotonic clock, see #51) means we lost the CAS."""
     adapter = FakeLeaseAdapter()
@@ -485,7 +582,6 @@ async def test_lost_replace_race_backs_off() -> None:
             # Someone else replaced it first, bumping the resource_version
             # and holder out from under our stale-read body.
             adapter.seed("C", clock.now, 30)
-            raise FakeApiException(status=409)
         return await orig_replace(body)
 
     adapter.replace_lease = replace_with_race  # type: ignore[method-assign]
@@ -496,10 +592,16 @@ async def test_lost_replace_race_backs_off() -> None:
     # sleep #0 = standby wait before our observation window elapses;
     # sleep #1 = back-off after losing the replace race;
     # sleep #2 = C's freshly-renewed lease resets our window -> stop.
-    sleep = ScriptedSleep([advance_past_duration, None, stop.set])
+    sleep = ScriptedSleep(
+        [advance_past_duration, stop.set]
+        if stop_on_backoff
+        else [advance_past_duration, None, stop.set]
+    )
     coord = _coord(adapter, holder="B", utcnow=clock.utcnow, sleep=sleep, monotonic=mono)
 
     assert await coord._acquire(stop) is None
+    assert stop.is_set()
+    assert sleep.calls == (2 if stop_on_backoff else 3)
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "C"
@@ -526,8 +628,8 @@ async def test_hold_renews_until_stop() -> None:
     assert lease.holder == "B"  # still ours; stop ended the loop, not a loss
 
 
-async def test_hold_surrenders_when_taken_over() -> None:
-    """A 409 on renew (taken over) surrenders leadership."""
+async def test_hold_surrenders_when_reread_shows_foreign_holder() -> None:
+    """Surrender when the pre-renew read sees a different holder."""
     adapter = FakeLeaseAdapter()
     clock = FakeClock()
     coord = _coord(adapter, holder="B", utcnow=clock.utcnow, sleep=ScriptedSleep())
@@ -537,13 +639,87 @@ async def test_hold_surrenders_when_taken_over() -> None:
     def foreign_takes_over() -> None:
         adapter.seed("A", clock.now, 30)
 
-    coord._sleep = ScriptedSleep([foreign_takes_over])  # type: ignore[assignment]
     stop = asyncio.Event()
+    coord._sleep = ScriptedSleep([foreign_takes_over, stop.set])  # type: ignore[assignment]
 
-    await coord._hold(stop, acquired)  # returns => leadership lost
+    await coord._hold(stop, acquired)
+    assert not stop.is_set(), "a foreign holder must cause surrender before another wait"
     lease = await coord._read()
     assert lease is not None
     assert lease.holder == "A"
+
+
+async def test_hold_surrenders_on_renewal_cas_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = FakeLeaseAdapter()
+    clock = FakeClock()
+    stop = asyncio.Event()
+    coord = _coord(adapter, utcnow=clock.utcnow, sleep=ScriptedSleep([None, stop.set]))
+    replace = adapter.replace_lease
+    attempts: list[_LeaseBody] = []
+    transitions: list[str] = []
+
+    async def replace_after_competitor(body: _LeaseBody) -> _Lease:
+        current = await adapter.read_lease()
+        assert current is not None
+        assert current.holder == coord.holder == body.holder
+        assert body.resource_version == current.resource_version
+        attempts.append(body)
+        # The write between our read and replace makes the fake API reject the CAS.
+        adapter.seed("A", clock.now, 30)
+        return await replace(body)
+
+    async def on_acquire() -> None:
+        coord.check_fence()
+        transitions.append("acquire")
+
+    async def on_lose() -> None:
+        assert not stop.is_set(), "renewal conflict must demote before another wait"
+        assert not coord.is_leader
+        with pytest.raises(StateFenceError):
+            coord.check_fence()
+        transitions.append("lose")
+
+    monkeypatch.setattr(adapter, "replace_lease", replace_after_competitor)
+    await coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
+
+    assert len(attempts) == 1
+    assert transitions == ["acquire", "lose"]
+    lease = await adapter.read_lease()
+    assert lease is not None and lease.holder == "A"
+
+
+async def test_hold_tolerates_transient_error_below_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = FakeLeaseAdapter()
+    clock = FakeClock()
+    stop = asyncio.Event()
+    sleep = ScriptedSleep([lambda: clock.advance(5), lambda: clock.advance(5), stop.set])
+    coord = _coord(adapter, utcnow=clock.utcnow, sleep=sleep)
+    replace = adapter.replace_lease
+    attempts = 0
+
+    async def replace_after_blip(body: _LeaseBody) -> _Lease:
+        nonlocal attempts
+        attempts += 1
+        coord.check_fence()  # Both attempts must be made with leadership.
+        if attempts == 1:
+            raise FakeApiException(status=500)
+        return await replace(body)
+
+    async def on_acquire() -> None:
+        coord.check_fence()
+
+    async def on_lose() -> None:
+        assert stop.is_set(), "a single transient renewal failure must not demote"
+
+    monkeypatch.setattr(adapter, "replace_lease", replace_after_blip)
+    await coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
+
+    assert attempts == 2
+    lease = await adapter.read_lease()
+    assert lease is not None and lease.holder == coord.holder
+    assert lease.renew_time == _BASE + timedelta(seconds=10)
 
 
 async def test_hold_tolerates_transient_api_error_then_surrenders_past_duration() -> None:

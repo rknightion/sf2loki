@@ -77,7 +77,7 @@ normal on first boot.
 | `--org NAME` | For a multi-org config, which org to check (default: the first configured org). Ignored for single-org configs. |
 
 ```bash
-sf2loki doctor --config config.yaml
+sf2loki --config config.yaml doctor
 ```
 
 An explicit Pub/Sub topic can report `FAIL` even when Salesforce finds it. See

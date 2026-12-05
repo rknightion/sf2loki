@@ -97,7 +97,7 @@ nothing shows up, check `docker compose logs -f sf2loki` and run `doctor` for a 
 (auth, topic reachability, a one-line Loki test write):
 
 ```bash
-docker compose run --rm sf2loki doctor --config /etc/sf2loki/config.yaml
+docker compose run --rm sf2loki --config /etc/sf2loki/config.yaml doctor
 ```
 
 ## Next steps
