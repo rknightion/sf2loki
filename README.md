@@ -307,6 +307,9 @@ What sf2loki needs from your Grafana Cloud stack, and where to find it:
   which 401s on Grafana Cloud; set it explicitly (see
   [`config.docker.yaml`](config.docker.yaml)'s `GC_OTLP_USER` vs `GC_LOKI_USER`).
 
+Keep credentials in the separate fields above, not in the URL. See
+[Loki and OTLP URL credentials](docs/configuration/index.md#loki-and-otlp-url-credentials).
+
 ### Verify your setup
 
 `sf2loki --check` only validates configuration offline (secrets resolve, labels are legal, sources

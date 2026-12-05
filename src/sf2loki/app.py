@@ -42,7 +42,12 @@ from sf2loki.coordinate.file_lease import FileLeaseCoordinator
 from sf2loki.egress import EgressGovernor
 from sf2loki.model import Batch, LogEntry
 from sf2loki.obs.health import Health
-from sf2loki.obs.logging import configure_logging, get_logger
+from sf2loki.obs.logging import (
+    configure_logging,
+    get_logger,
+    redact_url_userinfo,
+    url_userinfo_warnings,
+)
 from sf2loki.obs.metrics import Metrics
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
@@ -1123,13 +1128,15 @@ class App:
                 pubsub_topics=agg_topics,
                 eventlog_objects=agg_objects,
                 eventlogfile_event_types=agg_elf,
-                sink_url=cfg.sink.loki.url,
+                sink_url=redact_url_userinfo(cfg.sink.loki.url),
                 limits_enabled=any(o.salesforce.limits.enabled for o in resolved),
             ),
         )
 
     def _emit_startup_log(self) -> None:
-        """Announce, at INFO, what the app is configured to run."""
+        """Announce what the app is configured to run and warn about inline URL credentials."""
+        for warning in url_userinfo_warnings(self._cfg):
+            log.warning(warning)
         s = self._startup
         log.info(
             "sf2loki starting",

@@ -53,6 +53,20 @@ supplied three ways:
     offending key named in the error — not a mysterious runtime auth failure
     later.
 
+### Loki and OTLP URL credentials
+
+Keep credentials out of `sink.loki.url` and `service.telemetry.endpoint`. For Loki Basic auth,
+use `sink.loki.tenant_id` and `sink.loki.auth_token` or `sink.loki.auth_token_file`. For OTLP Basic
+auth, use `service.telemetry.basic_auth_user` and `service.telemetry.basic_auth_token` or
+`service.telemetry.basic_auth_token_file`. A non-blank inline token setting takes precedence over
+its token file.
+
+Credentials embedded in a URL can override those settings: the Loki client and the `doctor`
+OTLP probe let URL credentials replace the configured `Authorization` header. The default OTLP
+exporter can do the same when the URL supplies both a username and password. Startup and `doctor`
+warn without showing the URL in the warning. Removing credentials from displayed URLs does not
+remove them from requests, so remove them from the configuration too.
+
 ## Top-level sections
 
 ### `salesforce` / `orgs` — connection and org selection
