@@ -19,6 +19,7 @@ then migrates forward (the next commit writes the prefixed key).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -33,9 +34,21 @@ class _CommitManyCapable(Protocol):
     async def commit_many(self, items: Mapping[str, str]) -> None: ...
 
 
+# Keep the org-name character class consistent with config._ORG_NAME_PATTERN.
+_ORG_KEY_PREFIX = re.compile(r"org=([A-Za-z0-9_-]+):")
+
+
 def org_prefix(name: str) -> str:
     """Return the checkpoint-key prefix for org *name* (``"org=<name>:"``)."""
     return f"org={name}:"
+
+
+def split_org_key(key: str) -> tuple[str, str]:
+    """Return the org name and inner key, or an empty name and the original key."""
+    match = _ORG_KEY_PREFIX.match(key)
+    if match is None:
+        return "", key
+    return match[1], key[match.end() :]
 
 
 class OrgCheckpointView:

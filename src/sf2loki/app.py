@@ -58,6 +58,7 @@ from sf2loki.sources.overlap import (
 )
 from sf2loki.sources.pubsub_source import PubSubSource
 from sf2loki.state import build_store
+from sf2loki.state.org_view import split_org_key
 
 if TYPE_CHECKING:
     from sf2loki.obs.limits_poller import LimitsPoller
@@ -535,23 +536,25 @@ class Pipeline:
             reset()
 
     def _record_commit_metric(self, key: str, value: str) -> None:
+        org, key = split_org_key(key)
+        org_label = {"org": org} if org else {}
         if key.startswith("pubsub:"):
             topic = key.removeprefix("pubsub:")
-            self._metrics.last_replay_commit_ts.labels(topic=topic).set(
+            self._metrics.last_replay_commit_ts.labels(topic=topic, **org_label).set(
                 datetime.now(UTC).timestamp()
             )
         elif key.startswith("eventlog_objects:"):
             obj = key.removeprefix("eventlog_objects:")
-            self._metrics.watermark_ts.labels(source="eventlog_objects", object=obj).set(
-                _parse_watermark_seconds(value)
-            )
+            self._metrics.watermark_ts.labels(
+                source="eventlog_objects", object=obj, **org_label
+            ).set(_parse_watermark_seconds(value))
         elif key.startswith("eventlogfile:"):
             event_type = key.removeprefix("eventlogfile:")
-            self._metrics.watermark_ts.labels(source="eventlogfile", object=event_type).set(
-                _parse_eventlogfile_watermark(value)
-            )
+            self._metrics.watermark_ts.labels(
+                source="eventlogfile", object=event_type, **org_label
+            ).set(_parse_eventlogfile_watermark(value))
         elif key == "apexlog":
-            self._metrics.watermark_ts.labels(source="apexlog", object="apexlog").set(
+            self._metrics.watermark_ts.labels(source="apexlog", object="apexlog", **org_label).set(
                 _parse_apexlog_watermark(value)
             )
 
