@@ -17,7 +17,7 @@ from sf2loki.sinks.archive.s3_archive import ArchiveBucketLock, S3ArchiveSink
 from sf2loki.sinks.base import RetryableSinkError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
 _FLUSHED = datetime(2025, 1, 2, 3, 4, 5, tzinfo=UTC)
 _EVENT = datetime(2025, 1, 1, 1, 2, 3, 456789, tzinfo=timezone(timedelta(hours=2)))
@@ -40,7 +40,7 @@ class _Bucket:
         self.lose_ack_for: str | None = None
 
     @asynccontextmanager
-    async def open(self) -> AsyncIterator[_Bucket]:
+    async def open(self) -> AsyncGenerator[_Bucket]:
         self.opens += 1
         try:
             yield self

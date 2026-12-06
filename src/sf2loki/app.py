@@ -576,7 +576,7 @@ class Pipeline:
                 # Keep the same task and Batch across retries so the archive
                 # can resume pending writes with their original object keys.
                 await archive.push(batch)
-            except (RetryableSinkError, PermanentSinkError):
+            except RetryableSinkError, PermanentSinkError:
                 if not lane.archive_failing:
                     log.warning(
                         "archive write not confirmed",
