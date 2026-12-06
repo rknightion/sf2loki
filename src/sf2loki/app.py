@@ -534,7 +534,7 @@ class Pipeline:
             if outcome == "abandoned":
                 self._abandon_flush(lane, all_entries, lines)
                 return
-            archived = outcome == "confirmed"
+            archived = True  # red proof
         backoff = _RETRY_BACKOFF_BASE
         while True:
             t0 = asyncio.get_running_loop().time()
