@@ -256,7 +256,9 @@ class PubSubSource:
         Seconds a managed connection stays open after a record holds its
         cursor before it is ended, so Salesforce replays from the last commit.
         Doubles on each reconnect that commits nothing, up to
-        *hold_reconnect_max*, and resets once a connection commits.
+        *hold_reconnect_max*, and resets once a connection readies a commit
+        position (every record up to it delivered). The reset does not wait for
+        Salesforce to confirm that commit.
     hold_reconnect_max:
         Upper bound for *hold_reconnect_delay* (seconds).
     hold_sleep:
@@ -845,15 +847,18 @@ class PubSubSource:
                                 entry.checkpoint = self._managed_token(topic, cursor, seq, position)
                                 await bridge.enqueue(entry)  # blocks when full = backpressure
                     finally:
+                        # Reconnect or stop: nothing pending may commit on a later
+                        # stream. Close first, so a cancel while the timer is joined
+                        # cannot leave this cursor registered in the router.
+                        cursor.close()
                         hold_timer.cancel()
                         await asyncio.gather(hold_timer, return_exceptions=True)
-                        # Reconnect or stop: nothing pending may commit on a later stream.
-                        cursor.close()
                         if cursor.advanced:
                             hold_delay = self._hold_reconnect_delay
                         elif held_end.is_set():
-                            # Held again before anything committed: likely the same
-                            # record failing on every replay, so back off.
+                            # Held again before any delivered record readied a commit
+                            # position: likely the same record failing on every
+                            # replay, so back off.
                             hold_delay = min(hold_delay * 2, self._hold_reconnect_max)
 
                     # Stream ended normally, or was ended because its cursor held.

@@ -106,8 +106,9 @@ A held cursor clears on the next reconnect, when Salesforce replays from the las
 sf2loki forces that reconnect. It keeps a held stream open for 60 seconds after the first held
 record, so records ahead of it can still commit, then ends the stream and reconnects. When a
 replay holds again before anything commits, as a record that fails every time does, the wait
-doubles on each such reconnect up to 30 minutes, and drops back to 60 seconds once a connection
-commits. Records sent again this way are duplicates Loki collapses when they are byte-identical.
+doubles on each such reconnect up to 30 minutes. It drops back to 60 seconds once a connection
+has a position ready to commit, meaning every record up to it was delivered, whether or not
+Salesforce has confirmed that commit yet. Records sent again this way are duplicates Loki collapses when they are byte-identical.
 
 A record that fails on every replay stops the cursor for good. Once the last commit is older
 than the subscription's replay retention, a reconnect starts from its `errorRecoveryReplay`

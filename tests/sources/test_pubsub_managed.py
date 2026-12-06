@@ -72,6 +72,7 @@ class Connection:
 
     developer_name: str | None
     commits: list[bytes] = field(default_factory=list)
+    closed: bool = False
 
 
 class FakeManagedClient:
@@ -119,6 +120,7 @@ class FakeManagedClient:
                     yield item
             await asyncio.Event().wait()  # open until the source closes it
         finally:
+            conn.closed = True
             writer.cancel()
             await asyncio.gather(writer, return_exceptions=True)
 
@@ -398,9 +400,15 @@ async def test_held_cursor_reconnects_after_the_hold_bound(wait_until: WaitUntil
         await wait_until(lambda: sink.pushed == [A, C])
         await wait_until(lambda: client.connections[0].commits == [A])
         await wait_until(lambda: clock.requested == [7.0])
+        # Event-loop turns, not wall-clock time: a stream ended without waiting
+        # for the fake clock closes within a few turns.
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not client.connections[0].closed, "ended the held stream before the bound"
         assert len(client.connections) == 1, "reconnected before the hold bound elapsed"
         clock.advance()
         await wait_until(lambda: len(client.connections) == 2)
+        assert client.connections[0].closed
         await wait_until(lambda: client.connections[1].commits[-1:] == [C])
         assert sink.pushed == [A, C, B, C]
         assert client.connections[0].commits == [A], "committed past held record B"
@@ -409,8 +417,8 @@ async def test_held_cursor_reconnects_after_the_hold_bound(wait_until: WaitUntil
 @pytest.mark.asyncio
 async def test_repeated_holds_back_off_until_a_commit_succeeds(wait_until: WaitUntil) -> None:
     # A poison record replays and holds again on every connection. Each such
-    # reconnect doubles the wait up to the cap; a connection that commits
-    # resets it.
+    # reconnect doubles the wait up to the cap; a connection that readies a
+    # commit position (a delivered record) resets it.
     clock = FakeSleep()
     poison = [UndecodableEvent(MANAGED, A)]
     client = FakeManagedClient(
