@@ -30,7 +30,7 @@ jobs:
       id-token: write        # cosign keyless signing + provenance attestation
       attestations: write    # build-provenance attestation
       security-events: write # Trivy SARIF upload
-    uses: rknightion/.github/.github/workflows/container-publish.yml@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+    uses: rknightion/.github/.github/workflows/container-publish.yml@90bf1d6c99c35349ab32b14d115dddee2f04b021 # v1.45.0
     with:
       release-tag: ${{ inputs.release_tag }}
       # Also package + push the Helm chart as an OCI artifact to
@@ -39,3 +39,5 @@ jobs:
       helm-chart-path: deploy/helm
       # Gate only on findings that have a fix available for the scanned distribution.
       trivy-ignore-unfixed: true
+      # Enforce and upload the light (edge/RC) Trivy scan on arm64 as well as amd64.
+      trivy-scan-all-platforms: true
