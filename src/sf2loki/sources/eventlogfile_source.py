@@ -327,6 +327,7 @@ class EventLogFileSource:
         # Salesforce Date header. Zero when unknown or negligible.
         self._cycle_skew = timedelta(0)
         self._skew_warned = False
+        self._excluded_logged: set[str] = set()
 
     async def events(
         self,
@@ -505,7 +506,16 @@ class EventLogFileSource:
                 continue
             # Skip a discovered type whose category another source already owns
             # (unless allow_overlap emptied this set — then ingest it too).
-            if category_of_elf(name) in self._exclude_categories:
+            category = category_of_elf(name)
+            if category in self._exclude_categories:
+                if name not in self._excluded_logged:
+                    self._excluded_logged.add(name)
+                    _log.info(
+                        "eventlogfile: discovered EventType %s skipped: its category %r is "
+                        "already ingested by another configured source (overlap guard)",
+                        name,
+                        category,
+                    )
                 continue
             names.add(name)
             resolved.append(EventLogFileTypeConfig(name=name, sample=wildcard_sample))

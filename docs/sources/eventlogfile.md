@@ -63,7 +63,8 @@ sources:
 ```
 
 Explicit entries always win over discovered ones. Discovered types whose category another
-enabled source already owns are skipped automatically — see
+enabled source already owns are skipped automatically, with one INFO log per type naming the
+category — see
 [the overlap guard's wildcard caveat](index.md#one-category-one-source).
 
 ## Per-type routing
