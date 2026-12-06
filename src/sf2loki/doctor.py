@@ -47,6 +47,7 @@ from sf2loki.config import (
     LokiConfig,
     OrgConfig,
     PubSubConfig,
+    PubSubManagedSubscription,
     SalesforceConfig,
     SourcesConfig,
     StateConfig,
@@ -69,7 +70,7 @@ from sf2loki.salesforce.eventlogfile_client import EventLogFileClient, EventLogF
 from sf2loki.salesforce.limits_client import LimitsClient, LimitsError
 from sf2loki.salesforce.metadata_client import MetadataClient
 from sf2loki.salesforce.pubsub_client import PubSubClient
-from sf2loki.salesforce.soql_client import SoqlClient, SoqlError
+from sf2loki.salesforce.soql_client import SoqlClient, SoqlError, escape_soql_string
 from sf2loki.sinks.archive import build_archive
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
@@ -265,10 +266,70 @@ def _format_topic_error(exc: Exception) -> str:
     return str(exc)
 
 
+async def _check_pubsub_managed(sub: PubSubManagedSubscription, tooling: SoqlClient) -> CheckResult:
+    """Check that a configured managed subscription exists, runs and names its topic.
+
+    Reading ManagedEventSubscription needs View Setup and Configuration, which
+    the integration user may lack; that is reported as WARN (unverified), not
+    FAIL. A missing record, a state other than RUN or a different topicName
+    is a FAIL, because the stream cannot deliver the configured topic.
+    """
+    name = f"pubsub-managed:{sub.topic}"
+    where = (
+        f"DeveloperName = '{escape_soql_string(sub.developer_name)}'"
+        if sub.developer_name is not None
+        else f"Id = '{escape_soql_string(sub.subscription_id or '')}'"
+    )
+    soql = f"SELECT Id, DeveloperName, Metadata FROM ManagedEventSubscription WHERE {where}"
+    try:
+        records = [record async for record in tooling.query(soql)]
+    except SoqlError as exc:
+        return CheckResult(
+            name,
+            "WARN",
+            f"could not read managed subscription {sub.name} ({exc}); querying "
+            "ManagedEventSubscription needs View Setup and Configuration",
+        )
+    create = (
+        f"create a ManagedEventSubscription {sub.name} with topicName {sub.topic} and "
+        "state RUN (Tooling or Metadata API, Customize Application)"
+    )
+    if not records:
+        return CheckResult(name, "FAIL", f"managed subscription {sub.name} not found; {create}")
+    meta = records[0].get("Metadata")
+    if not isinstance(meta, dict):
+        return CheckResult(
+            name, "WARN", f"managed subscription {sub.name} found but its Metadata was not returned"
+        )
+    state = meta.get("state")
+    topic = meta.get("topicName")
+    if topic != sub.topic:
+        return CheckResult(
+            name,
+            "FAIL",
+            f"managed subscription {sub.name} delivers topicName {topic}, not {sub.topic}",
+        )
+    if state != "RUN":
+        return CheckResult(
+            name,
+            "FAIL",
+            f"managed subscription {sub.name} is in state {state}; set it to RUN "
+            "(STOP also clears its committed replay ids)",
+        )
+    return CheckResult(name, "PASS", f"managed subscription {sub.name} is running")
+
+
 async def _check_pubsub(
-    cfg: PubSubConfig, tokens: TokenProvider, metrics: Metrics, metadata: MetadataClient
+    cfg: PubSubConfig,
+    tokens: TokenProvider,
+    metrics: Metrics,
+    metadata: MetadataClient,
+    tooling: SoqlClient | None = None,
 ) -> list[CheckResult]:
-    """Probe explicit topics via GetTopic and report wildcard candidates separately."""
+    """Probe explicit topics via GetTopic and report wildcard candidates separately.
+
+    With *tooling*, each managed subscription's record is checked as well.
+    """
     if not cfg.enabled:
         return [CheckResult("pubsub", "SKIP", "pubsub source disabled")]
     if not cfg.topics:
@@ -305,6 +366,9 @@ async def _check_pubsub(
                 )
     finally:
         await client.aclose()
+    if tooling is not None:
+        for sub in cfg.managed_subscriptions:
+            results.append(await _check_pubsub_managed(sub, tooling))
     return results
 
 
@@ -1179,7 +1243,11 @@ async def _check_org(cfg: Config, org: OrgConfig) -> _OrgChecks:
             salesforce.append(await _check_permissions(view, sf, tok, sf_http, tokens, metrics))
             salesforce.extend(
                 await _check_pubsub(
-                    view.sources.pubsub, tokens, metrics, MetadataClient(sf, tokens, sf_http)
+                    view.sources.pubsub,
+                    tokens,
+                    metrics,
+                    MetadataClient(sf, tokens, sf_http),
+                    SoqlClient(sf, tokens, sf_http, metrics=metrics, tooling=True),
                 )
             )
             salesforce.append(await _check_entitlement(view, sf, tokens, sf_http, metrics))

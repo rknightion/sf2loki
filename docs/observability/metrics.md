@@ -106,6 +106,8 @@ for how the health rules handle missing telemetry.
 | `sf2loki_pubsub_stream_up` | Gauge | per topic | 1 while a topic's subscribe stream is connected and healthy, 0 while erroring/reconnecting |
 | `sf2loki_watermark_timestamp_seconds` | Gauge | `source`, `object`, `org` (multi-org only) | Unix ts of the current polling watermark |
 | `sf2loki_watermark_stalls` | Counter | per source/object | Poll cycles that made no progress because a full page shared one timestamp boundary (a compound-cursor stall would silently drop newer data) |
+| `sf2loki_pubsub_managed_commits` | Counter | `topic`, `outcome` | Managed-subscription replay commits: `sent` (written to the stream), `confirmed` or `failed` (Salesforce's commit response) |
+| `sf2loki_pubsub_managed_held` | Counter | `topic`, `reason` | Records on a managed subscription that were not delivered (`dropped`, `undecodable` or `filtered`) and so hold its server-side cursor until the next reconnect |
 | `sf2loki_pubsub_decode_stalls` | Counter | per topic | Topics stuck making zero progress — consecutive batches at 100% decode failure, or repeated schema-fetch failures |
 | `sf2loki_checkpoint_load_errors` | Counter | per source | Stored checkpoint values that failed to load/decode and fell back to a replay preset / lookback |
 | `sf2loki_auth_refreshes` | Counter | (none) | Total Salesforce OAuth token refreshes |

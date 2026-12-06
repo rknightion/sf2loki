@@ -22,6 +22,7 @@ import grpc
 import grpc.aio
 import httpx
 import pytest
+import structlog.testing
 from pydantic import SecretStr
 
 from sf2loki.auth.jwt_auth import AccessToken, TokenProvider
@@ -36,6 +37,7 @@ from sf2loki.salesforce.pubsub_client import (
     KeepaliveEvent,
     PubSubClient,
     StreamStalledError,
+    UndecodableEvent,
     preset_for,
 )
 from sf2loki.salesforce.soql_client import SoqlClient
@@ -1048,3 +1050,194 @@ async def test_get_topic_propagates_non_auth_error_without_invalidating(
     finally:
         await server.stop(None)
         await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Tests: managed_subscribe (#309)
+# ---------------------------------------------------------------------------
+
+_DEV_NAME = "sf2loki_orders"
+
+
+class _QueueCommits:
+    """Commit positions handed to the client by the test, in order."""
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    async def next_commit(self) -> bytes | None:
+        return await self.queue.get()
+
+
+class ManagedFakeServicer(pb_grpc.PubSubServicer):
+    """Plays a fixed exchange, recording every ManagedFetchRequest it reads.
+
+    1. Reads the opening request, sends one event (no top-up needed).
+    2. Reads the next request (the client's commit), answers with a commit
+       response that also carries latest_replay_id, then a keepalive.
+    """
+
+    def __init__(self, commit_error: bool = False) -> None:
+        self.requests: list[pb.ManagedFetchRequest] = []
+        self._commit_error = commit_error
+
+    async def GetSchema(
+        self, request: pb.SchemaRequest, context: grpc.aio.ServicerContext[Any, Any]
+    ) -> pb.SchemaInfo:
+        return pb.SchemaInfo(schema_json=_SCHEMA_JSON, schema_id=request.schema_id)
+
+    async def ManagedSubscribe(  # type: ignore[override]
+        self,
+        request_iterator: AsyncIterator[pb.ManagedFetchRequest],
+        context: grpc.aio.ServicerContext[Any, Any],
+    ) -> AsyncIterator[pb.ManagedFetchResponse]:
+        requests = request_iterator.__aiter__()
+        self.requests.append(await anext(requests))
+        record = {"Id": "EV001", "EventDate": "2024-06-01T12:00:00Z"}
+        yield pb.ManagedFetchResponse(
+            events=[_make_consumer_event(record, b"\x01")],
+            latest_replay_id=b"\x01",
+            pending_num_requested=9,
+        )
+        commit = await anext(requests)
+        self.requests.append(commit)
+        response = pb.CommitReplayResponse(
+            commit_request_id=commit.commit_replay_id_request.commit_request_id,
+            replay_id=commit.commit_replay_id_request.replay_id,
+        )
+        if self._commit_error:
+            response.error.CopyFrom(pb.Error(code=pb.COMMIT, msg="commit rejected"))
+        yield pb.ManagedFetchResponse(
+            commit_response=response, latest_replay_id=b"\x01", pending_num_requested=9
+        )
+        yield pb.ManagedFetchResponse(latest_replay_id=b"\x09", pending_num_requested=9)
+
+
+async def _run_managed(
+    servicer: pb_grpc.PubSubServicer,
+    cfg: PubSubConfig,
+    tokens: FakeTokenProvider,
+    metrics: Metrics,
+) -> list[object]:
+    """Consume a managed stream, committing each decoded event's replay id."""
+    server, client = await _make_server_and_client(servicer, cfg, tokens, metrics=metrics)
+    commits = _QueueCommits()
+    items: list[object] = []
+    try:
+        stream = client.managed_subscribe(
+            "/event/Order__e", developer_name=_DEV_NAME, commits=commits
+        )
+        async with asyncio.timeout(5):
+            async for item in stream:
+                items.append(item)
+                if isinstance(item, DecodedEvent):
+                    commits.queue.put_nowait(item.replay_id)
+    finally:
+        await server.stop(None)
+        await client.aclose()
+    return items
+
+
+@pytest.mark.asyncio
+async def test_managed_subscribe_names_the_subscription_and_commits_on_its_stream(
+    pubsub_cfg: PubSubConfig, token_provider: FakeTokenProvider
+) -> None:
+    servicer = ManagedFakeServicer()
+    metrics = Metrics()
+    items = await _run_managed(servicer, pubsub_cfg, token_provider, metrics)
+
+    opening, commit = servicer.requests
+    assert opening.developer_name == _DEV_NAME
+    assert opening.subscription_id == ""
+    assert opening.num_requested == pubsub_cfg.default_num_requested
+    assert not opening.HasField("commit_replay_id_request")
+    assert commit.commit_replay_id_request.replay_id == b"\x01"
+    assert commit.commit_replay_id_request.commit_request_id
+    assert commit.num_requested == 0
+    # The commit response carries latest_replay_id but is not a keepalive.
+    assert [(type(i).__name__, getattr(i, "replay_id", None)) for i in items] == [
+        ("DecodedEvent", b"\x01"),
+        ("KeepaliveEvent", None),
+    ]
+    assert items[1] == KeepaliveEvent(topic="/event/Order__e", latest_replay_id=b"\x09")
+    for outcome, expected in (("sent", 1.0), ("confirmed", 1.0), ("failed", None)):
+        value = metrics.registry.get_sample_value(
+            "sf2loki_pubsub_managed_commits_total",
+            {"topic": "/event/Order__e", "outcome": outcome},
+        )
+        assert value == expected, outcome
+
+
+@pytest.mark.asyncio
+async def test_managed_commit_error_is_counted_and_logged(
+    pubsub_cfg: PubSubConfig, token_provider: FakeTokenProvider
+) -> None:
+    metrics = Metrics()
+    with structlog.testing.capture_logs() as logs:
+        await _run_managed(
+            ManagedFakeServicer(commit_error=True), pubsub_cfg, token_provider, metrics
+        )
+    failed = metrics.registry.get_sample_value(
+        "sf2loki_pubsub_managed_commits_total",
+        {"topic": "/event/Order__e", "outcome": "failed"},
+    )
+    assert failed == 1.0
+    errors = [log for log in logs if log["log_level"] == "error"]
+    assert [log["event"].split(":")[0] for log in errors] == ["pubsub managed commit failed"]
+    assert errors[0]["error"] == "commit rejected"
+
+
+class _ManagedPoisonServicer(pb_grpc.PubSubServicer):
+    """One undecodable event, then one good event, then pending=0 to force a top-up."""
+
+    def __init__(self) -> None:
+        self.requests: list[pb.ManagedFetchRequest] = []
+
+    async def GetSchema(
+        self, request: pb.SchemaRequest, context: grpc.aio.ServicerContext[Any, Any]
+    ) -> pb.SchemaInfo:
+        return pb.SchemaInfo(schema_json=_SCHEMA_JSON, schema_id=request.schema_id)
+
+    async def ManagedSubscribe(  # type: ignore[override]
+        self,
+        request_iterator: AsyncIterator[pb.ManagedFetchRequest],
+        context: grpc.aio.ServicerContext[Any, Any],
+    ) -> AsyncIterator[pb.ManagedFetchResponse]:
+        requests = request_iterator.__aiter__()
+        self.requests.append(await anext(requests))
+        bad = pb.ConsumerEvent(
+            event=pb.ProducerEvent(id="bad", schema_id=_SCHEMA_ID, payload=b"\xff\xff not avro"),
+            replay_id=b"\x01",
+        )
+        good = _make_consumer_event({"Id": "ok", "EventDate": "2024-01-01T00:00:00Z"}, b"\x02")
+        yield pb.ManagedFetchResponse(
+            events=[bad, good], latest_replay_id=b"\x02", pending_num_requested=0
+        )
+        self.requests.append(await anext(requests))
+
+
+@pytest.mark.asyncio
+async def test_managed_subscribe_reports_undecodable_events_and_tops_up_credits(
+    pubsub_cfg: PubSubConfig, token_provider: FakeTokenProvider
+) -> None:
+    servicer = _ManagedPoisonServicer()
+    server, client = await _make_server_and_client(servicer, pubsub_cfg, token_provider)
+    commits = _QueueCommits()
+    try:
+        async with asyncio.timeout(5):
+            items = [
+                item
+                async for item in client.managed_subscribe(
+                    "/event/Order__e", subscription_id="0Xx000000000001AAA", commits=commits
+                )
+            ]
+    finally:
+        await server.stop(None)
+        await client.aclose()
+    assert items[0] == UndecodableEvent(topic="/event/Order__e", replay_id=b"\x01")
+    assert isinstance(items[1], DecodedEvent)
+    assert items[1].replay_id == b"\x02"
+    opening, top_up = servicer.requests
+    assert opening.subscription_id == "0Xx000000000001AAA"
+    assert opening.developer_name == ""
+    assert top_up.num_requested == pubsub_cfg.default_num_requested

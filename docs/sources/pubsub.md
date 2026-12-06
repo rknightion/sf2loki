@@ -55,9 +55,88 @@ explicitly configured topics.
 | `bridge_max_bytes` | `134217728` (128 MiB) | Byte budget for the internal topic→pipeline bridge queue; `0` disables. |
 | `sample` | `{}` | Topic glob → keep-fraction map, deterministic by `replay_id`. See [PII Redaction & Sampling](pii-and-sampling.md). |
 | `transforms` | `[]` | Redaction/filter rules. See [PII Redaction & Sampling](pii-and-sampling.md). |
+| `managed_subscriptions` | `[]` | Opt-in: read listed topics through existing managed subscriptions. See [Managed subscriptions](#managed-subscriptions-beta). |
 
 `replay_preset: EARLIEST` is a one-time catch-up tool (Salesforce retains roughly 72h of replay
 history for standard streams) — leave deployments on `LATEST`/`CUSTOM` day to day.
+
+## Managed subscriptions (Beta)
+
+By default sf2loki keeps each topic's replay cursor itself, in the
+[checkpoint store](../deployment/state.md). A managed event subscription moves that cursor into
+Salesforce: the org holds a `ManagedEventSubscription` record for the topic, sf2loki reads it
+with the `ManagedSubscribe` RPC, and Salesforce resumes a reconnecting client from the last
+replay id sf2loki committed. Salesforce still labels the feature Beta, so it is opt-in and off
+by default.
+
+sf2loki never creates, changes or deletes a subscription. Create the record yourself (Tooling or
+Metadata API, which needs Customize Application) with `state: RUN`, then name it in config,
+by developer name or by record id:
+
+```yaml
+sources:
+  pubsub:
+    topics:
+      - /event/Order_Shipped__e
+    managed_subscriptions:
+      - topic: /event/Order_Shipped__e
+        developer_name: sf2loki_orders
+```
+
+A managed topic must also be listed in `topics`, and must not be excluded by `include` or
+`exclude`: `topics` stays the one list of what is ingested, so the
+[overlap guard](index.md#one-category-one-source) and wildcard discovery treat it like any
+explicit topic. Topics not named under `managed_subscriptions` keep the ordinary `Subscribe`
+path unchanged.
+
+### What advances the cursor
+
+Only a record that reached Loki, or whose [archive](../deployment/s3-archive.md) write was
+confirmed, advances a managed cursor. sf2loki commits the highest replay id it can without
+passing any earlier record it has not yet delivered, so an earlier record still in flight
+always holds the commit back.
+
+A record that is not delivered holds the cursor instead of being skipped. That covers a batch
+dropped by the daily [egress budget](cost-controls.md), a batch Loki permanently rejects
+without a confirmed archive write, and an event whose payload cannot be decoded. Nothing after
+it commits on that stream, and after the next reconnect Salesforce replays from the last commit.
+Records sent again that way are duplicates Loki collapses when they are byte-identical. The
+`sf2loki_pubsub_managed_held` counter shows each held record and its reason.
+
+For the same reason, configuration that drops records on purpose is rejected at load time for
+managed topics: a `sample` rate below 1, or any `drop_row` transform in `sources.pubsub`.
+A keepalive's `latest_replay_id` is committed only once every earlier record on the stream has
+been delivered, which keeps a quiet subscription's cursor inside the replay retention window.
+
+Each stream connection keeps its own commit state. A reconnect discards anything not yet
+committed, so a commit never outlives the stream it was meant for.
+
+### What changes and what does not
+
+- The start position comes from the subscription's `defaultReplay`, and an expired cursor from
+  its `errorRecoveryReplay`. `replay_preset` and the checkpoint store play no part for a
+  managed topic, and no `pubsub:<topic>` checkpoint is written for it.
+- A managed subscription belongs to one client: Salesforce does not share it between clients
+  for the same org, so it is not a consumer group. Run one active instance per subscription;
+  [high availability](../deployment/high-availability.md) stays active-passive. Fencing covers
+  the checkpoint store only, but a managed commit only ever covers records the committing
+  instance delivered.
+- Setting a subscription's state to `STOP` halts delivery and clears its committed replay ids.
+- Salesforce allows 200 managed subscriptions per org, and the usual Pub/Sub allocations and
+  the 100-event request cap still apply.
+- Salesforce documents managed subscriptions for platform events, change events and channels.
+  Confirm that your topic delivers through one in your own org before relying on it.
+
+### Checks and metrics
+
+`sf2loki doctor` adds a `pubsub-managed:<topic>` row per subscription. It fails when the record
+is missing, is not in state `RUN`, or delivers a different `topicName`. Reading the record
+needs View Setup and Configuration; without it the row is a `WARN` that it could not verify.
+At runtime a rejected subscribe logs at ERROR and retries with backoff.
+
+`sf2loki_pubsub_managed_commits` counts commits written to the stream (`outcome="sent"`) and
+Salesforce's answers (`confirmed` or `failed`); a failed commit also logs at ERROR.
+`sf2loki_last_replay_commit_timestamp_seconds` moves on each confirmed commit.
 
 ## Custom platform events and Change Data Capture
 

@@ -1033,3 +1033,81 @@ def test_coordinate_type_accepts_k8s_lease() -> None:
 
     c = CoordinateConfig(type="k8s_lease", k8s_lease={"namespace": "ns", "name": "l"})
     assert c.type == "k8s_lease" and c.k8s_lease.namespace == "ns"
+
+
+_MANAGED_TOPIC = "/event/Order__e"
+
+
+def _managed(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "topics": [_MANAGED_TOPIC],
+        "managed_subscriptions": [{"topic": _MANAGED_TOPIC, "developer_name": "sf2loki_orders"}],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_pubsub_managed_subscriptions_default_off() -> None:
+    from sf2loki.config import PubSubConfig
+
+    assert PubSubConfig().managed_subscriptions == []
+    cfg = PubSubConfig(**_managed())  # type: ignore[arg-type]
+    assert cfg.managed_subscriptions[0].name == "sf2loki_orders"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"topics": ["/event/Other__e"]}, "listed explicitly in pubsub.topics"),
+        ({"topics": ["*"]}, "listed explicitly in pubsub.topics"),
+        ({"exclude": ["/event/Order*"]}, "filtered out by pubsub.include/exclude"),
+        ({"sample": {"/event/*": 0.5}}, "cannot be sampled"),
+        (
+            {"transforms": [{"action": "drop_row", "match": {"Status": "Test"}}]},
+            "drop_row cannot be combined",
+        ),
+        (
+            {
+                "managed_subscriptions": [
+                    {"topic": _MANAGED_TOPIC, "developer_name": "a"},
+                    {"topic": _MANAGED_TOPIC, "developer_name": "b"},
+                ]
+            },
+            "twice",
+        ),
+        (
+            {"managed_subscriptions": [{"topic": _MANAGED_TOPIC}]},
+            "exactly one of developer_name or subscription_id",
+        ),
+        (
+            {
+                "managed_subscriptions": [
+                    {
+                        "topic": _MANAGED_TOPIC,
+                        "developer_name": "a",
+                        "subscription_id": "0Xx000000000001AAA",
+                    }
+                ]
+            },
+            "exactly one of developer_name or subscription_id",
+        ),
+        (
+            {"managed_subscriptions": [{"topic": _MANAGED_TOPIC, "developer_name": "a' OR"}]},
+            "developer_name",
+        ),
+    ],
+)
+def test_pubsub_managed_subscriptions_reject_unsafe_config(
+    overrides: dict[str, object], message: str
+) -> None:
+    from sf2loki.config import PubSubConfig
+
+    with pytest.raises(ValidationError, match=message):
+        PubSubConfig(**_managed(**overrides))  # type: ignore[arg-type]
+
+
+def test_pubsub_managed_subscription_accepts_full_sampling_rate() -> None:
+    from sf2loki.config import PubSubConfig
+
+    cfg = PubSubConfig(**_managed(sample={"/event/*": 1.0}))  # type: ignore[arg-type]
+    assert cfg.sample == {"/event/*": 1.0}

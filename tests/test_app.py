@@ -180,3 +180,35 @@ def test_apexlog_source_absent_when_disabled() -> None:
 
     appn = App.build(_cfg())
     assert not any(isinstance(s, ApexLogSource) for s in appn._pipeline._sources)
+
+
+# ---------------------------------------------------------------------------
+# Managed Pub/Sub subscriptions (#309): one commit router, shared by source and pipeline
+
+
+def _pubsub_cfg(managed: bool) -> Config:
+    pubsub: dict[str, Any] = {"enabled": True, "topics": ["/event/Order__e"]}
+    if managed:
+        pubsub["managed_subscriptions"] = [
+            {"topic": "/event/Order__e", "developer_name": "sf2loki_orders"}
+        ]
+    return _cfg(
+        sources={
+            "pubsub": pubsub,
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+
+def test_managed_subscription_shares_one_commit_router() -> None:
+    appn = App.build(_pubsub_cfg(managed=True))
+    (source,) = appn._pipeline._sources
+    router = appn._pipeline._managed_commits
+    assert router is not None
+    assert source._managed_commits is router
+
+
+def test_no_commit_router_without_managed_subscriptions() -> None:
+    appn = App.build(_pubsub_cfg(managed=False))
+    assert appn._pipeline._managed_commits is None

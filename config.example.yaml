@@ -87,6 +87,14 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
 #             replacement: ""  # regex_replace only: the replacement text (backrefs allowed).
 #             name: ""  # Optional stable rule name used as the `rule` metric label for drop_row counts; defaults to "<action>-<index>".
 #         bridge_max_bytes: 134217728  # Approximate byte budget for the Pub/Sub source's internal topic->events bridge queue, which sits UPSTREAM of the pipeline's sink.loki.batch.queue_max_bytes. Topic tasks block (structural backpressure, propagated to flow-control credits) once the bridged-but-undrained bytes exceed this, so a sink outage can't balloon per-org buffering past the count bound. Default 128 MiB; 0 disables byte accounting on the bridge.
+#         # The record itself (a ManagedEventSubscription in the org) is created by
+#         # the operator; sf2loki never provisions it. Salesforce stores the replay
+#         # cursor server-side and sf2loki commits to it only after a record has been
+#         # delivered.
+#         managed_subscriptions:  # Opt-in, Salesforce Beta: topics read through an existing managed event subscription (ManagedSubscribe) instead of Subscribe. Salesforce keeps the replay cursor; sf2loki commits it only after a record is delivered to Loki or the archive, and keeps no local checkpoint for these topics. sf2loki never creates the subscription. Empty (the default) keeps every topic unmanaged.
+#           - topic: /event/Order_Shipped__e  # The topic the subscription delivers (its topicName). Must also be listed in pubsub.topics; it names the stream for labels, filters and doctor. (required)
+#             developer_name: sf2loki_orders  # The subscription's DeveloperName. Set this or subscription_id, not both.
+#             subscription_id: null  # The subscription's record Id. Set this or developer_name, not both.
 #       # Use for categories you'd rather poll than stream (or that have no stream).
 #       # Do NOT also stream the same category.
 #       eventlog_objects:  # Event-object SOQL polling source.
@@ -233,6 +241,14 @@ sources:  # Single-org event source selection and settings. Ignored (and rejecte
         replacement: ""  # regex_replace only: the replacement text (backrefs allowed).
         name: ""  # Optional stable rule name used as the `rule` metric label for drop_row counts; defaults to "<action>-<index>".
     bridge_max_bytes: 134217728  # Approximate byte budget for the Pub/Sub source's internal topic->events bridge queue, which sits UPSTREAM of the pipeline's sink.loki.batch.queue_max_bytes. Topic tasks block (structural backpressure, propagated to flow-control credits) once the bridged-but-undrained bytes exceed this, so a sink outage can't balloon per-org buffering past the count bound. Default 128 MiB; 0 disables byte accounting on the bridge.
+    # The record itself (a ManagedEventSubscription in the org) is created by
+    # the operator; sf2loki never provisions it. Salesforce stores the replay
+    # cursor server-side and sf2loki commits to it only after a record has been
+    # delivered.
+    managed_subscriptions:  # Opt-in, Salesforce Beta: topics read through an existing managed event subscription (ManagedSubscribe) instead of Subscribe. Salesforce keeps the replay cursor; sf2loki commits it only after a record is delivered to Loki or the archive, and keeps no local checkpoint for these topics. sf2loki never creates the subscription. Empty (the default) keeps every topic unmanaged.
+      - topic: /event/Order_Shipped__e  # The topic the subscription delivers (its topicName). Must also be listed in pubsub.topics; it names the stream for labels, filters and doctor. (required)
+        developer_name: sf2loki_orders  # The subscription's DeveloperName. Set this or subscription_id, not both.
+        subscription_id: null  # The subscription's record Id. Set this or developer_name, not both.
   # Use for categories you'd rather poll than stream (or that have no stream).
   # Do NOT also stream the same category.
   eventlog_objects:  # Event-object SOQL polling source.
