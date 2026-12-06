@@ -87,6 +87,11 @@ for how the health rules handle missing telemetry.
 | `sf2loki_deadletter_entries_written` | Counter | `reason` | Dropped entries written to the [dead-letter spool](../deployment/dead-letter.md). |
 | `sf2loki_deadletter_bytes_written` | Counter | - | NDJSON row bytes written to the spool, excluding segment headers. |
 | `sf2loki_deadletter_write_errors` | Counter | - | Dropped entries that capture failed to write. |
+| `sf2loki_archive_objects` | Counter | `outcome` | Archive object write attempts, `success` for confirmed and `unconfirmed` otherwise. |
+| `sf2loki_archive_bytes` | Counter | (none) | Stored bytes of confirmed archive objects, after compression if enabled. |
+| `sf2loki_archive_write_duration` | Histogram | (none) | Archive object write attempt duration in seconds. |
+| `sf2loki_archive_entries_dropped` | Counter | `reason` | Entries leaving the archive step without a confirmed write in `on_error: drop` mode (`write_failed`). |
+| `sf2loki_archive_failing` | Gauge | `lane` | 1 after an unconfirmed archive write in the lane, 0 after success; independent of Loki readiness. |
 | `sf2loki_pipeline_entries_abandoned` | Counter | (none) | Log entries left for replay when shutdown abandons a retryable push. The affected checkpoint keys do not advance until the next run. |
 | `sf2loki_loki_push_duration_seconds` | Histogram | (none) | Duration of Loki push requests in seconds |
 | `sf2loki_loki_bytes_pushed` | Counter | (none) | Total bytes pushed to Loki |

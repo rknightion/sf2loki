@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from functools import cached_property
 from typing import TYPE_CHECKING, Protocol, cast
 
 from opentelemetry.sdk.metrics import MeterProvider
@@ -26,6 +27,8 @@ from sf2loki import __version__
 from sf2loki.obs.resource import build_resource
 
 if TYPE_CHECKING:
+    from opentelemetry.metrics import Meter
+
     from sf2loki.config import TelemetryConfig
     from sf2loki.model import LogEntry
 
@@ -277,6 +280,39 @@ class _MetricsView:
             rec.get(field, 0.0)
             for (instrument, _), rec in self._cache.items()
             if instrument == base
+        )
+
+
+class ArchiveMetrics:
+    """Deployment-wide archive signals, registered only when the archive is configured."""
+
+    def __init__(self, meter: Meter) -> None:
+        self.objects = _Counter(
+            meter.create_counter(
+                "sf2loki_archive_objects", description="Archive object writes by outcome"
+            )
+        )
+        self.bytes = _Counter(
+            meter.create_counter(
+                "sf2loki_archive_bytes", description="Stored bytes of confirmed archive objects"
+            )
+        )
+        self.write_duration = _Histogram(
+            meter.create_histogram(
+                "sf2loki_archive_write_duration", description="Archive object write time in seconds"
+            )
+        )
+        self.entries_dropped = _Counter(
+            meter.create_counter(
+                "sf2loki_archive_entries_dropped",
+                description="Entries sent to Loki with no confirmed archive write, by reason",
+            )
+        )
+        self.failing = _Gauge(
+            meter.create_gauge(
+                "sf2loki_archive_failing",
+                description="1 if archive delivery last failed in this lane, otherwise 0",
+            )
         )
 
 
@@ -664,6 +700,11 @@ class Metrics:
             )
         )
         self.build_info.labels(version=version).set(1)
+
+    @cached_property
+    def archive(self) -> ArchiveMetrics:
+        """Register and return the optional archive instruments."""
+        return ArchiveMetrics(self._provider.get_meter("sf2loki"))
 
     def for_org(self, org: str) -> Metrics:
         """Return a view that stamps ``org=<name>`` onto every measurement.

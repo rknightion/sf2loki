@@ -59,6 +59,7 @@ Architecture = "architecture.md"
     { "High Availability" = "deployment/high-availability.md" },
     { "State & Checkpoints" = "deployment/state.md" },
     { "Recover Loki Drops" = "deployment/dead-letter.md" },
+    { "S3 Object Lock Archive" = "deployment/s3-archive.md" },
 ]
 
 [[site.nav]]

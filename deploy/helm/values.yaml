@@ -651,6 +651,19 @@ config:
         include_budget_drops: false  # Also capture entries discarded by the egress budget.
       labels: {service_name: salesforce}  # Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged.
       structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey]  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
+    # Set bucket to enable. Use the s3 extra and configure Object Lock on the
+    # bucket separately. Leave object_lock_mode at none to inherit a bucket
+    # rule.
+    archive:  # S3 Object Lock archive for daemon ingestion. Disabled when omitted.
+      # Uncomment only keys you want to override.
+      # bucket: ""  # S3 bucket name (required to enable). (required)
+      # prefix: sf2loki/  # Prefix for archived objects.
+      # region: null  # AWS region; omit for the SDK default.
+      # endpoint_url: null  # Optional S3-compatible endpoint.
+      # compression: gzip  # Compression of archived NDJSON objects.
+      # object_lock_mode: none  # Per-object lock mode; none uses any bucket default.
+      # retain_for: null  # Required with governance or compliance.
+      # on_error: retry  # Retry and hold the lane, or count the gap and send to Loki.
   state:  # Checkpoint/state store settings.
     store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra) | azure (Azure Blob Storage, for stateless deployments; needs the sf2loki[azure] extra).
     file:  # File-backed state store settings.
