@@ -57,6 +57,7 @@ from sf2loki.config import (
     LokiConfig,
     StateConfig,
 )
+from sf2loki.deadletter import build_writer
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
@@ -341,6 +342,7 @@ async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bo
             backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
             continue
         except PermanentSinkError as exc:
+            await sink.capture_drop(batch.entries, exc.reason)
             record_entries_dropped(metrics, batch.entries, exc.reason)
             log.error(
                 "backfill: dropping undeliverable batch",
@@ -958,6 +960,7 @@ async def run_backfill(
             httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
             metrics=metrics,
             org=org_name if loki_route is not None else None,
+            dead_letter=build_writer(cfg.sink.loki.dead_letter),
         )
         stack.push_async_callback(sink.aclose)
 

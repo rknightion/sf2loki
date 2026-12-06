@@ -19,6 +19,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from sf2loki import app as app_module
 from sf2loki.cli import main
 from sf2loki.config import OrgConfig, load
+from sf2loki.deadletter import ReplayScope, iter_dead_letters
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.state.base import CheckpointStore
 from sf2loki.state.file_store import FileCheckpointStore
@@ -214,6 +215,8 @@ def test_doctor_routes_org_probes_without_repointing_telemetry(
         _org("second", sink={"url": _OTHER_PUSH, "tenant_id": "second-tenant", "auth_token": None}),
     )
     data["service"] = {"telemetry": {"enabled": True, "endpoint": _METRICS, "auth": "basic"}}
+    spool = tmp_path / "spool"
+    data["sink"]["loki"]["dead_letter"] = {"enabled": True, "path": str(spool)}
     args = ["--all-orgs"] if all_orgs else ["--org", "second"]
     for name in ("first", "second") if all_orgs else ("second",):
         api = _mock_salesforce(respx_mock, name)
@@ -226,6 +229,8 @@ def test_doctor_routes_org_probes_without_repointing_telemetry(
     assert main(["--config", str(_save(tmp_path, data)), "doctor", "--json", *args]) == 0
     checks = json.loads(capsys.readouterr().out)["checks"]
     names = ["first", "second"] if all_orgs else ["second"]
+    assert [c["status"] for c in checks if c["name"] == "deadletter"] == ["PASS"]
+    assert not spool.exists()
     assert [(c["org"], c["status"]) for c in checks if c["name"].split(":")[-1] == "loki"] == [
         (name, "PASS") for name in names
     ]
@@ -267,9 +272,10 @@ def test_doctor_does_not_probe_with_an_unresolved_route_file(
     assert not respx.calls
 
 
+@pytest.mark.parametrize("rejected", [False, True])
 @respx.mock(assert_all_called=False)
 def test_named_backfill_pushes_only_to_selected_route_and_commits_its_cursor(
-    tmp_path: Path, respx_mock: respx.MockRouter
+    tmp_path: Path, respx_mock: respx.MockRouter, rejected: bool
 ) -> None:
     token_file = tmp_path / "route-token"
     token_file.write_text("fixture-backfill-token\n")
@@ -285,6 +291,8 @@ def test_named_backfill_pushes_only_to_selected_route_and_commits_its_cursor(
             },
         ),
     )
+    spool = tmp_path / "spool"
+    data["sink"]["loki"]["dead_letter"] = {"enabled": True, "path": str(spool)}
     api = _mock_salesforce(respx_mock, "second")
     respx_mock.get(f"{api}/query").mock(
         side_effect=[
@@ -320,14 +328,15 @@ def test_named_backfill_pushes_only_to_selected_route_and_commits_its_cursor(
         _assert_loki_identity(request, auth=auth, tenant=None)
         (stream,) = json.loads(request.content)["streams"]
         assert stream["stream"]["org"] == "second"
-        return httpx.Response(204)
+        return httpx.Response(400 if rejected else 204)
 
     other_push = respx_mock.post(_OTHER_PUSH).mock(side_effect=accept)
+    config = _save(tmp_path, data)
     assert (
         main(
             [
                 "--config",
-                str(_save(tmp_path, data)),
+                str(config),
                 "backfill",
                 "--org",
                 "second",
@@ -344,20 +353,47 @@ def test_named_backfill_pushes_only_to_selected_route_and_commits_its_cursor(
     assert other_push.call_count == 1
     assert not default_push.called
     assert set(json.loads(state.read_text())) == {"backfill:org=second:Daily:Login"}
+    if rejected:
+        (segment,) = spool.glob("*.ndjson")
+        (record,) = iter_dead_letters(segment)
+        assert record.scope == ReplayScope(_OTHER_PUSH, "second-tenant")
+        assert record.reason == "bad_request"
+        assert record.entry.labels["org"] == "second"
+        assert json.loads(record.entry.line)["USER_ID"] == "fixture-user"
+        state_before, original = state.read_bytes(), segment.read_bytes()
+        captured_request = other_push.calls[0].request
+        token_file.write_text("fixture-new-backfill-token\n")
+
+        def acknowledge(request: httpx.Request) -> httpx.Response:
+            assert request.content == captured_request.content
+            assert request.headers["Authorization"] != captured_request.headers["Authorization"]
+            assert segment.read_bytes() == original
+            return httpx.Response(204)
+
+        other_push.mock(side_effect=acknowledge)
+        assert main(["deadletter", "replay", segment.name, "--config", str(config)]) == 0
+        assert other_push.call_count == 2
+        assert not default_push.called
+        assert not segment.exists()
+        assert segment.with_suffix(".ndjson.replayed").read_bytes() == original
+        assert state.read_bytes() == state_before
+        assert not (tmp_path / "state.json").exists()
+    else:
+        assert not spool.exists()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capture", [False, True], ids=["default", "deadletter"])
 @respx.mock(assert_all_called=False)
 async def test_app_retries_mixed_routes_before_committing_a_flush(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, capture: bool
 ) -> None:
     healthy_url = "https://loki.invalid/healthy"
+    loki_url = "https://LOKI.invalid:443/healthy"
     data = _deployment(
         tmp_path,
         _org("blocked", sink={"url": _OTHER_PUSH, "tenant_id": None, "auth_token": None}),
-        _org(
-            "healthy", sink={"url": "https://LOKI.invalid:443/healthy", "tenant_id": "own-tenant"}
-        ),
+        _org("healthy", sink={"url": loki_url, "tenant_id": "own-tenant"}),
     )
     data["service"] = {"health_addr": "127.0.0.1:0"}
     loki = data["sink"]["loki"]
@@ -366,6 +402,10 @@ async def test_app_retries_mixed_routes_before_committing_a_flush(
     loki["auth_token_file"] = str(deployment_token)
     loki["batch"] = {"max_entries": 3, "flush_interval": "1h"}
     loki["labels"] = {"service_name": "test-service"}
+    spool = tmp_path / "spool"
+    loki["dead_letter"] = {"path": str(spool)}
+    if capture:
+        loki["dead_letter"]["enabled"] = True
     ready = asyncio.Event()
 
     class FixtureSource:
@@ -409,6 +449,7 @@ async def test_app_retries_mixed_routes_before_committing_a_flush(
     def push(request: httpx.Request) -> httpx.Response:
         assert not state.exists(), "checkpoint moved before the entire flush completed"
         assert app._metrics.registry.sum_samples(drops) == 0
+        assert not spool.exists(), "capture happened before the routed flush settled"
         (stream,) = json.loads(request.content)["streams"]
         alias = "healthy" if str(request.url) == healthy_url else "blocked"
         _assert_loki_identity(request, auth=auth if alias == "healthy" else None, tenant=None)
@@ -430,6 +471,14 @@ async def test_app_retries_mixed_routes_before_committing_a_flush(
 
     async def commit(store: FileCheckpointStore, values: Mapping[str, str]) -> None:
         assert seen and seen[-1] == ("healthy", ["accept"], 204), "commit bypassed routed delivery"
+        if capture:
+            (segment,) = spool.glob("*.ndjson")
+            (record,) = iter_dead_letters(segment)
+            assert record.scope == ReplayScope(loki_url, "own-tenant")
+            assert record.reason == "bad_request"
+            assert record.entry.line == "reject" and record.entry.labels["org"] == "healthy"
+        else:
+            assert not spool.exists()
         await commit_many(store, values)
         persisted.append(json.loads(state.read_text()))
 

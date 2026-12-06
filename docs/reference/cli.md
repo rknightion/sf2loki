@@ -201,6 +201,13 @@ Prints generated configuration documentation to stdout — no config file needed
 sf2loki config example > config.yaml
 ```
 
+## `sf2loki deadletter`
+
+Use `deadletter list` to see local spool segments and `deadletter replay` to validate and send
+pending segments to their original Loki destinations. Replay returns 1 if it cannot complete or
+if Loki permanently rejects any rows. It never changes checkpoints. See the
+[recovery runbook](../deployment/dead-letter.md) before replaying.
+
 ## `sf2loki state`
 
 Inspects, repairs and migrates checkpoints in the configured state store. See the

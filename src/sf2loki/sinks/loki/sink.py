@@ -12,6 +12,7 @@ import asyncio
 import base64
 import gzip
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -19,6 +20,7 @@ import tenacity
 from opentelemetry.trace import StatusCode
 
 from sf2loki.config import LokiConfig
+from sf2loki.deadletter import ReplayScope
 from sf2loki.model import Batch, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
@@ -30,6 +32,8 @@ from sf2loki.sinks.loki.push import encode_json, encode_protobuf
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
+
+    from sf2loki.deadletter import DeadLetterWriter
 
 log = get_logger(__name__)
 
@@ -48,6 +52,10 @@ _RETRY_AFTER_CAP: float = 60.0
 # data is fine, so these are retryable — the pipeline holds the batch and its
 # checkpoints and retries with capped backoff until an operator fixes it.
 _AUTH_CONFIG_STATUSES: frozenset[int] = frozenset({401, 403, 404})
+
+# Loki's push handler acknowledges with 204. Ingestion can be blocked with a
+# configurable success-class status (260 by default); do not retire on that.
+_REPLAY_ACK = 204
 
 # Log the auth/config ERROR on the 1st consecutive failure and every Nth after
 # (with the pipeline's 30s backoff cap that is roughly one ERROR per 5 minutes).
@@ -111,11 +119,13 @@ class LokiSink:
         metrics: Metrics | None = None,
         tracing: Tracing | None = None,
         org: str | None = None,
+        dead_letter: DeadLetterWriter | None = None,
     ) -> None:
         # Fail fast on disallowed/reserved static label keys (config error).
         guard_static_labels(cfg.labels)
 
         self._cfg = cfg
+        self._dead_letter = dead_letter
         self._client = client
         self._headers = self._build_headers()
         self._metrics = metrics if metrics is not None else Metrics()
@@ -289,17 +299,39 @@ class LokiSink:
         """Encode *batch* and POST it to Loki, with retries and 400/413 splitting."""
         await self._push(batch)
 
-    async def _push(self, batch: Batch, dropped: dict[str, list[LogEntry]] | None = None) -> None:
+    async def _push(
+        self, batch: Batch, dropped: dict[str, list[LogEntry]] | None = None
+    ) -> set[int]:
         """Push without recording split drops if the caller owns a wider replay unit."""
+        capped, truncated = self._cap_lines(batch)
+        rejected: dict[str, list[LogEntry]] = {}
+        await self._deliver(capped, rejected, replay=False)
+        if dropped is not None:
+            # Fan-out records only after all routes finish. Truncation is
+            # tracked by identity of the capped copies, alongside this result.
+            dropped.update(rejected)
+        else:
+            await self._record_drops(rejected, truncated=truncated)
+        return truncated
+
+    async def replay(self, batch: Batch) -> list[LogEntry]:
+        """Send unchanged entries; return only permanent rejections, never silently drop."""
+        rejected: dict[str, list[LogEntry]] = {}
+        try:
+            await self._deliver(batch, rejected, replay=True)
+        except PermanentSinkError:
+            return batch.entries  # A terminal rejection escapes only for a single row.
+        return [entry for entries in rejected.values() for entry in entries]
+
+    async def _deliver(
+        self, batch: Batch, rejected: dict[str, list[LogEntry]], *, replay: bool
+    ) -> None:
         if not batch.entries:
             return
-
-        self._cap_lines(batch)
-
         body, content_headers = await self._encode_async(batch)
         status = await self._post(body, content_headers)
 
-        if 200 <= status < 300:
+        if status == _REPLAY_ACK or (not replay and 200 <= status < 300):
             self._metrics.loki_bytes_pushed.inc(len(body))
             self._note_auth_ok()
             return
@@ -325,17 +357,12 @@ class LokiSink:
             # alone) must NOT discard the other half: drop+count just the poison
             # and keep delivering the rest. Only a top-level single-entry batch
             # propagates PermanentSinkError (no parent to absorb it).
-            rejected: dict[str, list[LogEntry]] = {} if dropped is None else dropped
             mid = len(batch.entries) // 2
             for half in (Batch(entries=batch.entries[:mid]), Batch(entries=batch.entries[mid:])):
                 try:
-                    await self._push(half, rejected)
+                    await self._deliver(half, rejected, replay=replay)
                 except PermanentSinkError as exc:
                     rejected.setdefault(exc.reason, []).extend(half.entries)
-            # A retryable sibling failure causes the caller to replay the whole
-            # batch. Count drops only once the outer split finishes.
-            if dropped is None:
-                self._record_drops(rejected)
             return
 
         # Any other status is unexpected: retry rather than silently dropping
@@ -343,8 +370,24 @@ class LokiSink:
         # poison payload (400 / single-entry 413).
         raise RetryableSinkError(f"Loki push failed with unexpected HTTP {status}")
 
-    def _record_drops(self, dropped: dict[str, list[LogEntry]]) -> None:
+    async def capture_drop(
+        self, entries: list[LogEntry], reason: str, *, truncated: set[int] | None = None
+    ) -> None:
+        """Capture a definitive drop to this concrete sink's destination."""
+        if self._dead_letter is not None:
+            await self._dead_letter.capture(
+                entries,
+                reason=reason,
+                metrics=self._metrics,
+                resolve_scope=lambda _: ReplayScope.from_loki(self._cfg),
+                truncated=truncated,
+            )
+
+    async def _record_drops(
+        self, dropped: dict[str, list[LogEntry]], *, truncated: set[int] | None = None
+    ) -> None:
         for reason, entries in dropped.items():
+            await self.capture_drop(entries, reason, truncated=truncated)
             record_entries_dropped(self._metrics, entries, reason)
             self._log.warning(
                 "dropping undeliverable Loki entries", entries=len(entries), reason=reason
@@ -370,8 +413,8 @@ class LokiSink:
             )
             self._consecutive_auth_failures = 0
 
-    def _cap_lines(self, batch: Batch) -> None:
-        """Truncate any over-cap lines in place before encoding.
+    def _cap_lines(self, batch: Batch) -> tuple[Batch, set[int]]:
+        """Cap overlong lines before encoding and track capped copies for capture.
 
         A single oversized line would otherwise be rejected by Loki (HTTP 400,
         ``max_line_size`` exceeded) and take its whole batch down. Truncating
@@ -379,9 +422,11 @@ class LokiSink:
         already-capped line is a no-op, so this is safe under 413 split recursion.
         """
         cap = self._cfg.batch.max_line_bytes
+        changed: set[int] = set()
         if cap <= 0:
-            return
-        for entry in batch.entries:
+            return batch, changed
+        copies: list[LogEntry] | None = None
+        for index, entry in enumerate(batch.entries):
             # Fast path (the common case): the memoized line length (already
             # computed during pipeline byte accounting, issue #69) says the line
             # fits, so skip cap_line's re-encode entirely.
@@ -389,11 +434,19 @@ class LokiSink:
                 continue
             capped, truncated = cap_line(entry.line, cap)
             if truncated:
+                if self._dead_letter is not None:
+                    # Keep originals for a pipeline-level rejection or a retry.
+                    if copies is None:
+                        copies = list(batch.entries)
+                    entry = copies[index] = replace(entry)
+                    changed.add(id(entry))
                 entry.line = capped
                 entry._line_nbytes = -1  # line mutated: drop the stale memo
                 self._metrics.lines_truncated.labels(
                     source=entry.labels.get("source", "unknown")
                 ).inc()
+
+        return (batch if copies is None else Batch(copies)), changed
 
     async def aclose(self) -> None:
         await self._client.aclose()

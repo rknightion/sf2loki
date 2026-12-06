@@ -42,6 +42,7 @@ from sf2loki.config import (
 )
 from sf2loki.coordinate.base import Coordinator, NoopCoordinator, StateFenceError
 from sf2loki.coordinate.file_lease import FileLeaseCoordinator
+from sf2loki.deadletter import DeadLetterWriter, ReplayScope, build_writer
 from sf2loki.egress import EgressGovernor
 from sf2loki.model import Batch, LogEntry
 from sf2loki.obs.health import Health, StatusCheckpoint, StatusLane, StatusLanes, StatusSnapshot
@@ -54,7 +55,7 @@ from sf2loki.obs.logging import (
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
 from sf2loki.obs.tracing import Tracing
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
-from sf2loki.sinks.loki.fanout import FanOutSink
+from sf2loki.sinks.loki.fanout import FanOutSink, route_key
 from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources._lifecycle import closing_events
 from sf2loki.sources.apexlog_source import ApexLogSource
@@ -201,6 +202,9 @@ class Pipeline:
         governor: EgressGovernor | None = None,
         tracing: Tracing | None = None,
         observe_checkpoints: bool = False,
+        dead_letter: DeadLetterWriter | None = None,
+        dead_letter_scope: Callable[[Mapping[str, str]], ReplayScope] | None = None,
+        capture_budget_drops: bool = False,
     ) -> None:
         self._tracing = tracing if tracing is not None else Tracing()
         self._sources = list(sources)
@@ -209,6 +213,9 @@ class Pipeline:
         self._batch = batch
         self._metrics = metrics
         self._governor = governor
+        self._dead_letter = dead_letter
+        self._dead_letter_scope = dead_letter_scope
+        self._capture_budget_drops = capture_budget_drops
         self._static_labels: dict[str, str] = dict(static_labels or {})
         # Explicit override for tests; production wiring takes the config value.
         self._queue_maxsize = batch.queue_maxsize if queue_maxsize is None else queue_maxsize
@@ -499,6 +506,8 @@ class Pipeline:
                 # Deliberate drop: advance only keys without an earlier gap.
                 record_entries_dropped(self._metrics, real, "budget")
                 log.warning("dropping over-budget batch", entries=len(real), bytes=bytes_)
+                if self._capture_budget_drops:
+                    await self._capture_drop(real, "budget")
                 await self._commit(lane, all_entries)
                 return
         backoff = _RETRY_BACKOFF_BASE
@@ -541,6 +550,7 @@ class Pipeline:
                     reason=exc.reason,
                     error=str(exc),
                 )
+                await self._capture_drop(batch.entries, exc.reason)
                 await self._commit(lane, all_entries)
                 return
             else:
@@ -553,6 +563,12 @@ class Pipeline:
                     await self._governor.record(lines, bytes_)
                 await self._commit(lane, all_entries)
                 return
+
+    async def _capture_drop(self, entries: list[LogEntry], reason: str) -> None:
+        if self._dead_letter is not None and self._dead_letter_scope is not None:
+            await self._dead_letter.capture(
+                entries, reason=reason, metrics=self._metrics, resolve_scope=self._dead_letter_scope
+            )
 
     async def _commit(self, lane: _LaneState, batch: Batch) -> None:
         # The last token per key wins, unless doing so would skip an abandoned batch.
@@ -1170,6 +1186,13 @@ class App:
         )
         health = Health()
 
+        dead_letter = build_writer(cfg.sink.loki.dead_letter)
+
+        def scope_for_entry(labels: Mapping[str, str]) -> ReplayScope:
+            alias = route_key(labels) if routes else None
+            route = cfg.sink.loki if alias is None else routes[alias]
+            return ReplayScope.from_loki(route)
+
         sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
         sink: Sink
         if routes:
@@ -1179,6 +1202,7 @@ class App:
                 client_factory=lambda _url: httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
                 metrics=metrics,
                 tracing=tracing,
+                dead_letter=dead_letter,
             )
         else:
             sink = LokiSink(
@@ -1186,6 +1210,7 @@ class App:
                 httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
                 metrics=metrics,
                 tracing=tracing,
+                dead_letter=dead_letter,
             )
         sm_fields = cfg.sink.loki.structured_metadata_fields
 
@@ -1272,6 +1297,9 @@ class App:
             governor=governor,
             tracing=tracing,
             observe_checkpoints=cfg.service.status_endpoint,
+            dead_letter=dead_letter,
+            dead_letter_scope=scope_for_entry,
+            capture_budget_drops=cfg.sink.loki.dead_letter.include_budget_drops,
         )
 
         # Readiness degradation: a composite of independent predicates, first

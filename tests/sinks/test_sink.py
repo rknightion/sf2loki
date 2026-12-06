@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import gzip
+import json
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -15,7 +17,8 @@ import structlog.testing
 import tenacity
 from pydantic import SecretStr
 
-from sf2loki.config import LokiBatchConfig, LokiConfig
+from sf2loki.config import DeadLetterConfig, LokiBatchConfig, LokiConfig
+from sf2loki.deadletter import ReplayScope, build_writer, iter_dead_letters
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
@@ -396,6 +399,43 @@ class TestAuthConfigErrors:
 # ---------------------------------------------------------------------------
 # 413 splitting
 # ---------------------------------------------------------------------------
+
+
+@respx.mock
+async def test_deadletter_sink_only_captures_poison_half_and_marks_capping(tmp_path: Path) -> None:
+    cfg = _cfg(encoding="json", compression="none", tenant_id="fixture-tenant")
+    cfg.batch.max_line_bytes = 32
+    writer = build_writer(DeadLetterConfig(enabled=True, path=tmp_path / "spool"))
+    good = _entry(1)
+    poison = _entry(2)
+    poison.line = "reject " + "é" * 32
+    delivered: list[str] = []
+    rejected: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        (stream,) = json.loads(request.content)["streams"]
+        lines = [value[1] for value in stream["values"]]
+        if any(line.startswith("reject") for line in lines):
+            if len(lines) == 1:
+                rejected.extend(lines)
+            return httpx.Response(400)
+        delivered.extend(lines)
+        return httpx.Response(204)
+
+    respx.post(PUSH_URL).mock(side_effect=respond)
+    async with httpx.AsyncClient() as client:
+        sink = LokiSink(cfg, client, dead_letter=writer)
+        await sink.push(Batch([poison, good]))
+    assert delivered == [good.line]
+    (file,) = (tmp_path / "spool").glob("*.ndjson")
+    (record,) = iter_dead_letters(file)
+    assert rejected == [record.entry.line]
+    assert record.entry.line != poison.line
+    assert record.entry.labels == poison.labels
+    assert record.entry.structured_metadata == poison.structured_metadata
+    assert record.entry.checkpoint == poison.checkpoint
+    assert record.truncated and record.reason == "bad_request"
+    assert record.scope == ReplayScope(PUSH_URL, "fixture-tenant")
 
 
 class TestSplitting:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -16,7 +17,15 @@ from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.labels import LabelGuardError, guard_static_labels
 from sf2loki.sinks.loki.sink import LokiSink
 
+if TYPE_CHECKING:
+    from sf2loki.deadletter import DeadLetterWriter
+
 log = get_logger(__name__)
+
+
+def route_key(labels: Mapping[str, str]) -> str | None:
+    """The unlabelled default is distinct from an invalid empty alias."""
+    return (labels["org"] or "") if "org" in labels else None
 
 
 class FanOutSink:
@@ -35,6 +44,7 @@ class FanOutSink:
         client_factory: Callable[[str], httpx.AsyncClient],
         metrics: Metrics | None = None,
         tracing: Tracing | None = None,
+        dead_letter: DeadLetterWriter | None = None,
     ) -> None:
         if "" in routes:
             raise ValueError("Loki fan-out org aliases must not be empty")
@@ -51,7 +61,9 @@ class FanOutSink:
             if any(client is existing for existing in self._clients):
                 raise ValueError("Loki fan-out requires a fresh HTTP client for each route")
             self._clients.append(client)
-            return LokiSink(cfg, client, metrics=metrics, tracing=tracing, org=org)
+            return LokiSink(
+                cfg, client, metrics=metrics, tracing=tracing, org=org, dead_letter=dead_letter
+            )
 
         self._default = build(default)
         self._routes = {alias: build(cfg, alias) for alias, cfg in routes.items()}
@@ -60,27 +72,27 @@ class FanOutSink:
         """Try every route before requesting replay of the original batch."""
         groups: dict[str | None, list[LogEntry]] = {}
         for entry in batch.entries:
-            alias = (entry.labels["org"] or "") if "org" in entry.labels else None
-            groups.setdefault(alias, []).append(entry)
+            groups.setdefault(route_key(entry.labels), []).append(entry)
 
         unroutable = 0
         retryable: RetryableSinkError | None = None
-        pending: list[tuple[LokiSink, dict[str, list[LogEntry]]]] = []
+        pending: list[tuple[LokiSink, dict[str, list[LogEntry]], set[int]]] = []
         for alias, entries in groups.items():
             sink = self._default if alias is None else self._routes.get(alias)
             if sink is None:
                 unroutable += len(entries)
                 continue
             dropped: dict[str, list[LogEntry]] = {}
+            truncated: set[int] = set()
             try:
-                await sink._push(Batch(entries), dropped)
+                truncated = await sink._push(Batch(entries), dropped)
             except PermanentSinkError as exc:
                 dropped.setdefault(exc.reason, []).extend(entries)
             except RetryableSinkError as exc:
                 if retryable is None:
                     retryable = exc
             if dropped:
-                pending.append((sink, dropped))
+                pending.append((sink, dropped, truncated))
 
         if unroutable:
             message = "Loki fan-out found an unknown or empty org alias; holding for replay"
@@ -91,8 +103,8 @@ class FanOutSink:
 
         # The pipeline replays the entire batch on retry, including successful
         # sub-batches. Only attribute a drop once this attempt needs no replay.
-        for sink, dropped in pending:
-            sink._record_drops(dropped)
+        for sink, dropped, truncated in pending:
+            await sink._record_drops(dropped, truncated=truncated)
 
     async def aclose(self) -> None:
         """Close all owned clients, even if one fails to close."""
