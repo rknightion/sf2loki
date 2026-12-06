@@ -55,7 +55,6 @@ from sf2loki.obs.logging import (
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
 from sf2loki.obs.tracing import Tracing
 from sf2loki.sinks.archive import build_archive
-from sf2loki.sinks.archive.s3_archive import ArchiveWriteError
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.fanout import FanOutSink, route_key
 from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
@@ -517,14 +516,11 @@ class Pipeline:
                     await self._capture_drop(real, "budget")
                 await self._commit(lane, all_entries)
                 return
-        # Archive the full admitted payload before Loki can truncate it. Keep
-        # this outside the Loki loop: each extra PUT risks a retained duplicate.
         archive = self._archive
-        if archive is not None and not await self._archive_admitted(archive, lane, batch, stop):
-            self._abandon_flush(lane, all_entries, lines)
-            return
         backoff = _RETRY_BACKOFF_BASE
         while True:
+            if archive is not None:
+                await self._archive_admitted(archive, lane, batch, stop)
             t0 = asyncio.get_running_loop().time()
             try:
                 await self._sink.push(batch)
@@ -580,7 +576,7 @@ class Pipeline:
                 # Keep the same task and Batch across retries so the archive
                 # can resume pending writes with their original object keys.
                 await archive.push(batch)
-            except (RetryableSinkError, PermanentSinkError) as exc:
+            except (RetryableSinkError, PermanentSinkError):
                 if not lane.archive_failing:
                     log.warning(
                         "archive write not confirmed",
@@ -590,12 +586,7 @@ class Pipeline:
                 lane.archive_failing = True
                 metrics.failing.labels(lane=lane.name).set(1)
                 if self._archive_on_error == "drop":
-                    count = (
-                        exc.unconfirmed_entries
-                        if isinstance(exc, ArchiveWriteError)
-                        else len(batch.entries)
-                    )
-                    metrics.entries_dropped.labels(reason="write_failed").inc(count)
+                    metrics.entries_dropped.labels(reason="write_failed").inc(len(batch.entries))
                     return True
                 if not stop.is_set():
                     try:
