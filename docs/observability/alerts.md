@@ -41,6 +41,7 @@ existing rules rather than installing duplicate evaluations.
 | `sf2loki-ingest-lag-high` | warning | Per-source Pub/Sub or ApexLog p95 ingest lag above 15m, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-ingest-lag-high-bulk` | warning | Per-source EventLogFile or Event Log Objects p95 ingest lag above 12h, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-loki-push-failing` | critical | Loki push failure rate above 5% over 5m (`sf2loki_loki_push_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-managed-cursor-held` | warning | A managed subscription's cursor has been held with no confirmed commit for an hour (30m pending) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-no-recent-push` | critical | Last successful Loki push is more than 10m old, or no push gauge is available in the 30m lookback | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-leader-anomaly` | critical | Latest states in the last 5m show other than one active leader, or no leader gauge is available | Prometheus/OTLP (`grafanacloud-prom`) |
 
@@ -75,22 +76,21 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
 
 ## Managed subscription cursor held
 
-The rule pack does not ship this alert yet. Add it yourself if you use
-[managed subscriptions](../sources/pubsub.md#managed-subscriptions-beta). It fires when records
-keep holding a subscription's cursor and no commit has been confirmed for an hour, which is what
-a record that fails on every replay looks like. A single held record clears on the forced
-reconnect and commits again, so it does not fire.
+`sf2loki-managed-cursor-held` covers [managed subscriptions](../sources/pubsub.md#managed-subscriptions-beta).
+It fires when records keep holding a subscription's cursor and no commit has been confirmed for an hour,
+which is what a record that fails on every replay looks like. A single held record clears on the forced
+reconnect and commits again, so it does not fire. With no managed subscription configured the query
+returns nothing and the rule stays `Ok`.
 
 ```promql
-sum by (org, topic) (increase(sf2loki_pubsub_managed_held_total[1h])) > 0
-unless on (org, topic)
-  (time() - max by (org, topic) (sf2loki_last_replay_commit_timestamp_seconds)) < 3600
+sum by (topic) (increase(sf2loki_pubsub_managed_held_total{job="sf2loki"}[1h])) > 0
+unless on (topic)
+  (time() - max by (topic) (sf2loki_last_replay_commit_timestamp_seconds{job="sf2loki"})) < 3600
 ```
 
-Give the rule a 30 minute pending period and the `grafanacloud-prom` datasource. The
-`reason` label on `sf2loki_pubsub_managed_held_total` says why records were held:
-`dropped` (the daily egress budget, or a record Loki rejected), `undecodable` or `filtered`.
-Fix the cause before the last commit leaves the replay retention window, roughly 72 hours.
+The rule has a 30 minute pending period. The `reason` label on `sf2loki_pubsub_managed_held_total` says
+why records were held: `dropped` (the daily egress budget, or a record Loki rejected), `undecodable` or
+`filtered`. Fix the cause before the last commit leaves the replay retention window, roughly 72 hours.
 
 ## Datasource UIDs
 

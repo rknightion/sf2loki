@@ -1,0 +1,56 @@
+# Managed by sf2loki. Apply the whole pack with:
+#   gcx resources push -p deploy/grafana/rules/
+# gcx reads ONE resource per file, so each rule is its own file.
+# Datasource UIDs (grafanacloud-logs / grafanacloud-prom) are the Grafana Cloud
+# defaults; on self-hosted Grafana, replace them with your Loki/Prometheus UIDs.
+apiVersion: rules.alerting.grafana.app/v0alpha1
+kind: AlertRule
+metadata:
+  name: sf2loki-managed-cursor-held
+  annotations:
+    grafana.app/folder: sf2loki
+spec:
+  title: sf2loki managed subscription cursor held
+  trigger:
+    interval: 60s
+  for: 30m
+  noDataState: Ok
+  execErrState: Error
+  labels:
+    severity: warning
+    service: sf2loki
+  annotations:
+    summary: Managed Pub/Sub cursor held with no commit for an hour
+    description: Records keep holding the managed subscription cursor for {{ $labels.topic }} and no commit was confirmed in the last hour. Check sf2loki_pubsub_managed_held_total by reason and fix the cause before the last commit leaves the roughly 72-hour replay retention.
+  expressions:
+    A:
+      source: true
+      datasourceUID: grafanacloud-prom
+      relativeTimeRange:
+        from: 1h
+        to: 0s
+      model:
+        refId: A
+        expr: |-
+          sum by (topic) (increase(sf2loki_pubsub_managed_held_total{job="sf2loki"}[1h])) > 0
+          unless on (topic)
+            (time() - max by (topic) (sf2loki_last_replay_commit_timestamp_seconds{job="sf2loki"})) < 3600
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: grafanacloud-prom
+    C:
+      datasourceUID: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0
