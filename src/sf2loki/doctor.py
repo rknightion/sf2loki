@@ -280,7 +280,8 @@ async def _check_pubsub_managed(sub: PubSubManagedSubscription, tooling: SoqlCli
         if sub.developer_name is not None
         else f"Id = '{escape_soql_string(sub.subscription_id or '')}'"
     )
-    soql = f"SELECT Id, DeveloperName, Metadata FROM ManagedEventSubscription WHERE {where}"
+    # Selecting Metadata on a Tooling object is only allowed for a single row.
+    soql = f"SELECT Id, DeveloperName, Metadata FROM ManagedEventSubscription WHERE {where} LIMIT 1"
     try:
         records = [record async for record in tooling.query(soql)]
     except SoqlError as exc:

@@ -25,7 +25,7 @@ import asyncio
 import base64
 import itertools
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from typing import Literal
 
 from sf2loki.model import LogEntry
@@ -175,11 +175,19 @@ class ManagedCommitRouter:
         self._cursors[cursor.cursor_id] = cursor
         return cursor
 
-    def settle(self, entries: Iterable[LogEntry], *, delivered: bool) -> list[LogEntry]:
+    def settle(
+        self,
+        entries: Iterable[LogEntry],
+        *,
+        delivered: bool,
+        held: Collection[str] = frozenset(),
+    ) -> list[LogEntry]:
         """Acknowledge or hold every managed token; return the other entries.
 
-        Managed tokens never reach the CheckpointStore. A token whose cursor has
-        closed (its stream reconnected) is discarded.
+        Managed tokens never reach the CheckpointStore. When *delivered*, a
+        token whose value is in *held* (an entry the sink dropped inside an
+        otherwise successful push) is held, not acknowledged. A token whose
+        cursor has closed (its stream reconnected) is discarded.
         """
         rest: list[LogEntry] = []
         for entry in entries:
@@ -190,7 +198,7 @@ class ManagedCommitRouter:
             cursor = self._cursors.get(parsed[0])
             if cursor is None:
                 continue
-            if delivered:
+            if delivered and entry.checkpoint.value not in held:
                 cursor.acknowledge(parsed[1])
             elif not entry.checkpoint_only:
                 cursor.hold(parsed[1], "dropped")

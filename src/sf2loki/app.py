@@ -59,6 +59,7 @@ from sf2loki.sinks.archive.s3_archive import ArchiveWriteError
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.fanout import FanOutSink, route_key
 from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
+from sf2loki.sinks.outcome import collect_dropped
 from sf2loki.sources._lifecycle import closing_events
 from sf2loki.sources.apexlog_source import ApexLogSource
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
@@ -537,7 +538,10 @@ class Pipeline:
         while True:
             t0 = asyncio.get_running_loop().time()
             try:
-                await self._sink.push(batch)
+                # A push can drop a few entries and still return normally (the
+                # Loki sink splits a rejected batch); managed cursors need them.
+                with collect_dropped() as dropped:
+                    await self._sink.push(batch)
             except RetryableSinkError:
                 self._metrics.loki_push.labels(outcome="retried").inc()
                 if lane.failing_since is None:
@@ -577,7 +581,10 @@ class Pipeline:
                 log.debug("pushed batch to loki", entries=len(batch.entries))
                 if self._governor is not None:
                     await self._governor.record(lines, bytes_)
-                await self._commit(lane, all_entries)
+                # Entries the sink dropped inside the push hold their managed
+                # cursor unless the archive confirmed them; plain checkpoints
+                # advance exactly as before.
+                await self._commit(lane, all_entries, undelivered=() if archived else dropped)
                 return
 
     async def _archive_admitted(
@@ -650,13 +657,23 @@ class Pipeline:
                 truncated=truncated,
             )
 
-    async def _commit(self, lane: _LaneState, batch: Batch, *, delivered: bool = True) -> None:
+    async def _commit(
+        self,
+        lane: _LaneState,
+        batch: Batch,
+        *,
+        delivered: bool = True,
+        undelivered: Sequence[LogEntry] = (),
+    ) -> None:
         # The last token per key wins, unless doing so would skip an abandoned batch.
         entries = [e for e in batch.entries if e.checkpoint.key not in lane.abandoned_keys]
         if self._managed_commits is not None:
             # Managed tokens go to their subscription stream, never the store:
             # acknowledged when *delivered* (pushed, or archived), else held.
-            entries = self._managed_commits.settle(entries, delivered=delivered)
+            # *undelivered* names entries the sink dropped inside a push that
+            # otherwise succeeded; their copies keep the original token value.
+            held = {entry.checkpoint.value for entry in undelivered}
+            entries = self._managed_commits.settle(entries, delivered=delivered, held=held)
         last: dict[str, str] = {}
         for entry in entries:
             last[entry.checkpoint.key] = entry.checkpoint.value

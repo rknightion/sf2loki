@@ -97,11 +97,13 @@ passing any earlier record it has not yet delivered, so an earlier record still 
 always holds the commit back.
 
 A record that is not delivered holds the cursor instead of being skipped. That covers a batch
-dropped by the daily [egress budget](cost-controls.md), a batch Loki permanently rejects
-without a confirmed archive write, and an event whose payload cannot be decoded. Nothing after
-it commits on that stream, and after the next reconnect Salesforce replays from the last commit.
-Records sent again that way are duplicates Loki collapses when they are byte-identical. The
-`sf2loki_pubsub_managed_held` counter shows each held record and its reason.
+dropped by the daily [egress budget](cost-controls.md), a record Loki permanently rejects
+without a confirmed archive write (including one rejected record inside a batch whose other
+records were delivered), and an event whose payload cannot be decoded. Nothing after it commits
+on that stream. A held cursor clears only on the next reconnect, when Salesforce replays from
+the last commit; until then every later record on that stream stays uncommitted. Records sent
+again that way are duplicates Loki collapses when they are byte-identical. Watch the
+`sf2loki_pubsub_managed_held` counter: it shows each held record and its reason.
 
 For the same reason, configuration that drops records on purpose is rejected at load time for
 managed topics: a `sample` rate below 1, or any `drop_row` transform in `sources.pubsub`.
@@ -109,7 +111,9 @@ A keepalive's `latest_replay_id` is committed only once every earlier record on 
 been delivered, which keeps a quiet subscription's cursor inside the replay retention window.
 
 Each stream connection keeps its own commit state. A reconnect discards anything not yet
-committed, so a commit never outlives the stream it was meant for.
+committed, so a commit never outlives the stream it was meant for. A graceful stop closes the
+streams first, so records the pipeline still pushes while it drains are delivered but not
+committed. Salesforce sends them again after the restart: delivery is at-least-once.
 
 ### What changes and what does not
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
@@ -580,7 +580,7 @@ class PubSubClient:
 
     async def _decode_batch(
         self, topic: str, events: Sequence[Any], *, yield_failures: bool = False
-    ) -> AsyncIterator[DecodedEvent | UndecodableEvent]:
+    ) -> AsyncGenerator[DecodedEvent | UndecodableEvent]:
         """Decode one response's events in order, tracking the topic's decode health.
 
         A payload that fails to decode is counted and skipped, or yielded as

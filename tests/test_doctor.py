@@ -2296,4 +2296,6 @@ async def test_pubsub_managed_subscription_is_checked(
     assert detail in row["detail"]
     assert rc == (1 if status == "FAIL" else 0)
     soql = tooling.calls.last.request.url.params["q"]
-    assert "FROM ManagedEventSubscription WHERE DeveloperName = 'sf2loki_callouts'" in soql
+    assert soql.endswith(
+        "FROM ManagedEventSubscription WHERE DeveloperName = 'sf2loki_callouts' LIMIT 1"
+    )

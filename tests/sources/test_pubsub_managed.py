@@ -15,12 +15,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Self
 
+import cramjam
 import grpc
 import grpc.aio
+import httpx
 import pytest
 
 from sf2loki.app import Pipeline
-from sf2loki.config import EgressConfig, LokiBatchConfig, PubSubConfig
+from sf2loki.config import EgressConfig, LokiBatchConfig, LokiConfig, PubSubConfig
 from sf2loki.egress import EgressGovernor
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
@@ -30,7 +32,9 @@ from sf2loki.salesforce.pubsub_client import (
     ManagedCommits,
     UndecodableEvent,
 )
-from sf2loki.sinks.base import PermanentSinkError
+from sf2loki.sinks.base import PermanentSinkError, Sink
+from sf2loki.sinks.loki.fanout import FanOutSink
+from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.managed_cursor import ManagedCommitRouter
 from sf2loki.sources.pubsub_source import PubSubSource
 
@@ -388,3 +392,76 @@ async def test_out_of_order_acks_never_commit_past_an_unacked_record() -> None:
     finally:
         cursor.close()
         await writer
+
+
+# ---------------------------------------------------------------------------
+# A real LokiSink splits a rejected batch and returns normally after dropping
+# the poison record. That record was not delivered, so it must hold the cursor.
+# ---------------------------------------------------------------------------
+
+
+def _loki_sink(kind: str, http: httpx.AsyncClient, metrics: Metrics) -> Sink:
+    loki = LokiConfig(url="https://loki.example.invalid/loki/api/v1/push")
+    if kind == "loki":
+        return LokiSink(loki, http, metrics=metrics)
+    return FanOutSink(loki, {}, client_factory=lambda _url: http, metrics=metrics)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "archived"),
+    [("loki", False), ("fanout", False), ("loki", True)],
+    ids=["loki", "fanout", "loki-archived"],
+)
+async def test_record_rejected_inside_a_split_batch_holds_the_cursor(
+    kind: str, archived: bool, wait_until: WaitUntil
+) -> None:
+    posts: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = bytes(cramjam.snappy.decompress_raw(request.content))
+        rejected = f'"{B.hex()}"'.encode() in body
+        posts.append(rejected)
+        return httpx.Response(400 if rejected else 204)
+
+    client = FakeManagedClient([[event(A), event(B), event(C)]])
+    metrics = Metrics()
+    router = ManagedCommitRouter()
+    stop = asyncio.Event()
+    batch = LokiBatchConfig(max_entries=3, flush_interval=timedelta(seconds=5))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        source = PubSubSource(
+            cfg(),
+            client,  # type: ignore[arg-type]  # Structural fake of PubSubClient.
+            sm_fields=[],
+            metrics=metrics,
+            managed_commits=router,
+        )
+        pipeline = Pipeline(
+            sources=[source],
+            sink=_loki_sink(kind, http, metrics),
+            state=RecordingStore(),
+            batch=batch,
+            metrics=metrics,
+            archive=ConfirmingArchive() if archived else None,
+            managed_commits=router,
+        )
+        task = asyncio.create_task(pipeline.run(stop))
+        try:
+            # One batch of three, split until B is alone: A and C land, B is dropped.
+            await wait_until(lambda: posts.count(False) == 2)
+            await wait_until(lambda: bool(client.connections[0].commits))
+            held = metrics.registry.get_sample_value(
+                "sf2loki_pubsub_managed_held_total", {"topic": MANAGED, "reason": "dropped"}
+            )
+            if archived:
+                # The archive confirmed B before Loki rejected it: that counts.
+                assert client.connections[0].commits == [C]
+                assert held is None
+            else:
+                assert client.connections[0].commits == [A], "committed past rejected record B"
+                assert held == 1
+            assert posts == [True, False, True, True, False]
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=5)
