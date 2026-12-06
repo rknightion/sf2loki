@@ -58,22 +58,6 @@ def test_helm_values_ship_hardened_security_contexts():
     assert container["capabilities"]["drop"] == ["ALL"]
 
 
-# Pre-existing generator flaw, tracked as a follow-up: every list-of-model field
-# without a doc_list_example_commented flag renders one ACTIVE placeholder item,
-# and these placeholders do not validate, so they break the default chart config
-# on their own. The test below drops each one (falling back to the schema
-# default) before loading, and fails once a path stops rendering a placeholder,
-# so this tuple can only shrink.
-_KNOWN_ACTIVE_PLACEHOLDER_LISTS: tuple[tuple[str, ...], ...] = (
-    ("sources", "pubsub", "transforms"),
-    ("sources", "eventlog_objects", "objects"),
-    ("sources", "eventlog_objects", "transforms"),
-    ("sources", "eventlogfile", "event_types"),
-    ("sources", "eventlogfile", "transforms"),
-    ("sources", "apexlog", "transforms"),
-)
-
-
 def test_helm_default_config_loads_through_config(monkeypatch: pytest.MonkeyPatch):
     # templates/configmap.yaml writes `.Values.config | toYaml` as config.yaml, so
     # the parsed `config:` map is what a default install (and an upgrade that
@@ -86,20 +70,16 @@ def test_helm_default_config_loads_through_config(monkeypatch: pytest.MonkeyPatc
         "GC_TENANT_ID": "123456",
     }.items():
         monkeypatch.setenv(key, value)
-    for path in _KNOWN_ACTIVE_PLACEHOLDER_LISTS:
-        parent = config
-        for key in path[:-1]:
-            parent = parent[key]
-        assert parent.get(path[-1]), (
-            f"{'.'.join(path)} no longer renders a placeholder item: "
-            "remove it from _KNOWN_ACTIVE_PLACEHOLDER_LISTS"
-        )
-        del parent[path[-1]]
-
     cfg = Config(**_interpolate_env(config))  # what config.load() does before resolve_secrets
 
     # Opt-in lists render empty, with their example only as a comment.
     assert cfg.sources.pubsub.managed_subscriptions == []
+    assert cfg.sources.pubsub.transforms == []
+    assert cfg.sources.eventlog_objects.objects == []
+    assert cfg.sources.eventlog_objects.transforms == []
+    assert cfg.sources.eventlogfile.event_types == []
+    assert cfg.sources.eventlogfile.transforms == []
+    assert cfg.sources.apexlog.transforms == []
 
 
 def _known_keys(model: type[Any]) -> set[str]:
