@@ -343,6 +343,24 @@ class Metrics:
                 description="Loki entries dropped by rejection or budget, by stream and reason",
             )
         )
+        self.deadletter_entries_written = _Counter(
+            meter.create_counter(
+                "sf2loki_deadletter_entries_written",
+                description="Dead-letter rows captured by reason",
+            )
+        )
+        self.deadletter_bytes_written = _Counter(
+            meter.create_counter(
+                "sf2loki_deadletter_bytes_written",
+                description="Dead-letter NDJSON row bytes captured",
+            )
+        )
+        self.deadletter_write_errors = _Counter(
+            meter.create_counter(
+                "sf2loki_deadletter_write_errors",
+                description="Dropped rows not captured to dead letter",
+            )
+        )
         self.pipeline_entries_abandoned = _Counter(
             meter.create_counter(
                 "sf2loki_pipeline_entries_abandoned",

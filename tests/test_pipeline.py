@@ -9,17 +9,22 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import cramjam
+import httpx
 import pytest
 import structlog.testing
 from opentelemetry.sdk.metrics.export import Gauge
 
 from sf2loki import app as app_module
 from sf2loki.app import App, Pipeline
-from sf2loki.config import Config, EgressConfig, LokiBatchConfig
+from sf2loki.config import Config, DeadLetterConfig, EgressConfig, LokiBatchConfig, LokiConfig
+from sf2loki.deadletter import DeadLetterWriter, ReplayScope, build_writer, iter_dead_letters
 from sf2loki.egress import EgressGovernor
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
+from sf2loki.sinks.loki._generated import loki_push_pb2
+from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.state.base import CheckpointStore
 from sf2loki.state.file_store import FileCheckpointStore
@@ -185,6 +190,164 @@ async def test_permanent_error_drops_and_advances() -> None:
 
     assert sink.pushed == []  # nothing successfully pushed
     assert state.committed == {"k": "v"}  # but the checkpoint advanced past the poison batch
+
+
+async def test_deadletter_pipeline_captures_permanent_drop_before_commit(tmp_path: Path) -> None:
+    path = tmp_path / "spool"
+    writer = build_writer(DeadLetterConfig(enabled=True, path=path))
+    first, last = _entry("cursor", "first", "雪\n"), _entry("cursor", "second", "other")
+    first.structured_metadata = {"sample": "é"}
+    scope = ReplayScope("https://loki.example.invalid/push", "fixture-tenant")
+    metrics = Metrics()
+
+    class InspectedState(FakeState):
+        async def commit(self, key: str, value: str) -> None:
+            (file,) = path.glob("*.ndjson")
+            records = list(iter_dead_letters(file))
+            assert [record.entry for record in records] == [first, last]
+            assert [record.reason for record in records] == ["permanent", "permanent"]
+            assert all(record.scope == scope and not record.truncated for record in records)
+            await super().commit(key, value)
+
+    state = InspectedState()
+    pipe = Pipeline(
+        sources=[FakeSource([first, last])],
+        sink=FakeSink(permanent=True),
+        state=state,
+        batch=_batch_cfg(),
+        metrics=metrics,
+        dead_letter=writer,
+        dead_letter_scope=lambda _: scope,
+    )
+    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+    assert state.committed == {"cursor": "second"}
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_deadletter_entries_written_total", {"reason": "permanent"}
+        )
+        == 2
+    )
+    assert metrics.registry.sum_samples("sf2loki_deadletter_bytes_written_total") > 0
+
+
+@pytest.mark.parametrize(("status", "reason"), [(400, "bad_request"), (413, "oversized_413")])
+async def test_deadletter_pipeline_captures_capped_singleton_as_sent(
+    tmp_path: Path, status: int, reason: str
+) -> None:
+    path = tmp_path / "spool"
+    spool = DeadLetterConfig(enabled=True, path=path, max_file_bytes=512)
+    writer = build_writer(spool)
+    batch = _batch_cfg(max_entries=1, max_line_bytes=15)
+    scope = ReplayScope("https://loki.example.invalid/push", "fixture-tenant")
+    loki = LokiConfig(url=scope.push_url, tenant_id=scope.tenant_id, batch=batch)
+    original = "é" * 512
+    row = _entry("cursor", "next", original)
+    row.structured_metadata = {"sample": "雪"}
+    metrics, state = Metrics(), FakeState()
+    sent: list[bytes] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        assert not state.committed
+        assert request.headers["Content-Type"] == "application/x-protobuf"
+        body = bytes(cramjam.snappy.decompress_raw(request.content))
+        push = loki_push_pb2.PushRequest()
+        push.ParseFromString(body)
+        (stream,) = push.streams
+        (entry,) = stream.entries
+        sent.append(entry.line.encode("utf-8"))
+        return httpx.Response(status)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
+        pipe = Pipeline(
+            sources=[FakeSource([row])],
+            sink=LokiSink(loki, client, metrics=metrics, dead_letter=writer),
+            state=state,
+            batch=batch,
+            metrics=metrics,
+            dead_letter=writer,
+            dead_letter_scope=lambda _: scope,
+        )
+        await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+
+    assert sent == [("é" * 7).encode("utf-8")]
+    assert row.line == original and row.line_nbytes() > spool.max_file_bytes
+    assert state.committed == {"cursor": "next"}
+    assert metrics.registry.sum_samples("sf2loki_loki_entries_dropped_total") == 1
+    assert metrics.registry.sum_samples("sf2loki_deadletter_write_errors_total") == 0
+    (segment,) = path.glob("*.ndjson")
+    assert segment.stat().st_size <= spool.max_file_bytes
+    (record,) = iter_dead_letters(segment)
+    assert record.entry.line.encode("utf-8") == sent[0]
+    assert (record.truncated, record.reason, record.scope) == (True, reason, scope)
+    assert record.entry.checkpoint == row.checkpoint
+    assert record.entry.structured_metadata == row.structured_metadata
+
+
+@pytest.mark.parametrize("include_budget_drops", [False, True])
+async def test_deadletter_pipeline_budget_capture_is_opt_in(
+    tmp_path: Path, include_budget_drops: bool
+) -> None:
+    path = tmp_path / "spool"
+    metrics, state, sink = Metrics(), FakeState(), FakeSink()
+    governor = EgressGovernor(
+        EgressConfig(daily_byte_budget=1, budget_action="drop"), state=state, metrics=metrics
+    )
+    scope = ReplayScope("https://loki.example.invalid/push", None)
+    row = _entry("cursor", "next", "over budget")
+    config = DeadLetterConfig(enabled=True, path=path, include_budget_drops=include_budget_drops)
+    pipe = Pipeline(
+        sources=[FakeSource([row])],
+        sink=sink,
+        state=state,
+        batch=_batch_cfg(),
+        metrics=metrics,
+        governor=governor,
+        dead_letter=build_writer(config),
+        dead_letter_scope=lambda _: scope,
+        capture_budget_drops=config.include_budget_drops,
+    )
+    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+    assert state.committed["cursor"] == "next"
+    assert not sink.attempts
+    if include_budget_drops:
+        (file,) = path.glob("*.ndjson")
+        (record,) = iter_dead_letters(file)
+        assert record.reason == "budget" and record.entry == row
+    else:
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["default", "write-error"])
+async def test_deadletter_pipeline_disabled_or_write_failure_preserves_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    path = tmp_path / "spool"
+    metrics, state = Metrics(), FakeState()
+    config = DeadLetterConfig(path=path, **({"enabled": True} if enabled else {}))
+
+    def fail(*args: object, **kwargs: object) -> int:
+        raise OSError("synthetic-sensitive-details")
+
+    monkeypatch.setattr(DeadLetterWriter, "write", fail)
+    pipe = Pipeline(
+        sources=[FakeSource([_entry("cursor", "next")])],
+        sink=FakeSink(permanent=True),
+        state=state,
+        batch=_batch_cfg(),
+        metrics=metrics,
+        dead_letter=build_writer(config),
+        dead_letter_scope=lambda _: ReplayScope("https://loki.example.invalid/push", None),
+    )
+    with structlog.testing.capture_logs() as captured:
+        await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+    assert state.committed == {"cursor": "next"}
+    assert metrics.registry.sum_samples("sf2loki_loki_entries_dropped_total") == 1
+    assert metrics.registry.sum_samples("sf2loki_deadletter_write_errors_total") == int(enabled)
+    assert any(log["event"] == "dropping undeliverable batch" for log in captured)
+    errors = [log for log in captured if log["event"] == "could not capture dead-letter entries"]
+    assert len(errors) == int(enabled)
+    assert "synthetic-sensitive-details" not in repr(captured)
+    assert not path.exists()
 
 
 async def test_permanent_error_counts_all_dropped_entries() -> None:

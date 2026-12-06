@@ -84,6 +84,9 @@ for how the health rules handle missing telemetry.
 | `sf2loki_decode_errors` | Counter | (none) | Total Avro/payload decode errors |
 | `sf2loki_loki_push` | Counter | (none) | Total Loki push attempts |
 | `sf2loki_loki_entries_dropped` | Counter | `reason`, `source`, `event_type`, `org` (when configured) | Entries discarded after permanent Loki rejection (`bad_request` or `oversized_413`) or when the egress budget is exhausted in drop mode (`budget`). The `org` label is the configured name, not the Salesforce org ID. |
+| `sf2loki_deadletter_entries_written` | Counter | `reason` | Dropped entries written to the [dead-letter spool](../deployment/dead-letter.md). |
+| `sf2loki_deadletter_bytes_written` | Counter | - | NDJSON row bytes written to the spool, excluding segment headers. |
+| `sf2loki_deadletter_write_errors` | Counter | - | Dropped entries that capture failed to write. |
 | `sf2loki_pipeline_entries_abandoned` | Counter | (none) | Log entries left for replay when shutdown abandons a retryable push. The affected checkpoint keys do not advance until the next run. |
 | `sf2loki_loki_push_duration_seconds` | Histogram | (none) | Duration of Loki push requests in seconds |
 | `sf2loki_loki_bytes_pushed` | Counter | (none) | Total bytes pushed to Loki |
