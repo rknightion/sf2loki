@@ -354,7 +354,11 @@ class Metrics:
 
         self._provider = MeterProvider(
             metric_readers=readers,
-            resource=build_resource(version, telemetry.resource_attributes if telemetry else None),
+            resource=build_resource(
+                version,
+                telemetry.resource_attributes if telemetry else None,
+                include_service_version=False,
+            ),
         )
         meter = self._provider.get_meter("sf2loki")
         self.registry = _MetricsView(self._in_memory)

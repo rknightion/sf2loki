@@ -72,7 +72,11 @@ def test_tracing_exports_with_the_metrics_resource() -> None:
         metrics_data = metrics._in_memory.get_metrics_data()
         assert metrics_data is not None
         (resource_metrics,) = metrics_data.resource_metrics
-        assert finished.resource.attributes == resource_metrics.resource.attributes
+        assert "service.version" not in resource_metrics.resource.attributes
+        trace_attrs_without_version = {
+            k: v for k, v in finished.resource.attributes.items() if k != "service.version"
+        }
+        assert trace_attrs_without_version == dict(resource_metrics.resource.attributes)
         assert get_tracer_provider() is global_provider
         tracing.tracer().start_span("loki.push").end()
         tracing.shutdown()
@@ -81,6 +85,34 @@ def test_tracing_exports_with_the_metrics_resource() -> None:
             "loki.push",
         ]
         assert exporter.export((finished,)) is SpanExportResult.FAILURE
+    finally:
+        tracing.shutdown()
+        metrics.shutdown()
+
+
+def test_metrics_resource_strips_service_version_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "service.version=env-version,custom.env=1")
+    resource_attrs = {"service.version": "override-version", "deployment.environment.name": "test"}
+    metrics = Metrics(
+        version="test-version", telemetry=TelemetryConfig(resource_attributes=resource_attrs)
+    )
+    exporter = InMemorySpanExporter()
+    tracing = Tracing(
+        enabled=True, version="test-version", resource_attributes=resource_attrs, exporter=exporter
+    )
+    try:
+        tracing.tracer().start_span("loki.push").end()
+        assert tracing.force_flush()
+        (finished,) = exporter.get_finished_spans()
+        assert finished.resource.attributes["service.version"] == "override-version"
+        assert finished.resource.attributes["custom.env"] == "1"
+
+        metrics_data = metrics._in_memory.get_metrics_data()
+        assert metrics_data is not None
+        (resource_metrics,) = metrics_data.resource_metrics
+        assert "service.version" not in resource_metrics.resource.attributes
+        assert resource_metrics.resource.attributes["custom.env"] == "1"
+        assert resource_metrics.resource.attributes["deployment.environment.name"] == "test"
     finally:
         tracing.shutdown()
         metrics.shutdown()

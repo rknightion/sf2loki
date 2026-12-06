@@ -47,13 +47,18 @@ async def test_app_exports_package_version(
     app = App.build(cfg)
     try:
         app._metrics.force_flush()
-        versions = [
-            (
-                {attr.key: attr.value.string_value for attr in resource.resource.attributes}.get(
-                    "service.version"
-                ),
-                {attr.key: attr.value.string_value for attr in point.attributes}.get("version"),
-            )
+        resource_attrs_list = [
+            {attr.key: attr.value.string_value for attr in resource.resource.attributes}
+            for payload in exports
+            for resource in payload.resource_metrics
+        ]
+        assert resource_attrs_list
+        for attrs in resource_attrs_list:
+            assert attrs.get("service.name") == "sf2loki"
+            assert "service.version" not in attrs
+
+        build_info_versions = [
+            {attr.key: attr.value.string_value for attr in point.attributes}.get("version")
             for payload in exports
             for resource in payload.resource_metrics
             for scope in resource.scope_metrics
@@ -61,7 +66,7 @@ async def test_app_exports_package_version(
             if metric.name == "sf2loki_build_info"
             for point in metric.gauge.data_points
         ]
-        assert versions == [(__version__, __version__)]  # Resource attribute and gauge label.
+        assert build_info_versions == [__version__]
     finally:
         app._metrics.shutdown()
         await app._shutdown()

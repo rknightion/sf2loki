@@ -120,7 +120,7 @@ class Tracing:
             msg = "trace_sample_ratio must be between 0 and 1 inclusive"
             raise ValueError(msg)
         sampler = ParentBased(TraceIdRatioBased(sample_ratio))
-        resource = build_resource(version, resource_attributes)
+        resource = build_resource(version, resource_attributes, include_service_version=True)
         if exporter is None:
             from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 

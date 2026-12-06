@@ -52,15 +52,21 @@ Gauges are queried by their bare name (no suffix) in both cases.
 
 ## Querying the build version
 
-The connector keeps `service.version` on the OTLP resource. In Prometheus
-translation, `service.name` and `service.instance.id` identify the `job` and
-`instance`; other resource attributes can be carried on `target_info`. A receiver
-that promotes `service.version` as `service_version` on ordinary series creates
-a new series on upgrade. Configure that promotion at the receiver rather than
-removing the OTLP resource attribute.
+In OpenTelemetry-to-Prometheus translation, `service.name` (plus
+`service.namespace`) maps to `job` and `service.instance.id` maps to
+`instance`. Other resource attributes belong on an info metric (`target_info`
+or `sf2loki_build_info`), not as labels on ordinary metric series.
 
-Use `sf2loki_build_info` for a panel that needs the version. If each `(job, instance)`
-has one active build-info series, join it without changing the rate:
+Because some OTLP receivers (including Grafana Cloud) promote `service.version`
+from the metrics resource onto every series as `service_version` - minting a
+fresh series set on each upgrade and causing transient double-counting on
+`sum` panels - the connector omits `service.version` from its **metrics** OTLP
+resource. [Stage traces](traces.md) keep `service.version` on their OTLP
+resource for per-span build attribution.
+
+Use `sf2loki_build_info` for a panel that needs the connector version. If each
+`(job, instance)` has one active build-info series, join it without changing
+the rate:
 
 ```promql
 rate(sf2loki_loki_push_total[5m])
