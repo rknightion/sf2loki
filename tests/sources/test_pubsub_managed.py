@@ -44,6 +44,7 @@ MANAGED = "/event/Order__e"
 UNMANAGED = "/event/Audit__e"
 EPOCH_MS = int(datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC).timestamp() * 1000)
 A, B, C, K = b"\x00\x0a", b"\x00\x0b", b"\x00\x0c", b"\x00\x0f"
+K2 = b"\x00\x10"
 
 type ScriptItem = DecodedEvent | KeepaliveEvent | UndecodableEvent | Exception | asyncio.Event
 
@@ -71,6 +72,7 @@ class Connection:
 
     developer_name: str | None
     commits: list[bytes] = field(default_factory=list)
+    closed: bool = False
 
 
 class FakeManagedClient:
@@ -118,6 +120,7 @@ class FakeManagedClient:
                     yield item
             await asyncio.Event().wait()  # open until the source closes it
         finally:
+            conn.closed = True
             writer.cancel()
             await asyncio.gather(writer, return_exceptions=True)
 
@@ -185,6 +188,30 @@ class RecordingStore:
         self.data[key] = value
 
 
+class FakeSleep:
+    """A fake clock for the held-cursor reconnect wait: it never sleeps for real.
+
+    Each call records the delay it was asked for and blocks until the test
+    calls :meth:`advance`.
+    """
+
+    def __init__(self) -> None:
+        self.requested: list[float] = []
+        self._waiting: list[asyncio.Event] = []
+
+    async def __call__(self, delay: float) -> None:
+        self.requested.append(delay)
+        elapsed = asyncio.Event()
+        self._waiting.append(elapsed)
+        await elapsed.wait()
+
+    def advance(self) -> None:
+        """Let every pending wait elapse."""
+        for elapsed in self._waiting:
+            elapsed.set()
+        self._waiting.clear()
+
+
 class Harness:
     def __init__(
         self,
@@ -194,6 +221,8 @@ class Harness:
         config: PubSubConfig | None = None,
         archive: ConfirmingArchive | None = None,
         daily_byte_budget: int | None = None,
+        batch_entries: int = 1,
+        **source_options: object,
     ) -> None:
         self.metrics = Metrics()
         self.store = RecordingStore()
@@ -215,12 +244,16 @@ class Harness:
             reconnect_backoff=0.01,
             metrics=self.metrics,
             managed_commits=router,
+            **source_options,  # type: ignore[arg-type]  # Per-test PubSubSource options.
         )
+        # A batch of one flushes each entry alone; a larger batch flushes when
+        # full (the long interval keeps the timer out of it).
+        flush_interval = timedelta(milliseconds=10 if batch_entries == 1 else 5000)
         self.pipeline = Pipeline(
             sources=[source],
             sink=sink,
             state=self.store,
-            batch=LokiBatchConfig(max_entries=1, flush_interval=timedelta(milliseconds=10)),
+            batch=LokiBatchConfig(max_entries=batch_entries, flush_interval=flush_interval),
             metrics=self.metrics,
             archive=archive,
             governor=governor,
@@ -347,6 +380,126 @@ async def test_unmanaged_topic_still_checkpoints_in_the_store(wait_until: WaitUn
         await wait_until(lambda: f"pubsub:{UNMANAGED}" in harness.store.data)
     assert harness.store.data == {f"pubsub:{UNMANAGED}": base64.b64encode(C).decode("ascii")}
     assert harness.store.loaded == [f"pubsub:{UNMANAGED}"]
+
+
+# ---------------------------------------------------------------------------
+# A held cursor forces a reconnect after a bounded wait (#648), so Salesforce
+# replays from the last commit instead of the connection holding indefinitely.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_held_cursor_reconnects_after_the_hold_bound(wait_until: WaitUntil) -> None:
+    clock = FakeSleep()
+    # B cannot be decoded on the first connection; the replay delivers it.
+    client = FakeManagedClient(
+        [[event(A), UndecodableEvent(MANAGED, B), event(C)], [event(B), event(C)]]
+    )
+    sink = GatedSink()
+    async with Harness(client, sink, hold_reconnect_delay=7.0, hold_sleep=clock):
+        await wait_until(lambda: sink.pushed == [A, C])
+        await wait_until(lambda: client.connections[0].commits == [A])
+        await wait_until(lambda: clock.requested == [7.0])
+        # Event-loop turns, not wall-clock time: a stream ended without waiting
+        # for the fake clock closes within a few turns.
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not client.connections[0].closed, "ended the held stream before the bound"
+        assert len(client.connections) == 1, "reconnected before the hold bound elapsed"
+        clock.advance()
+        await wait_until(lambda: len(client.connections) == 2)
+        assert client.connections[0].closed
+        await wait_until(lambda: client.connections[1].commits[-1:] == [C])
+        assert sink.pushed == [A, C, B, C]
+        assert client.connections[0].commits == [A], "committed past held record B"
+
+
+@pytest.mark.asyncio
+async def test_repeated_holds_back_off_until_a_commit_succeeds(wait_until: WaitUntil) -> None:
+    # A poison record replays and holds again on every connection. Each such
+    # reconnect doubles the wait up to the cap; a connection that readies a
+    # commit position (a delivered record) resets it.
+    clock = FakeSleep()
+    poison = [UndecodableEvent(MANAGED, A)]
+    client = FakeManagedClient(
+        [poison, poison, poison, [event(A), UndecodableEvent(MANAGED, B)], [event(C)]]
+    )
+    sink = GatedSink()
+    options = {"hold_reconnect_delay": 7.0, "hold_reconnect_max": 20.0, "hold_sleep": clock}
+    async with Harness(client, sink, **options):
+        for connection, delay in enumerate([7.0, 14.0, 20.0]):
+            await wait_until(lambda n=connection + 1: len(clock.requested) == n)
+            assert clock.requested[-1] == delay
+            clock.advance()
+            await wait_until(lambda n=connection + 2: len(client.connections) == n)
+        await wait_until(lambda: client.connections[3].commits == [A])
+        await wait_until(lambda: len(clock.requested) == 4)
+        assert clock.requested[-1] == 20.0, "the wait was reset before a commit"
+        clock.advance()
+        await wait_until(lambda: len(client.connections) == 5)
+        await wait_until(lambda: client.connections[4].commits == [C])
+        assert clock.requested == [7.0, 14.0, 20.0, 20.0]
+
+
+@pytest.mark.asyncio
+async def test_hold_wait_resets_after_a_committing_connection(wait_until: WaitUntil) -> None:
+    clock = FakeSleep()
+    client = FakeManagedClient(
+        [
+            [UndecodableEvent(MANAGED, A)],
+            [event(A), UndecodableEvent(MANAGED, B)],
+            [UndecodableEvent(MANAGED, B)],
+        ]
+    )
+    sink = GatedSink()
+    async with Harness(client, sink, hold_reconnect_delay=7.0, hold_sleep=clock):
+        await wait_until(lambda: clock.requested == [7.0])
+        clock.advance()
+        await wait_until(
+            lambda: len(client.connections) > 1 and client.connections[1].commits == [A]
+        )
+        await wait_until(lambda: clock.requested == [7.0, 14.0])
+        clock.advance()
+        await wait_until(lambda: clock.requested == [7.0, 14.0, 7.0])
+
+
+# ---------------------------------------------------------------------------
+# A managed keepalive acknowledges whatever happens to the batch it rode in
+# (#652); the prefix rule still keeps it behind an earlier undelivered record.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_keepalive_in_a_failed_mixed_flush_still_commits(wait_until: WaitUntil) -> None:
+    resume = asyncio.Event()
+    client = FakeManagedClient(
+        [[KeepaliveEvent(MANAGED, K), resume, event(A), KeepaliveEvent(MANAGED, K2)]],
+        unmanaged={UNMANAGED: [event(C, UNMANAGED)]},
+    )
+    # Loki permanently rejects the unmanaged record C, which shares a flush
+    # with the managed keepalive K.
+    sink = GatedSink(reject=frozenset({C}))
+    harness = Harness(client, sink, config=cfg([MANAGED, UNMANAGED]), batch_entries=2)
+    async with harness:
+        await wait_until(lambda: sink.entered == [C])
+        await wait_until(lambda: client.connections[0].commits == [K])
+        resume.set()
+        await wait_until(lambda: sink.pushed == [A])
+        await wait_until(lambda: client.connections[0].commits[-1:] == [K2])
+        assert harness.held("dropped") is None
+
+
+@pytest.mark.asyncio
+async def test_keepalive_never_commits_past_a_record_rejected_in_its_flush(
+    wait_until: WaitUntil,
+) -> None:
+    client = FakeManagedClient([[event(B), KeepaliveEvent(MANAGED, K)]])
+    sink = GatedSink(reject=frozenset({B}))
+    async with Harness(client, sink, batch_entries=2) as harness:
+        await wait_until(lambda: harness.held("dropped") == 1)
+        for _ in range(5):
+            await asyncio.sleep(0)  # let a wrongly readied commit reach the writer
+        assert client.connections[0].commits == [], "keepalive K committed past rejected B"
 
 
 # ---------------------------------------------------------------------------
