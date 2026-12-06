@@ -25,6 +25,7 @@ def _entry() -> LogEntry:
 
 @pytest.fixture(autouse=True)
 def _reset_requirement() -> Iterator[None]:
+    outcome.require_collection(False)
     yield
     outcome.require_collection(False)
 

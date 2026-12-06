@@ -12,6 +12,7 @@ import httpx
 from sf2loki.app import App
 from sf2loki.config import Config
 from sf2loki.egress import EgressGovernor
+from sf2loki.sinks import outcome
 
 
 def _cfg(**over: Any) -> Config:
@@ -207,8 +208,10 @@ def test_managed_subscription_shares_one_commit_router() -> None:
     router = appn._pipeline._managed_commits
     assert router is not None
     assert source._managed_commits is router
+    assert outcome._REQUIRE_COLLECTION is True
 
 
 def test_no_commit_router_without_managed_subscriptions() -> None:
     appn = App.build(_pubsub_cfg(managed=False))
     assert appn._pipeline._managed_commits is None
+    assert outcome._REQUIRE_COLLECTION is False

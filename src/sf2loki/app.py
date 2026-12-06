@@ -59,7 +59,7 @@ from sf2loki.sinks.archive.s3_archive import ArchiveWriteError
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.fanout import FanOutSink, route_key
 from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
-from sf2loki.sinks.outcome import collect_dropped
+from sf2loki.sinks.outcome import collect_dropped, require_collection
 from sf2loki.sources._lifecycle import closing_events
 from sf2loki.sources.apexlog_source import ApexLogSource
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
@@ -218,6 +218,7 @@ class Pipeline:
         # Managed Pub/Sub tokens commit on their subscription stream, and only
         # once delivered (#309); None keeps every commit on the state store.
         self._managed_commits = managed_commits
+        require_collection(managed_commits is not None)
         self._sources = list(sources)
         self._sink = sink
         self._state = state
