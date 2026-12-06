@@ -29,4 +29,10 @@ def build_resource(
         attrs["service.version"] = version
     if resource_attributes is not None:
         attrs.update(resource_attributes)
-    return Resource.create(attrs)
+    resource = Resource.create(attrs)
+    if not include_service_version and "service.version" in resource.attributes:
+        return Resource(
+            {k: v for k, v in resource.attributes.items() if k != "service.version"},
+            schema_url=resource.schema_url,
+        )
+    return resource
