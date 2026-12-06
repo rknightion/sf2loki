@@ -62,10 +62,10 @@ a crash mid-cycle re-queries from the last committed point rather than
 skipping rows.
 
 Checkpoint
-: The durable record of ingestion progress — a per-topic replay id or a
-per-object/file-type watermark — persisted to the configured state store
-(local file, S3, or GCS) so a restart resumes without data loss or, in the
-default case, without unbounded re-ingestion.
+: The durable record of ingestion progress - a per-topic replay id or a
+per-object/file-type watermark - persisted to the configured state store
+(local file, S3, GCS or Azure Blob Storage) so a restart resumes without data loss
+or, in the default case, without unbounded re-ingestion.
 
 Shield / Event Monitoring / Threat Detection (entitlements)
 : Salesforce add-on licences that gate most Event Monitoring functionality.
@@ -88,5 +88,27 @@ Stream / label cardinality
 line; every distinct combination creates a new stream, and Loki's cost and
 performance scale with stream count. sf2loki enforces a small, fixed label
 allowlist (`job`, `service_name`, `source`, `event_type`, `sf_org_id`,
-`environment`, `org`) precisely to keep cardinality bounded — a startup
-guard rejects any other field configured as a label.
+`environment`, `org`) precisely to keep cardinality bounded - a startup
+guard rejects any other field in `sink.loki.labels`, while opt-in EventLogFile
+promoted columns are bounded per label by `sources.label_value_limit` and
+event-time backfills add `backfill="true"`.
+
+Managed subscription
+: A Salesforce Pub/Sub API subscription (`ManagedSubscribe`) whose cursor is
+stored server-side by Salesforce rather than in sf2loki's local/cloud state
+store. sf2loki commits the cursor only after records are delivered (and archived,
+when enabled).
+
+Dead-letter spool
+: An opt-in local directory (`sink.loki.dead_letter`) that captures permanently
+dropped Loki entries as NDJSON segments for offline inspection and replay via
+`sf2loki deadletter`.
+
+S3 Object Lock archive
+: An opt-in S3 sink stage (`sink.archive`) that writes immutable NDJSON objects
+with `If-None-Match: *` for retention beyond Loki's window.
+
+Stage traces
+: Opt-in coarse OTLP/HTTP spans (`service.telemetry.traces_enabled`) timing
+connector poll cycles, downloads, parses, Loki pushes and checkpoint commits
+without carrying event payloads or credentials.

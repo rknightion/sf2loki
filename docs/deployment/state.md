@@ -9,19 +9,19 @@ hand-editing the file store's JSON (undocumented, risky, and racing the daemon's
 `flock`) or editing the checkpoint object directly in cloud storage.
 
 It's the tool of last resort for a stuck source once logs and permissions have been
-ruled out and a checkpoint genuinely needs to be moved past a poison record — see
-[Alerts](../observability/alerts.md) for the signals (`sf2loki ingest lag high` and
-`sf2loki no recent Loki push` are the ones most likely to point you here) that a
-checkpoint is stuck.
+ruled out and a checkpoint genuinely needs to be moved past a poison record - see
+[Alerts](../observability/alerts.md) for the signals (`sf2loki realtime ingest lag high`,
+`sf2loki bulk ingest lag high` and `sf2loki no recent Loki push` are the ones most
+likely to point you here) that a checkpoint is stuck.
 
 ## Command surface
 
 ```bash
-sf2loki --config config.yaml state show [--key GLOB]  # pretty-print checkpoints
-sf2loki --config config.yaml state set KEY VALUE      # write one key
-sf2loki --config config.yaml state delete KEY         # remove a key
-sf2loki --config config.yaml state export             # write JSON to stdout
-sf2loki --config config.yaml state import [--if-empty] # read JSON from stdin
+sf2loki --config config.yaml state show [--key GLOB] [--force]  # pretty-print checkpoints
+sf2loki --config config.yaml state set [--force] KEY VALUE      # write one key
+sf2loki --config config.yaml state delete [--force] KEY         # remove a key
+sf2loki --config config.yaml state export [--force]             # write JSON to stdout
+sf2loki --config config.yaml state import [--force] [--if-empty] # read JSON from stdin
 ```
 
 The commands use the same configured store as the daemon. `--key` on `show` is an
@@ -29,7 +29,7 @@ The commands use the same configured store as the daemon. `--key` on `show` is a
 
 ## Migrating state backends
 
-Move the checkpoints when switching between `file`, `s3` and `gcs`. Starting the
+Move the checkpoints when switching between `file`, `s3`, `gcs` and `azure`. Starting the
 new store empty can replay a lookback window or leave a Pub/Sub ingestion gap.
 
 1. Stop all writers on both stores, including any HA standbys, and prevent automatic
@@ -235,10 +235,11 @@ they differ in where ingestion resumes from:
   this when you know precisely which record is poisoning the poll/stream and want to
   resume immediately past it, with the smallest possible re-ingestion window.
 - **`state delete KEY`** removes the checkpoint entirely. The affected source falls
-  back to its configured preset/lookback window on its next poll/subscribe — a
-  SOQL-polled object re-lists from `lookback_hours` ago, an EventLogFile source
-  re-lists its configured backfill window, a Pub/Sub subscription starts a **fresh**
-  subscribe (no replay position) and only sees events emitted from that point forward.
+  back to its configured preset/lookback window on its next poll/subscribe - a
+  SOQL-polled object re-lists from `lookback` ago, an EventLogFile source
+  re-lists its configured `lookback` window, and a Pub/Sub subscription falls back to
+  `sources.pubsub.replay_preset` (`LATEST` or `CUSTOM` resumes from now; `EARLIEST`
+  replays Salesforce's ~72h retention window).
   Use this when you don't know a good resume value, or the checkpoint's own file/object
   is what's corrupt.
 
@@ -252,10 +253,11 @@ its per-stream out-of-order/reject window — so:
 - `state delete` re-ingests the source's entire lookback/preset window from scratch —
   a duplicate window bounded by that source's configured lookback (typically hours),
   not by how long the checkpoint was actually stuck.
-- For **Pub/Sub**, `state delete` is the more disruptive of the two: since there's no
-  "preset window" concept, deleting the checkpoint drops the replay position entirely,
-  so a subscription resumes from "now" — events between the last real commit and the
-  delete are **not** re-ingested (an actual gap, not a duplicate). Backfill that gap via
+- For **Pub/Sub**, `state delete` depends on `sources.pubsub.replay_preset`: with
+  `LATEST` or `CUSTOM` (the default), deleting the checkpoint drops the replay position
+  so the subscription resumes from now - events between the last real commit and the
+  delete are **not** re-ingested (an actual gap, not a duplicate). With `EARLIEST`, the
+  subscription replays Salesforce's ~72h retention window instead. Backfill any gap via
   SOQL/EventLogFile for the topic and time window if it matters.
 
 In all cases, prefer `state set` to a value you can justify over `state delete` when
@@ -267,7 +269,7 @@ whole lookback period (or, for Pub/Sub, creating a real gap).
 - [High Availability](high-availability.md) — why the state store must be shared
   between replicas in an active-passive pair, and how fencing interacts
   with checkpoint commits.
-- [Kubernetes](kubernetes.md) — the HA manifest example that requires a shared backend.
+- [Kubernetes](kubernetes.md) - the HA Helm configuration that requires a shared backend.
 - [Alerts](../observability/alerts.md) — the shipped alert pack; the signals that
   typically precede a `sf2loki state` intervention.
 - [Configuration reference](../config-reference.md) — `StateConfig` / `FileStateConfig`

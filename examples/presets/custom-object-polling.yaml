@@ -17,8 +17,9 @@
 #   and only for fields marked "Track History". Untracked changes leave nothing
 #   to collect.
 # - Polling never sees deletes. For creates, updates, deletes and undeletes use
-#   Change Data Capture over Pub/Sub instead (commented block at the end) - but
-#   never both for the same object: the overlap guard does not catch that pair.
+#   Change Data Capture over Pub/Sub instead (commented block at the end) - never
+#   enable both for the same object (the overlap guard rejects explicit CDC +
+#   SOQL polling of the same object).
 # - The integration user needs read on each object and field-level read on
 #   every field you want; FIELDS(ALL) silently leaves out fields it can't see.
 #

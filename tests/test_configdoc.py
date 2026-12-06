@@ -151,3 +151,26 @@ def test_json_schema_is_valid_json_for_config():
     obj = json.loads(configdoc.json_schema())
     assert obj["title"] == "Config"
     assert "properties" in obj
+
+
+def test_reference_markdown_uses_real_defaults_and_unwraps_annotated():
+    md = configdoc.reference_markdown()
+    assert "FieldInfo(" not in md
+    assert "typing.Annotated" not in md
+
+    rows = {}
+    current_section = ""
+    for line in md.splitlines():
+        if line.startswith("## "):
+            current_section = line.removeprefix("## ").strip()
+        elif line.startswith("| `"):
+            parts = [cell.strip() for cell in line.strip("|").split("|")]
+            if len(parts) >= 4:
+                rows[(current_section, parts[0].strip("`"))] = parts[1:4]
+
+    assert rows[("PubSubConfig", "topics")][1] == "[]"
+    assert rows[("PubSubConfig", "sample")] == ["`dict[str, float]`", "{}", "no"]
+    assert rows[("LokiConfig", "labels")][1] == "{}"
+    assert rows[("TelemetryConfig", "endpoint")][1] == '""'
+    assert rows[("S3StateConfig", "endpoint_url")][1] == "null"
+    assert rows[("SourcesConfig", "transform_salt_file")][1] == "*(secret)*"

@@ -16,17 +16,12 @@
 *[UUID]: Universally Unique Identifier
 *[YAML]: YAML Ain't Markup Language
 
-<!-- Meraki-specific terms -->
-*[MR]: Meraki Access Point
-*[MS]: Meraki Switch
-*[MX]: Meraki Security Appliance
-*[MV]: Meraki Camera
-*[MT]: Meraki Sensor
-*[MG]: Meraki Cellular Gateway
-*[RF]: Radio Frequency
-*[SSID]: Service Set Identifier
-*[VLAN]: Virtual Local Area Network
-*[PoE]: Power over Ethernet
+<!-- Salesforce and Event Monitoring terms -->
+*[RTEM]: Real-Time Event Monitoring
+*[ELF]: EventLogFile
+*[SOQL]: Salesforce Object Query Language
+*[CDC]: Change Data Capture
+*[PII]: Personally Identifiable Information
 
 <!-- Monitoring and observability terms -->
 *[SLA]: Service Level Agreement
@@ -38,24 +33,23 @@
 *[RTO]: Recovery Time Objective
 *[RPO]: Recovery Point Objective
 
-<!-- Prometheus and monitoring terms -->
+<!-- Loki and OpenTelemetry terms -->
+*[LogQL]: Loki Query Language
 *[PromQL]: Prometheus Query Language
 *[OTLP]: OpenTelemetry Protocol
 *[OTEL]: OpenTelemetry
 *[gRPC]: gRPC Remote Procedure Call
+*[NDJSON]: Newline-Delimited JSON
 
-<!-- Container and orchestration terms -->
+<!-- Storage, HA and orchestration terms -->
+*[HA]: High Availability
+*[CAS]: Compare-and-Swap
+*[ETag]: Entity Tag
+*[WORM]: Write Once, Read Many
+*[S3]: Amazon Simple Storage Service
+*[GCS]: Google Cloud Storage
 *[OCI]: Open Container Initiative
 *[CI/CD]: Continuous Integration/Continuous Deployment
 *[RBAC]: Role-Based Access Control
 *[PVC]: Persistent Volume Claim
 *[CRD]: Custom Resource Definition
-
-<!-- Network and infrastructure terms -->
-*[DHCP]: Dynamic Host Configuration Protocol
-*[NAT]: Network Address Translation
-*[VPN]: Virtual Private Network
-*[WAN]: Wide Area Network
-*[LAN]: Local Area Network
-*[QoS]: Quality of Service
-*[DFS]: Dynamic Frequency Selection

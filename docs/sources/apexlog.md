@@ -28,9 +28,9 @@ sources:
 ## What lands in Loki
 
 One entry per log. The **raw debug-log body is the log line** (truncated by
-`sink.loki.batch.max_line_bytes` like any other line), and the metadata — `LogUserId`,
-`Operation`, `Status`, `Request`, `Application`, `DurationMilliseconds`, `Location`, `LogLength`,
-`Id` — is attached as structured metadata (queryable, never a stream label; `Operation` is a URL
+`sink.loki.batch.max_line_bytes` like any other line), and the metadata - `Id`, `StartTime`,
+`LogUserId`, `Operation`, `Status`, `Request`, `Application`, `DurationMilliseconds`, `Location`,
+`LogLength` - is attached as structured metadata (queryable, never a stream label; `Operation` is a URL
 path and would explode label cardinality if promoted). Correlate an ApexLog entry to RTEM/ELF
 events by searching the body — the `REQUEST_ID` that appears in EventLogFile rows also appears
 inside the debug-log text.
@@ -44,7 +44,7 @@ short, jittered delay. A 401 can trigger one token refresh independently. A Sale
 
 `max_body_bytes` saves the API call for large logs. They ship as metadata only, flagged
 `body_skipped="true"` (`body_skip_reason="size"`). On busy orgs, keep `poll_interval` sensible,
-scope `users` tightly, and watch `apexlog_download_errors` and `apexlog_bodies_skipped`.
+scope `users` tightly, and watch `sf2loki_apexlog_download_errors` and `sf2loki_apexlog_bodies_skipped`.
 
 ## When a body cannot be downloaded
 
@@ -65,7 +65,8 @@ Once the log is older than the cap, the source emits its metadata with
 | `users` | `[]` | Usernames to filter on (`LogUser.Username`); empty = every `ApexLog` visible to the integration user. |
 | `max_body_bytes` | `5242880` (5 MiB) | Skip the body download above this size. |
 | `download_max_age` | `2h` | Maximum log age for deferring a failed body download instead of shipping metadata only. |
-| `sample` | `1.0` | Keep-fraction, deterministic. See [PII Redaction & Sampling](pii-and-sampling.md). |
+| `sample` | `1.0` | Keep-fraction, deterministic by log `Id`. See [PII Redaction & Sampling](pii-and-sampling.md). |
+| `transforms` | `[]` | Redaction/filter rules applied to log metadata before shaping. See [PII Redaction & Sampling](pii-and-sampling.md). |
 
 The checkpoint (`apexlog`) resumes from the last saved `(StartTime, Id)` position with a rolling
 `Id` dedup window. With no saved checkpoint, a running source keeps its initial `lookback`

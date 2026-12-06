@@ -119,6 +119,7 @@ discovers RTEM streams, not custom/CDC channels).
 against your org's event-delivery allocations — subscribe to specific
 channels, and use `sample:` if one channel is still too hot. CDC's
 `ChangeEventHeader.changedFields`/`nulledFields` bitmap fields ship as raw
-encoded strings, unexpanded. These categories are orthogonal to the
-RTEM/ELF categories, so the overlap guard never flags them. See
-[Pub/Sub](../sources/pubsub.md).
+encoded strings, unexpanded. Custom Platform Events are orthogonal to RTEM/ELF
+categories, while an explicit single-object CDC topic (such as
+`/data/AccountChangeEvent` or `/data/MyAudit__ChangeEvent`) is checked against
+SOQL polling of the same object by the overlap guard. See [Pub/Sub](../sources/pubsub.md).

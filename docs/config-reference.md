@@ -5,7 +5,7 @@
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `salesforce` | `SalesforceConfig` |  | no | Single-org Salesforce connection and authentication. Set this OR `orgs` (exactly one). Omit when using the multi-org `orgs` list. |
-| `orgs` | `list[OrgConfig]` |  | no | Multi-org list: ingest several Salesforce orgs from one process. Set this OR top-level `salesforce` (exactly one). Each entry carries its own salesforce + sources and an optional sink destination; delivery/state/service stay shared. |
+| `orgs` | `list[OrgConfig]` |  | no | Multi-org list: ingest several Salesforce orgs from one process. Set this OR top-level `salesforce` (exactly one). Each entry carries its own salesforce + sources and an optional sink destination; delivery, state, coordinate and service stay shared. |
 | `sources` | `SourcesConfig` |  | no | Single-org event source selection and settings. Ignored (and rejected if customized) when `orgs` is used — put per-org sources under each org. |
 | `sink` | `SinkConfig` |  | yes | Log sink settings. |
 | `state` | `StateConfig` |  | no | Checkpoint/state store settings. |
@@ -19,10 +19,10 @@
 | `login_url` | `str` | "" | no | Optional: derived from `environment` when omitted; set to a custom My Domain URL to override. An explicit value always takes precedence over the environment-derived default. |
 | `environment` | `Literal['production', 'sandbox']` | production | no | production \| sandbox — derives login_url when login_url is unset; an explicit login_url takes precedence. |
 | `auth_mode` | `Literal['jwt_bearer', 'client_credentials']` | jwt_bearer | no | jwt_bearer (private key + cert) \| client_credentials (consumer key + secret). |
-| `client_id` | `str` | ${SF_CLIENT_ID} | yes | External Client App consumer key. |
+| `client_id` | `str` |  | yes | External Client App consumer key. |
 | `client_secret` | `SecretStr` | *(secret)* | no | client_credentials flow secret (injectable from file/env like the key). Required when auth_mode is client_credentials; unused for jwt_bearer. |
-| `client_secret_file` | `Path` | *(secret)* | no | File path to the client_credentials secret; required when auth_mode: client_credentials. |
-| `username` | `str` | svc@example.com | no | Integration user (pre-authorised on the app's Policies tab). Required for jwt_bearer (the JWT `sub` claim); not needed when auth_mode: client_credentials. |
+| `client_secret_file` | `Path` | *(secret)* | no | File path to the client_credentials secret (alternative to client_secret; one of the two is required when auth_mode: client_credentials). |
+| `username` | `str` | "" | no | Integration user (pre-authorised on the app's Policies tab). Required for jwt_bearer (the JWT `sub` claim); not needed when auth_mode: client_credentials. |
 | `private_key_file` | `Path` | *(secret)* | no | File path to the jwt_bearer private key; not needed when auth_mode: client_credentials. |
 | `private_key` | `SecretStr` | *(secret)* | no | jwt_bearer private key, inline (alternative to private_key_file). |
 | `api_version` | `str` | "60.0" | no | Salesforce REST/SOAP API version to target. |
@@ -41,7 +41,7 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `name` | `str` | prod | yes | Org identifier: becomes the `org` stream label and the checkpoint key prefix. Letters, digits, underscore, hyphen only; must be unique. |
+| `name` | `str` |  | yes | Org identifier: becomes the `org` stream label and the checkpoint key prefix. Letters, digits, underscore, hyphen only; must be unique. |
 | `salesforce` | `SalesforceConfig` |  | yes | This org's Salesforce connection and authentication. |
 | `sources` | `SourcesConfig` |  | no | This org's event source selection and settings. |
 | `sink` | `OrgLokiConfig` |  | no | Optional Loki destination and auth override; omit for the deployment route. |
@@ -56,8 +56,8 @@
 | `apexlog` | `ApexLogConfig` |  | no | ApexLog (Tooling API debug log) polling source. |
 | `allow_overlap` | `bool` | false | no | Bypass the fail-fast overlap guard that refuses to start when one event category is enabled on more than one source. |
 | `label_value_limit` | `int` | 100 | no | Maximum distinct promoted values per EventLogFile event type and column. New values past the limit move the column to structured metadata until restart. Set 0 to disable this safeguard. |
-| `transform_salt` | `SecretStr` | *(secret)* | no | Deployment-wide salt for `hash` transform rules (stable pseudonyms that still correlate within this deployment). Strongly recommended whenever a hash rule is configured — unsalted hashes of low-entropy values (IPs, usernames) are trivially reversible by table lookup. |
-| `transform_salt_file` | `Path` | /etc/sf2loki/secrets/transform-salt | no | File path to the transform hash salt (alternative to transform_salt). |
+| `transform_salt` | `SecretStr` | *(secret)* | no | Salt for `hash` transform rules (stable pseudonyms across sources and restarts; per-org when configured under orgs[]). Strongly recommended whenever a hash rule is configured - unsalted hashes of low-entropy values (IPs, usernames) are trivially reversible by table lookup. |
+| `transform_salt_file` | `Path` | *(secret)* | no | File path to the transform hash salt (alternative to transform_salt). |
 
 ## PubSubConfig
 
@@ -67,11 +67,11 @@
 | `endpoint` | `str` | api.pubsub.salesforce.com:7443 | no | Pub/Sub API gRPC endpoint. |
 | `default_num_requested` | `int` | 100 | no | Flow-control batch size (1-100; Salesforce clamps at 100 and returns INVALID_ARGUMENT when over-asked). |
 | `replay_preset` | `Literal['LATEST', 'EARLIEST', 'CUSTOM']` | CUSTOM | no | Replay position; falls back to LATEST when no stored replay_id. |
-| `topics` | `list[str]` | [/event/LoginEventStream, /event/ApiAnomalyEvent] | no | Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply. |
+| `topics` | `list[str]` | [] | no | Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply. |
 | `include` | `list[str]` | ["*"] | no | Operator inclusion globs applied to discovered/explicit topics. |
 | `exclude` | `list[str]` | [] | no | Operator exclusion globs applied to discovered/explicit topics. |
 | `rediscovery_interval` | `Duration` | 1h | no | How often to re-run wildcard ("*") topic discovery while running, so channels enabled after startup are picked up without a restart. 0 disables (discovery then runs only at startup). |
-| `sample` | `dict[str, typing.Annotated[float, FieldInfo(annotation=NoneType, required=True, metadata=[Gt(gt=0.0), Le(le=1.0)])]]` | {/event/ApiEventStream: 0.25} | no | Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints. |
+| `sample` | `dict[str, float]` | {} | no | Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints. |
 | `transforms` | `list[TransformRule]` |  | no | Redaction/filter rules applied to each decoded event payload before shaping (see TransformRule). |
 | `bridge_max_bytes` | `int` | 134217728 | no | Approximate byte budget for the Pub/Sub source's internal topic->events bridge queue, which sits UPSTREAM of the pipeline's sink.loki.batch.queue_max_bytes. Topic tasks block (structural backpressure, propagated to flow-control credits) once the bridged-but-undrained bytes exceed this, so a sink outage can't balloon per-org buffering past the count bound. Default 128 MiB; 0 disables byte accounting on the bridge. |
 | `managed_subscriptions` | `list[PubSubManagedSubscription]` |  | no | Opt-in, Salesforce Beta: topics read through an existing managed event subscription (ManagedSubscribe) instead of Subscribe. Salesforce keeps the replay cursor; sf2loki commits it only after a record is delivered to Loki or the archive, and keeps no local checkpoint for these topics. sf2loki never creates the subscription. Empty (the default) keeps every topic unmanaged. |
@@ -80,8 +80,8 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `action` | `Literal['hash', 'mask', 'drop_field', 'drop_row', 'regex_replace']` | null | yes | hash (salted SHA-256 -> stable pseudonym) \| mask (format-aware: emails keep the domain, IPv4 truncates to /24, else '***') \| drop_field \| drop_row (row filter via `match`) \| regex_replace (pattern -> replacement). |
-| `fields` | `list[str]` | [SOURCE_IP, CLIENT_IP] | no | Payload field names the action applies to (required for hash/mask/drop_field/regex_replace; not used by drop_row). |
+| `action` | `Literal['hash', 'mask', 'drop_field', 'drop_row', 'regex_replace']` |  | yes | hash (salted SHA-256 -> stable pseudonym) \| mask (format-aware: emails keep the domain, IPv4 truncates to /24, else '***') \| drop_field \| drop_row (row filter via `match`) \| regex_replace (pattern -> replacement). |
+| `fields` | `list[str]` | [] | no | Payload field names the action applies to (required for hash/mask/drop_field/regex_replace; not used by drop_row). |
 | `match` | `dict[str, str]` | {} | no | drop_row only: drop rows where EVERY field equals (or glob-matches) its value, e.g. {EVENT_TYPE: Sites}. |
 | `pattern` | `str` | null | no | regex_replace only: the regular expression to replace (must compile). |
 | `replacement` | `str` | "" | no | regex_replace only: the replacement text (backrefs allowed). |
@@ -91,8 +91,8 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `topic` | `str` | /event/Order_Shipped__e | yes | The topic the subscription delivers (its topicName). Must also be listed in pubsub.topics; it names the stream for labels, filters and doctor. |
-| `developer_name` | `str` | sf2loki_orders | no | The subscription's DeveloperName. Set this or subscription_id, not both. |
+| `topic` | `str` |  | yes | The topic the subscription delivers (its topicName). Must also be listed in pubsub.topics; it names the stream for labels, filters and doctor. |
+| `developer_name` | `str` | null | no | The subscription's DeveloperName. Set this or subscription_id, not both. |
 | `subscription_id` | `str` | null | no | The subscription's record Id. Set this or developer_name, not both. |
 
 ## EventLogObjectsConfig
@@ -107,14 +107,14 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `name` | `str` | "" | yes | The event object API name to poll (e.g. LoginEvent). |
+| `name` | `str` |  | yes | The event object API name to poll (e.g. LoginEvent). |
 | `timestamp_field` | `str` | EventDate | no | The field used as the per-row event time for polling/checkpointing. |
 | `poll_interval` | `Duration` | 5m | no | How often to poll this object. |
 | `lookback` | `Duration` | 1h | no | Initial history to fetch without a checkpoint, measured back from the cutoff. |
 | `settle_window` | `Duration` | 0s | no | Poll only timestamps strictly before local UTC now minus this duration. Adds ingest delay to reduce the risk of missing late-visible rows. Defaults to 5m for big_object: true and 0 for standard and custom objects. Set explicitly to 0 to disable. |
-| `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic by record Id hash (replay-stable). 1.0 keeps everything. |
+| `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic by record Id (ASC path) or EventIdentifier (big_object path). 1.0 keeps everything. |
 | `big_object` | `bool` | false | no | Set true for Salesforce Big Objects (the stored RTEM event family: LoginEvent, ApiEvent, FileEventStore, *EventStore, ...). Big Objects reject ORDER BY ASC, so the source drains them newest-first (ORDER BY timestamp_field DESC) with a ratcheting upper bound and re-sorts each cycle's window ascending before emitting. Leave false for standard and custom objects (LoginHistory, MyAudit__c), which use the ASC path. |
-| `max_catchup_records` | `int` | 200000 | no | Cap on records collected into memory per big_object DESC drain cycle. The drain buffers a cycle's window in memory to re-sort it ascending; a post-outage catch-up over a large gap would otherwise be unbounded and can OOM. When the cap is hit the drain emits that (internally sorted) segment and ratchets its upper bound down so catch-up proceeds in bounded chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the ASC path (streamed page-by-page, already bounded). |
+| `max_catchup_records` | `int` | 200000 | no | Cap on records collected into memory per big_object DESC drain cycle. The drain buffers a cycle's window in memory to re-sort it ascending; a post-outage catch-up over a large gap would otherwise be unbounded and can OOM. When the cap is hit the drain keeps the oldest max_catchup_records uncommitted rows in memory (evicting newer ones from the buffer) so catch-up proceeds oldest-first in bounded chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the ASC path (streamed page-by-page, already bounded). |
 
 ## EventLogFileConfig
 
@@ -122,10 +122,10 @@
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | false | no | Enable the EventLogFile ingestion source. |
 | `interval` | `Literal['Hourly', 'Daily']` | Hourly | no | Daily (settled, ~1d lag) \| Hourly (fresher, needs the Event Monitoring hourly opt-in in Setup) — pick ONE. Many orgs generate ONLY Daily files; check before Hourly. |
-| `event_types` | `list[EventLogFileTypeConfig]` |  | no | ELF EventTypes to ingest (required when enabled — there is no sensible "all" default given ~70 types and the either/or-per-category model). Each item is a bare string (e.g. "Login") or a per-type object (name + optional structured_metadata_fields/labels). Use "*" to discover and ingest every EventType the org produces for this interval. |
+| `event_types` | `list[EventLogFileTypeConfig]` |  | no | ELF EventTypes to ingest (required when enabled — there is no sensible "all" default given ~70 types and the either/or-per-category model). Each item is a bare string (e.g. "Login") or a per-type object (name + optional structured_metadata_fields/labels/sample). Use "*" to discover and ingest every EventType the org produces for this interval. |
 | `exclude` | `list[str]` | [] | no | EventTypes to skip when the wildcard "*" is used (e.g. a category served by another source, or a high-volume type you don't want). Ignored otherwise. |
-| `poll_interval` | `Duration` | 1h | no | How often to list new files (Daily files land ~once/day). |
-| `lookback` | `Duration` | 1d | no | Initial window on first run (no checkpoint); reach back far enough to catch the last few settled Daily files. |
+| `poll_interval` | `Duration` | 1h | no | How often to list new EventLogFile blobs (Hourly or Daily). |
+| `lookback` | `Duration` | 1d | no | Initial window on first run (no checkpoint); reach back far enough to cover recent settled EventLogFile blobs. |
 | `timestamp_column` | `str` | TIMESTAMP_DERIVED | no | Per-row event time column. |
 | `page_size` | `int` | 1000 | no | SOQL LIMIT for the file-listing query. |
 | `settle_window` | `Duration` | 0s | no | Skip files whose CreatedDate is newer than now-settle_window, so we don't pull a half-written hourly CSV whose tail rows would then be skipped when the watermark passes it. Left unset it defaults to 5m for interval: Hourly (Hourly blobs can be listed while server-side incomplete) and 0 for Daily (files land long after the day closes). Set explicitly to override either. |
@@ -137,9 +137,9 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `name` | `str` | "" | yes | The ELF EventType this override applies to (e.g. ReportExport), or "*" to discover all types. |
-| `structured_metadata_fields` | `list[str]` | [REPORT_ID, OWNER_ID] | no | Per-type override of the global sink.loki.structured_metadata_fields; omit (None) to inherit the global list, or set to [] to suppress it. |
-| `labels` | `list[str]` | [REQUEST_STATUS] | no | Columns promoted to Loki stream labels for this event type. Keep these LOW cardinality — each distinct value is a new Loki stream. |
+| `name` | `str` |  | yes | The ELF EventType this override applies to (e.g. ReportExport), or "*" to discover all types. |
+| `structured_metadata_fields` | `list[str]` | null | no | Per-type override of the global sink.loki.structured_metadata_fields; omit (None) to inherit the global list, or set to [] to suppress it. |
+| `labels` | `list[str]` | [] | no | Columns promoted to Loki stream labels for this event type. Keep these LOW cardinality — each distinct value is a new Loki stream. |
 | `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of this type's rows, deterministic by row key hash (replay-stable, Loki-dedup-safe). 1.0 keeps everything. |
 
 ## ApexLogConfig
@@ -149,7 +149,7 @@
 | `enabled` | `bool` | false | no | Enable the ApexLog polling source. |
 | `poll_interval` | `Duration` | 1m | no | How often to poll for new ApexLog rows. |
 | `lookback` | `Duration` | 1h | no | Initial window to fetch on first run (no checkpoint). |
-| `users` | `list[str]` | [integration@example.com] | no | Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user. |
+| `users` | `list[str]` | [] | no | Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user. |
 | `max_body_bytes` | `int` | 5242880 | no | Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped. |
 | `download_max_age` | `Duration` | 2h | no | Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance. |
 | `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything. |
@@ -159,8 +159,8 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `url` | `str` | ${ORG_LOKI_URL} | no | Push URL; omit to use sink.loki.url. |
-| `tenant_id` | `str` | ${ORG_LOKI_TENANT_ID} | no | Loki tenant, or null to use no tenant identity. |
+| `url` | `str` | null | no | Push URL; omit to use sink.loki.url. |
+| `tenant_id` | `str` | null | no | Loki tenant, or null to use no tenant identity. |
 | `auth_token_file` | `Path` | *(secret)* | no | Path to this route's token; omit when using auth_token. |
 | `auth_token` | `SecretStr` | *(secret)* | no | Route token, or null to use no Basic auth. |
 
@@ -175,17 +175,17 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `url` | `str` | ${GC_LOKI} | yes | Loki push API URL. |
-| `tenant_id` | `str` | ${GC_TENANT_ID} | no | Loki tenant (X-Scope-OrgID); required for Grafana Cloud and multi-tenant Loki. |
+| `url` | `str` |  | yes | Loki push API URL. |
+| `tenant_id` | `str` | null | no | Loki tenant (X-Scope-OrgID); required for Grafana Cloud and multi-tenant Loki. |
 | `auth_token_file` | `Path` | *(secret)* | no | File path to the Loki auth token. |
 | `auth_token` | `SecretStr` | *(secret)* | no | Loki auth token, inline (alternative to auth_token_file). |
 | `encoding` | `Literal['protobuf', 'json']` | protobuf | no | Wire encoding for the push request. |
-| `compression` | `Literal['snappy', 'gzip', 'none']` | snappy | no | Compression: snappy (protobuf) \| gzip (json) \| none. |
+| `compression` | `Literal['snappy', 'gzip', 'none']` | snappy | no | Compression: snappy (always used for protobuf) \| gzip (json) \| none (json only). |
 | `batch` | `LokiBatchConfig` |  | no | Push batching settings. |
 | `egress` | `EgressConfig` |  | no | Egress guardrails: rate caps + daily byte budget (all off by default). |
 | `dead_letter` | `DeadLetterConfig` |  | no | Local dead-letter capture and replay. |
-| `labels` | `dict[str, str]` | {service_name: salesforce} | no | Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged. |
-| `structured_metadata_fields` | `list[str]` | [replay_id, UserId, Username, SourceIp, SessionKey] | no | Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name. |
+| `labels` | `dict[str, str]` | {} | no | Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged. |
+| `structured_metadata_fields` | `list[str]` | [] | no | Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name. |
 
 ## LokiBatchConfig
 
@@ -222,7 +222,7 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `bucket` | `str` | "" | yes | S3 bucket name (required to enable). |
+| `bucket` | `str` |  | yes | S3 bucket name (required to enable). |
 | `prefix` | `str` | sf2loki/ | no | Prefix for archived objects. |
 | `region` | `str` | null | no | AWS region; omit for the SDK default. |
 | `endpoint_url` | `str` | null | no | Optional S3-compatible endpoint. |
@@ -254,7 +254,7 @@
 | `bucket` | `str` | "" | no | Bucket name (required when state.store is s3). |
 | `key` | `str` | sf2loki/state.json | no | Object key holding the checkpoint document. |
 | `region` | `str` | null | no | AWS region; omit to use the default-chain region. |
-| `endpoint_url` | `str` | http://minio:9000 | no | Custom S3 endpoint for MinIO/R2/Ceph; omit for AWS S3. |
+| `endpoint_url` | `str` | null | no | Custom S3 endpoint for MinIO/R2/Ceph; omit for AWS S3. |
 
 ## GcsStateConfig
 
@@ -343,7 +343,7 @@
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | false | no | Push all metrics via OTLP/HTTP. |
-| `endpoint` | `str` | https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics | no | Full OTLP/HTTP metrics URL. For Grafana Cloud this is the stack OTLP gateway, e.g. https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics; for a local Alloy otelcol.receiver.otlp, e.g. http://alloy:4318/v1/metrics. |
+| `endpoint` | `str` | "" | no | Full OTLP/HTTP metrics URL. For Grafana Cloud this is the stack OTLP gateway, e.g. https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics; for a local Alloy otelcol.receiver.otlp, e.g. http://alloy:4318/v1/metrics. |
 | `traces_enabled` | `bool` | false | no | Export stage traces via OTLP/HTTP; requires enabled. |
 | `traces_endpoint` | `str` | "" | no | Full OTLP/HTTP traces URL. If blank, derive it by replacing the terminal /v1/metrics path with /v1/traces (no query on the metrics URL). |
 | `trace_sample_ratio` | `float` | 1.0 | no | Fraction of root stage traces to sample when enabled (0 to 1 inclusive). |

@@ -96,9 +96,11 @@ just activity --env-file .env.dev --cleanup
 ## Cleanup marker
 
 Every record the script creates gets `[sf2loki-synthetic]` stamped into its `Description` field.
-`--cleanup` walks each object type it can create (Task, Event, Case, Opportunity, Contact, Lead,
-Account — children first so parents delete cleanly) and deletes every marked record via the
-sObject Collections API, so a run can always be fully undone without hand-picking records.
+`--cleanup` walks each object type it can create (`Contract`, `Task`, `Event`, `Case`, `Campaign`
+with its cascade-deleted `CampaignMember` rows, `Opportunity`, `Contact`, `Lead`, `Account` -
+children first so parents delete cleanly) plus uploaded `ContentDocument` files (matched via
+`ContentVersion.Description`) and deletes every marked record via the sObject Collections API, so
+a run can always be fully undone without hand-picking records.
 
 `Description` is a Long Text Area, which SOQL **cannot** filter on (`WHERE Description LIKE …`
 raises `INVALID_FIELD`), so cleanup `SELECT`s the `Description` and matches the marker

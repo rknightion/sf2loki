@@ -23,9 +23,12 @@ Each configured object is queried every `poll_interval` as:
 ```sql
 SELECT FIELDS(ALL) FROM <name>
 WHERE <timestamp_field> >= <watermark>
-ORDER BY <timestamp_field> ASC
+ORDER BY <timestamp_field> ASC, Id ASC
 LIMIT 200
 ```
+
+Once a prior `Id` is recorded, follow-up pages use the tiebreak predicate
+`(<timestamp_field> > <watermark> OR (<timestamp_field> = <watermark> AND Id > <last_id>))`.
 
 `FIELDS(ALL)` selects every field without hand-listing columns, but Salesforce requires
 `LIMIT <= 200` with it — hardcoded by the source, not configurable. Throughput isn't capped at
@@ -73,6 +76,10 @@ checkpoint calculates a new starting point.
 | `big_object` | `false` | See [Big Objects](#big-objects-descending-drain) below. |
 | `max_catchup_records` | `200000` | Cap on records buffered per `big_object` DESC drain cycle; `0` = unbounded. Ignored on the `ASC` path. |
 | `sample` | `1.0` | Keep-fraction, deterministic by `Id` on the ASC path or `EventIdentifier` on the Big Object path. See [PII Redaction & Sampling](pii-and-sampling.md). |
+
+At the source level, `sources.eventlog_objects.transforms` (default `[]`) applies
+declarative redaction and filter rules across all polled objects - see
+[PII Redaction & Sampling](pii-and-sampling.md).
 
 Requirements: the object must be API-queryable via SOQL, and the integration user (the one
 authenticated via JWT bearer / client_credentials) needs read access to it and to

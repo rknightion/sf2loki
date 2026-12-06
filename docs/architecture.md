@@ -50,7 +50,7 @@ class Sink(Protocol):
 `push` either succeeds, or raises one of two typed errors that the pipeline treats very
 differently:
 
-- **`RetryableSinkError`** — transport failure, 429, 5xx, or an auth/config error (401/403).
+- **`RetryableSinkError`** - transport failure, 429, 5xx, or an auth/config error (401/403/404).
   The batch is intact; the pipeline backs off and retries the *same* batch, honouring
   `Retry-After` where the sink parses one.
 - **`PermanentSinkError`** - a rejection the sink cannot recover from. Loki 400 and 413
@@ -73,7 +73,7 @@ class CheckpointStore(Protocol):
 ```
 
 Durable resume state, keyed per source stream (e.g. `pubsub:/event/LoginEventStream`,
-`eventlog_objects:LoginEvent`). Three backends implement it — file, S3, GCS — described in
+`eventlog_objects:LoginEvent`). Four backends implement it - file, S3, GCS and Azure Blob - described in
 [Checkpoint stores](#checkpoint-stores) below. Real stores also expose a handful of **duck-typed**
 extras the protocol itself doesn't declare (`commit_many`, `reset`, `set_fence`, `set_epoch`) —
 optimizations and HA hooks that only some call-sites need, so they aren't forced onto every
@@ -96,7 +96,7 @@ Owns active-passive leadership. `run` calls `on_acquire` once this instance beco
 `on_lose` if it's ever displaced — potentially more than once over the process's lifetime for a
 standby that acquires, loses, and re-acquires. `NoopCoordinator` (the default) calls `on_acquire`
 immediately and never calls `on_lose`; see [HA / coordinators & fencing](#ha-coordinators-fencing)
-for the two real implementations.
+for the four real implementations.
 
 ## Core data types
 
@@ -141,13 +141,15 @@ flowchart LR
     AL --> QB
     QB --> WB
 
-    WS --> SINK["Sink.push (Loki)"]
-    WB --> SINK
+    WS --> EGRESS["Egress governor<br/>(rate cap / daily budget)"]
+    WB --> EGRESS
+    EGRESS --> ARCHIVE["S3 Object Lock archive<br/>(optional)"]
+    ARCHIVE --> SINK["Sink.push (Loki)"]
 
     SINK -- success --> COMMIT["per-key checkpoint commit"]
     SINK -- RetryableSinkError --> RETRY["bounded backoff, retry same batch"]
     RETRY --> SINK
-    SINK -- PermanentSinkError --> DROP["drop entry/batch, count, advance"]
+    SINK -- PermanentSinkError --> DROP["drop entry/batch, count,<br/>optional dead-letter spool"]
     DROP --> COMMIT
     COMMIT --> STORE[("CheckpointStore")]
 ```
@@ -155,11 +157,19 @@ flowchart LR
 `sf2loki.app.Pipeline` is the one consumer of every `Source`. Each enabled source runs as its own
 producer task feeding a bounded `asyncio.Queue`; a lane's single consumer task drains that queue,
 accumulates entries into a `Batch` (flushed on whichever of `batch.max_entries` /
-`batch.max_bytes` / `batch.flush_interval` is hit first), calls `Sink.push`, and — only after a
-successful push, or a deliberate permanent drop — commits the last `CheckpointToken` per key seen
-in that batch. Checkpoints are written **after** the sink has the data, which is what makes
-delivery at-least-once rather than at-most-once: a crash between push and commit re-sends already
-delivered rows, it never loses them.
+`batch.max_bytes` / `batch.flush_interval` is hit first), passes it through the optional egress
+governor (`src/sf2loki/egress.py` rate caps and daily byte budget) and optional S3 Object Lock
+archive (`sink.archive`, `on_error: retry|drop`), calls `Sink.push`, captures permanently dropped
+rows to the optional local [dead-letter spool](deployment/dead-letter.md) (`src/sf2loki/deadletter.py`),
+and - only after a successful push, or a deliberate permanent drop - commits the last
+`CheckpointToken` per key seen in that batch. Checkpoints are written **after** the sink has the
+data, which is what makes delivery at-least-once rather than at-most-once: a crash between push
+and commit re-sends already delivered rows, it never loses them.
+
+Opt-in [stage traces](observability/traces.md) (`src/sf2loki/obs/tracing.py`) time source cycles,
+downloads, parses, Loki pushes and checkpoint commits without crossing the lane queue or carrying
+payloads. Local probe endpoints (`/healthz`, `/readyz` and `/statusz` in `src/sf2loki/obs/health.py`)
+surface liveness, readiness and a bounded in-memory runtime snapshot on the probe listener.
 
 A Pub/Sub topic read through a [managed subscription](sources/pubsub.md#managed-subscriptions-beta)
 is the one exception to the store: its cursor lives in Salesforce. The pipeline hands those
@@ -256,8 +266,9 @@ whole flush; successful siblings can be sent again. Permanent drops are counted 
 flush needs no replay. The delivery contract is at least once, not exactly once.
 
 App and the operator commands bind the effective Loki URL and headers before pushing, using the
-same config resolver. Future sink-side recovery work should use that resolved route, not infer a
-destination from an arbitrary label or reuse the deployment credentials as a fallback.
+same config resolver. [Dead-letter capture and replay](deployment/dead-letter.md) records the
+resolved route scope (`ReplayScope`) alongside each segment so replay returns entries to their
+original Loki destination without falling back to deployment credentials.
 
 ## Label / cardinality strategy
 
@@ -327,7 +338,9 @@ real `Coordinator` with zero changes to sources, sink, or state:
   This fits stateless platforms without Kubernetes or a shared volume.
 
 `app.py` connects a coordinator's local fence to the store's optional `set_fence(...)`
-without extending either protocol. `StateFenceError` refuses new checkpoint commits
+without extending either protocol, and wires `set_epoch(...)` for both `FileLeaseCoordinator`
+and `K8sLeaseCoordinator` when paired with `state.store: file` (where Kubernetes verifies the
+`spec.leaseTransitions` floor against the file store's `__fence_epoch__`). `StateFenceError` refuses new checkpoint commits
 once the local confirmation is no longer valid. Object-lease epochs are diagnostic;
 checkpoints check their own version, not the lease object's version. A handover
 cannot revoke a checkpoint write or Loki push already admitted. See the

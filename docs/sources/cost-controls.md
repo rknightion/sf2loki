@@ -27,12 +27,15 @@ resetting the cap. It rolls over at 00:00 UTC. sf2loki logs a WARNING at 80% and
   budget resets — but delivery is delayed, bounded only by Salesforce-side event retention (short
   for streaming/Pub/Sub; longer for EventLogFile). While paused, `/readyz` reports **degraded**
   (503) with a reason naming the resume date, so an orchestrator surfaces it; liveness
-  (`/healthz`) stays green because a restart wouldn't help. `egress_paused` = 1.
+  (`/healthz`) stays green because a restart wouldn't help. `sf2loki_egress_paused` = 1.
 - **`drop` (lossy, counted).** Keep running and discard the over-budget batches. Checkpoints still
-  advance (the data is deliberately gone, never retried), and every dropped entry is counted in
+  advance on standard sources (the data is deliberately gone, never retried), except on Pub/Sub
+  [managed subscriptions](pubsub.md#managed-subscriptions-beta), where a budget drop holds the
+  server-side cursor instead of committing undelivered records. Every dropped entry is counted in
   [`sf2loki_loki_entries_dropped`](../observability/metrics.md#instruments) with `reason="budget"`,
-  broken down by stream identity. Readiness is not degraded because dropping is the configured
-  steady state.
+  broken down by stream identity, and can optionally be captured to the dead-letter spool via
+  `sink.loki.dead_letter.include_budget_drops: true`. Readiness is not degraded because dropping
+  is the configured steady state.
 
 ```yaml
 sink:
@@ -70,7 +73,7 @@ These solve different problems and combine well:
 A common setup: sample the noisy types down to a sensible baseline, then put a `pause` budget
 behind everything as a backstop so a traffic spike delays rather than overspends. Rate caps sit
 underneath both, pacing the push so you never burst past a per-second ceiling. Metrics to watch:
-`egress_budget_used_bytes`, `egress_paused`, `entries_sampled_out`,
+`sf2loki_egress_budget_used_bytes`, `sf2loki_egress_paused`, `sf2loki_entries_sampled_out`,
 `sf2loki_loki_entries_dropped` filtered to `reason="budget"`. See [Metrics Reference](../observability/metrics.md) for
 the full instrument list.
 

@@ -19,15 +19,17 @@ sources:
 1. **List.** A SOQL query pages `EventLogFile` rows (`page_size`, default `1000`) for the
    configured `interval`.
 2. **Download.** Each listed `LogFile` blob is downloaded via REST.
-3. **Parse — schema-agnostic.** The CSV is parsed from its own header row (or
-   `LogFileFieldNames`) rather than a hardcoded per-`EventType` schema. There is no static
+3. **Parse - schema-agnostic.** The CSV is parsed from its own header row
+   rather than a hardcoded per-`EventType` schema. There is no static
    ~70-type schema table to keep in sync when Salesforce adds or changes EventLogFile columns.
 4. **Emit.** One Loki entry per CSV row (`LogEntry`), timestamped from `timestamp_column`
    (default `TIMESTAMP_DERIVED`).
 
-Checkpointing is per file: `{last_created, ids}`, carried forward by a file's last row, so a
-partially-consumed file resumes without re-emitting already-shipped rows and a crash mid-download
-re-lists from the last committed file.
+Checkpointing is per file: `{last_created, ids}`. Non-last rows carry the pre-file
+checkpoint and only the file's final row carries the advanced checkpoint, so a crash
+mid-file re-processes that file from the start (relying on Loki's byte-identical dedup
+rather than risking lost tail rows) and a crash mid-download re-lists from the last
+committed file.
 
 A bare timestamp is also a valid checkpoint, but has no completed-file IDs. If a checkpoint
 cannot be decoded, the daemon warns and resumes from the configured `lookback`; backfill uses
@@ -70,8 +72,8 @@ category — see
 ## Per-type routing
 
 Each item in `event_types` is either a bare string (uses the global
-`sink.loki.structured_metadata_fields`, promotes no labels) or a per-type object overriding
-`structured_metadata_fields` and/or `labels` for just that type:
+`sink.loki.structured_metadata_fields`, promotes no labels, `sample: 1.0`) or a per-type object
+overriding `structured_metadata_fields`, `labels` and/or `sample` for just that type:
 
 ```yaml
 sources:
@@ -119,6 +121,8 @@ See [the label-cardinality discipline](index.md#label-cardinality-discipline) be
 
 ## Login/audit categories via this source
 
-The `Login` and `Logout` EventType CSVs cover the same activity as `LoginEvent` /
-`/event/LoginEventStream` — enable exactly one channel per the
+The `Login` EventType CSV covers the same `login` category as `LoginEvent` /
+`/event/LoginEventStream` (and `LoginHistory`), and `Logout` covers the same
+`logout` category as `LogoutEvent` / `/event/LogoutEventStream` - enable exactly
+one channel per category under the
 [either/or overlap guard](index.md#one-category-one-source).
