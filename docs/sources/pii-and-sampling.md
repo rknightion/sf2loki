@@ -2,9 +2,10 @@
 
 Every source (`pubsub`, `eventlog_objects`, `eventlogfile`, `apexlog`) can redact or filter each decoded
 payload with declarative **transform rules**, and shed volume with deterministic **sampling**.
-Both run at the source decode boundary — before field routing, label promotion, and timestamp
-extraction — so a redacted column is redacted everywhere downstream: the JSON log line,
-structured metadata, and the fallback timestamp.
+Both run at the source decode boundary - before field routing, label promotion, and timestamp
+extraction - so a redacted column is redacted everywhere downstream: the JSON log line,
+structured metadata, and the fallback timestamp. For `apexlog`, transforms run on the log's
+metadata fields only and do **not** redact the raw debug-log body shipped as the log line.
 
 ## Transform rules
 

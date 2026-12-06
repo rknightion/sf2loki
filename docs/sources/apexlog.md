@@ -66,7 +66,7 @@ Once the log is older than the cap, the source emits its metadata with
 | `max_body_bytes` | `5242880` (5 MiB) | Skip the body download above this size. |
 | `download_max_age` | `2h` | Maximum log age for deferring a failed body download instead of shipping metadata only. |
 | `sample` | `1.0` | Keep-fraction, deterministic by log `Id`. See [PII Redaction & Sampling](pii-and-sampling.md). |
-| `transforms` | `[]` | Redaction/filter rules applied to log metadata before shaping. See [PII Redaction & Sampling](pii-and-sampling.md). |
+| `transforms` | `[]` | Redaction/filter rules applied to log metadata only (the raw debug-log body is not redacted). See [PII Redaction & Sampling](pii-and-sampling.md). |
 
 The checkpoint (`apexlog`) resumes from the last saved `(StartTime, Id)` position with a rolling
 `Id` dedup window. With no saved checkpoint, a running source keeps its initial `lookback`
