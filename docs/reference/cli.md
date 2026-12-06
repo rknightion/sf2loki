@@ -235,8 +235,11 @@ sf2loki --config config.yaml state show --key 'pubsub:*'
 CAS-safe write of a single checkpoint key.
 
 ```bash
-sf2loki --config config.yaml state set 'pubsub:/event/LoginEventStream' '{"replay_id": "..."}'
+sf2loki --config config.yaml state set 'pubsub:/event/LoginEventStream' 'AAAAAAAAAAA='
 ```
+
+The value shape depends on the key family; see
+[checkpoint value shapes](../deployment/state.md#checkpoint-value-shapes).
 
 ### `state delete`
 
