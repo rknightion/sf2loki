@@ -2,7 +2,7 @@
 tier: guarded
 gate: just check
 ci-required: ci-success
-ci-budget: 7m
+ci-budget: 5m
 grafana-stack: rkaidev
 tracker: github
 landing: pr
