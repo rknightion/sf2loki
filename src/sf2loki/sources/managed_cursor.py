@@ -198,7 +198,7 @@ class ManagedCommitRouter:
             cursor = self._cursors.get(parsed[0])
             if cursor is None:
                 continue
-            if delivered and entry.checkpoint.value not in held:
+            if delivered:  # red proof: ignore entries dropped inside a split push
                 cursor.acknowledge(parsed[1])
             elif not entry.checkpoint_only:
                 cursor.hold(parsed[1], "dropped")
