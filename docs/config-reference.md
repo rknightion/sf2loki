@@ -160,6 +160,7 @@
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `loki` | `LokiConfig` |  | yes | Loki sink settings. |
+| `archive` | `ArchiveConfig` |  | no | S3 Object Lock archive for daemon ingestion. Disabled when omitted. |
 
 ## LokiConfig
 
@@ -207,6 +208,19 @@
 | `max_file_bytes` | `int` | 8388608 | no | Rotate at this byte limit. |
 | `retention` | `Duration` | 1w | no | Prune older segments on capture. |
 | `include_budget_drops` | `bool` | false | no | Also capture entries discarded by the egress budget. |
+
+## ArchiveConfig
+
+| Field | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `bucket` | `str` | "" | yes | S3 bucket name (required to enable). |
+| `prefix` | `str` | sf2loki/ | no | Prefix for archived objects. |
+| `region` | `str` | null | no | AWS region; omit for the SDK default. |
+| `endpoint_url` | `str` | null | no | Optional S3-compatible endpoint. |
+| `compression` | `Literal['gzip', 'none']` | gzip | no | Compression of archived NDJSON objects. |
+| `object_lock_mode` | `Literal['none', 'governance', 'compliance']` | none | no | Per-object lock mode; none uses any bucket default. |
+| `retain_for` | `Duration` | null | no | Required with governance or compliance. |
+| `on_error` | `Literal['retry', 'drop']` | retry | no | Retry and hold the lane, or count the gap and send to Loki. |
 
 ## StateConfig
 

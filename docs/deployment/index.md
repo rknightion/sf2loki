@@ -118,5 +118,6 @@ options.
 - [Kubernetes](kubernetes.md) — example manifests for the HA pair.
 - [High Availability](high-availability.md) — the active-passive model and coordinators.
 - [State & Checkpoints](state.md) — checkpoint backends and the `sf2loki state` CLI.
+- [S3 Object Lock archive](s3-archive.md) - retain daemon events beyond Loki's retention window.
 - [Configuration](../configuration/index.md) and the
   [full config reference](../config-reference.md).

@@ -28,7 +28,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -38,6 +38,7 @@ from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
     LEASE_PROBE_PREFIX,
     STATE_PROBE_SUFFIX,
+    ArchiveConfig,
     Config,
     ConfigError,
     FileLeaseConfig,
@@ -69,11 +70,15 @@ from sf2loki.salesforce.limits_client import LimitsClient, LimitsError
 from sf2loki.salesforce.metadata_client import MetadataClient
 from sf2loki.salesforce.pubsub_client import PubSubClient
 from sf2loki.salesforce.soql_client import SoqlClient, SoqlError
+from sf2loki.sinks.archive import build_archive
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.pubsub_source import TOPIC_WILDCARD, filter_topics
 from sf2loki.state import build_store
 from sf2loki.transforms import unsalted_hash_warnings
+
+if TYPE_CHECKING:
+    from sf2loki.sinks.archive.s3_archive import ClientFactory
 
 # Explicit HTTP timeouts for the shared clients this command owns — mirrors
 # App.build's _HTTP_TIMEOUT (httpx's 5s-everywhere default churns on slow
@@ -1222,6 +1227,32 @@ def _check_dead_letter(default: LokiConfig, routes: dict[str, LokiConfig]) -> Ch
         )
 
 
+async def _check_archive(
+    cfg: ArchiveConfig, *, client_factory: ClientFactory | None = None
+) -> CheckResult:
+    """Read bucket metadata only; an archive probe must never create an object."""
+    permission = "; write permission unverified"
+    archive = build_archive(cfg, client_factory=client_factory)
+    try:
+        lock = await archive.inspect_bucket()
+    except Exception:  # noqa: BLE001 - SDK failures may contain sensitive endpoint details
+        return CheckResult(
+            "archive", "FAIL", "could not read bucket or Object Lock configuration" + permission
+        )
+    if cfg.object_lock_mode != "none" and not lock.enabled:
+        return CheckResult(
+            "archive", "FAIL", "explicit retention requires Object Lock on the bucket" + permission
+        )
+    if cfg.object_lock_mode == "none" and not lock.default_retention:
+        return CheckResult(
+            "archive",
+            "WARN",
+            "no per-object or bucket default retention; new objects will not be locked"
+            + permission,
+        )
+    return CheckResult("archive", "PASS", "bucket reachable and retention configured" + permission)
+
+
 async def run_doctor(
     config_path: Path | None,
     *,
@@ -1311,6 +1342,8 @@ async def _run_checks(
     results.append(await _check_telemetry(cfg))
     results.append(await _check_traces(cfg))
     results.append(await _check_state(cfg))
+    if cfg.sink.archive is not None:
+        results.append(await _check_archive(cfg.sink.archive))
     if cfg.sink.loki.dead_letter.enabled:
         results.append(await asyncio.to_thread(_check_dead_letter, cfg.sink.loki, routes))
     results.append(await _check_coordinator(cfg))

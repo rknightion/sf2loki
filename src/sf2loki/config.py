@@ -1063,8 +1063,50 @@ class LokiConfig(StrictModel):
     )
 
 
+class ArchiveConfig(StrictModel):
+    """Optional S3 retention for admitted daemon events before Loki delivery.
+
+    Set bucket to enable. Use the s3 extra and configure Object Lock on the
+    bucket separately. Leave object_lock_mode at none to inherit a bucket rule.
+    """
+
+    bucket: str = Field(min_length=1, description="S3 bucket name (required to enable).")
+    prefix: str = Field(default="sf2loki/", description="Prefix for archived objects.")
+    region: str | None = Field(default=None, description="AWS region; omit for the SDK default.")
+    endpoint_url: str | None = Field(default=None, description="Optional S3-compatible endpoint.")
+    compression: Literal["gzip", "none"] = Field(
+        default="gzip", description="Compression of archived NDJSON objects."
+    )
+    object_lock_mode: Literal["none", "governance", "compliance"] = Field(
+        default="none", description="Per-object lock mode; none uses any bucket default."
+    )
+    retain_for: Annotated[timedelta | None, BeforeValidator(_parse_duration)] = Field(
+        default=None, description="Required with governance or compliance."
+    )
+    on_error: Literal["retry", "drop"] = Field(
+        default="retry", description="Retry and hold the lane, or count the gap and send to Loki."
+    )
+
+    @model_validator(mode="after")
+    def _require_retention(self) -> ArchiveConfig:
+        if not self.bucket.strip():
+            raise ValueError("archive bucket must not be blank")
+        if self.retain_for is not None and self.retain_for <= timedelta(0):
+            raise ValueError("archive retain_for must be positive")
+        if self.object_lock_mode != "none" and self.retain_for is None:
+            raise ValueError(
+                "retain_for is required with archive Object Lock mode governance or compliance"
+            )
+        return self
+
+
 class SinkConfig(StrictModel):
     loki: LokiConfig = Field(description="Loki sink settings.")
+    archive: ArchiveConfig | None = Field(
+        default=None,
+        description="S3 Object Lock archive for daemon ingestion. Disabled when omitted.",
+        json_schema_extra={"doc_optional_override": True},
+    )
 
 
 class OrgLokiConfig(StrictModel):

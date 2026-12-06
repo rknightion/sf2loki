@@ -59,9 +59,10 @@ differently:
   finishes. A rejection that reaches the pipeline counts the whole failed batch. The checkpoint
   can advance past discarded entries so a single bad payload cannot stall delivery.
 
-The only implementation today is `sf2loki.sinks.loki.sink.LokiSink` (protobuf+snappy by default,
-JSON+gzip for debugging), but nothing about the pipeline is Loki-specific — a second `Sink` could
-be added without touching sources or state.
+Loki is the query sink (protobuf+snappy by default, JSON+gzip for debugging). The daemon can
+also write to an [S3 Object Lock archive](deployment/s3-archive.md). It archives admitted payloads
+before the Loki retry loop, so Loki can neither mutate the archived line nor cause a second
+archive write when it retries.
 
 ### `CheckpointStore`
 

@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 
@@ -54,6 +54,8 @@ from sf2loki.obs.logging import (
 )
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
 from sf2loki.obs.tracing import Tracing
+from sf2loki.sinks.archive import build_archive
+from sf2loki.sinks.archive.s3_archive import ArchiveWriteError
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.fanout import FanOutSink, route_key
 from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
@@ -132,6 +134,7 @@ class _LaneState:
     # (None while healthy). Per-lane so a healthy streaming lane cannot clear a
     # failing bulk lane's outage mark and mask /readyz degradation (issue #53).
     failing_since: float | None = None
+    archive_failing: bool = False
     abandoned_keys: set[str] = field(default_factory=set)
 
 
@@ -205,6 +208,8 @@ class Pipeline:
         dead_letter: DeadLetterWriter | None = None,
         dead_letter_scope: Callable[[Mapping[str, str]], ReplayScope] | None = None,
         capture_budget_drops: bool = False,
+        archive: Sink | None = None,
+        archive_on_error: Literal["retry", "drop"] = "retry",
     ) -> None:
         self._tracing = tracing if tracing is not None else Tracing()
         self._sources = list(sources)
@@ -216,6 +221,8 @@ class Pipeline:
         self._dead_letter = dead_letter
         self._dead_letter_scope = dead_letter_scope
         self._capture_budget_drops = capture_budget_drops
+        self._archive = archive
+        self._archive_on_error = archive_on_error
         self._static_labels: dict[str, str] = dict(static_labels or {})
         # Explicit override for tests; production wiring takes the config value.
         self._queue_maxsize = batch.queue_maxsize if queue_maxsize is None else queue_maxsize
@@ -510,6 +517,12 @@ class Pipeline:
                     await self._capture_drop(real, "budget")
                 await self._commit(lane, all_entries)
                 return
+        # Archive the full admitted payload before Loki can truncate it. Keep
+        # this outside the Loki loop: each extra PUT risks a retained duplicate.
+        archive = self._archive
+        if archive is not None and not await self._archive_admitted(archive, lane, batch, stop):
+            self._abandon_flush(lane, all_entries, lines)
+            return
         backoff = _RETRY_BACKOFF_BASE
         while True:
             t0 = asyncio.get_running_loop().time()
@@ -525,18 +538,7 @@ class Pipeline:
                     except TimeoutError:
                         backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
                         continue
-                # Stop was already set or fired during backoff. Leave every
-                # token in this flush uncommitted, including checkpoint-only
-                # tokens, and hold those keys for replay on the next run.
-                keys = {entry.checkpoint.key for entry in entries}
-                lane.abandoned_keys.update(keys)
-                self._metrics.pipeline_entries_abandoned.labels(reason="shutdown").inc(lines)
-                log.warning(
-                    "abandoning batch during shutdown; holding checkpoints until next run",
-                    lane=lane.name,
-                    checkpoint_keys=sorted(keys),
-                    entries=lines,
-                )
+                self._abandon_flush(lane, all_entries, lines)
                 return
             except PermanentSinkError as exc:
                 # Count every dropped entry and advance keys without an earlier
@@ -566,6 +568,59 @@ class Pipeline:
                     await self._governor.record(lines, bytes_)
                 await self._commit(lane, all_entries)
                 return
+
+    async def _archive_admitted(
+        self, archive: Sink, lane: _LaneState, batch: Batch, stop: asyncio.Event
+    ) -> bool:
+        """Return false on shutdown with an unconfirmed strict archive write."""
+        metrics = self._metrics.archive
+        backoff = _RETRY_BACKOFF_BASE
+        while True:
+            try:
+                # Keep the same task and Batch across retries so the archive
+                # can resume pending writes with their original object keys.
+                await archive.push(batch)
+            except (RetryableSinkError, PermanentSinkError) as exc:
+                if not lane.archive_failing:
+                    log.warning(
+                        "archive write not confirmed",
+                        lane=lane.name,
+                        on_error=self._archive_on_error,
+                    )
+                lane.archive_failing = True
+                metrics.failing.labels(lane=lane.name).set(1)
+                if self._archive_on_error == "drop":
+                    count = (
+                        exc.unconfirmed_entries
+                        if isinstance(exc, ArchiveWriteError)
+                        else len(batch.entries)
+                    )
+                    metrics.entries_dropped.labels(reason="write_failed").inc(count)
+                    return True
+                if not stop.is_set():
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=backoff)
+                    except TimeoutError:
+                        backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
+                        continue
+                return False
+            else:
+                lane.archive_failing = False
+                metrics.failing.labels(lane=lane.name).set(0)
+                return True
+
+    def _abandon_flush(self, lane: _LaneState, batch: Batch, lines: int) -> None:
+        # Leave every token in this flush uncommitted, including checkpoint-only
+        # tokens, and hold those keys for replay on the next run.
+        keys = {entry.checkpoint.key for entry in batch.entries}
+        lane.abandoned_keys.update(keys)
+        self._metrics.pipeline_entries_abandoned.labels(reason="shutdown").inc(lines)
+        log.warning(
+            "abandoning batch during shutdown; holding checkpoints until next run",
+            lane=lane.name,
+            checkpoint_keys=sorted(keys),
+            entries=lines,
+        )
 
     async def _capture_drop(
         self, entries: list[LogEntry], reason: str, *, truncated: set[int] | None = None
@@ -1084,6 +1139,12 @@ class App:
     @classmethod
     def build(cls, cfg: Config) -> App:
         """Composition root — construct every wired-up implementation (no network)."""
+        archive_cfg = cfg.sink.archive
+        if archive_cfg is not None and importlib.util.find_spec("aiobotocore") is None:
+            raise ConfigError(
+                "sink.archive requires the S3 extra: "
+                "uv sync --locked --extra s3 or pip install 'sf2loki[s3]'"
+            )
         coord_type = cfg.coordinate.type
         if coord_type in {"s3_lease", "gcs_lease"}:
             extra, module = (
@@ -1296,6 +1357,9 @@ class App:
         # and behaviour is unchanged.
         egress_governor = EgressGovernor(cfg.sink.loki.egress, state=state, metrics=metrics)
         governor = egress_governor if egress_governor.enabled else None
+        archive = (
+            build_archive(archive_cfg, metrics=metrics.archive) if archive_cfg is not None else None
+        )
 
         pipeline = Pipeline(
             sources=sources,
@@ -1309,6 +1373,8 @@ class App:
             dead_letter=dead_letter,
             dead_letter_scope=scope_for_entry,
             capture_budget_drops=cfg.sink.loki.dead_letter.include_budget_drops,
+            archive=archive,
+            archive_on_error=archive_cfg.on_error if archive_cfg is not None else "retry",
         )
 
         # Readiness degradation: a composite of independent predicates, first
@@ -1329,6 +1395,8 @@ class App:
         if degraded_checks:
             health.set_degraded_check(_composite_degraded_check(degraded_checks))
 
+        if archive is not None:
+            closers.append(archive.aclose)
         closers.extend([sink.aclose, sf_http.aclose])
 
         # Release the state store's exclusive-instance lock last, after the

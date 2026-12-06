@@ -593,6 +593,8 @@ not a permissive 777 — `sf2loki doctor`'s own FAIL hint recommends the same).
 
 Enable optional [dead-letter capture](docs/deployment/dead-letter.md) to keep permanently dropped
 Loki rows on a private persistent volume and replay them without rewinding checkpoints.
+To retain daemon events beyond Loki's retention window, use the optional
+[S3 Object Lock archive](docs/deployment/s3-archive.md).
 
 **Secret file permissions — same uid-10001 rule.** The files in `./secrets` must be *readable* by
 uid 10001 or the service crash-loops at startup with an actionable "permission denied" error. A
