@@ -80,8 +80,8 @@ tests and ships on.
 | Use case | Install | Notes |
 | --- | --- | --- |
 | **Run the daemon** (recommended) | `docker pull ghcr.io/rknightion/sf2loki:latest` | The long-running service. Multi-arch image, non-root, slim - see [Run with Docker](#run-with-docker--docker-compose). |
-| **CLI / setup tooling** | `docker run --rm ghcr.io/rknightion/sf2loki:latest --help` | The image entrypoint *is* the CLI, so `--check`, `doctor`, `backfill` and `config` run straight out of it - handy during Salesforce app setup before any infra exists. |
-| **As a library / from source** | `git clone` then `uv sync --locked` | See [Development](#development). Optional `s3`, `gcs` and `k8s` extras install with `uv sync --extra <name>`. |
+| **CLI / setup tooling** | `docker run --rm ghcr.io/rknightion/sf2loki:latest --help` | The image entrypoint *is* the CLI, so `--check`, `doctor`, `backfill`, `state`, `deadletter` and `config` run straight out of it - handy during Salesforce app setup before any infra exists. |
+| **As a library / from source** | `git clone` then `uv sync --locked` | See [Development](#development). Optional `s3`, `gcs`, `azure` and `k8s` extras install with `uv sync --extra <name>`. |
 
 ```bash
 docker run --rm ghcr.io/rknightion/sf2loki:latest --version
@@ -111,8 +111,8 @@ The service authenticates server-to-server, no interactive login. Pick one flow 
   user pre-authorisation). See [Client Credentials flow](#alternative-client-credentials-flow).
 
 Both reuse the same External Client App shell and the same integration-user permissions (step 4); the
-JWT bearer walkthrough follows. See [the auth guide](docs/getting-started.md)
-for the protocol-level detail (JWT claims, token endpoint, why each scope/toggle is set the way it is).
+JWT bearer walkthrough follows. See [Getting Started](docs/getting-started.md) for a minimal
+end-to-end Compose setup using `client_credentials`.
 
 ### 1. Generate the keypair and certificate
 
@@ -158,9 +158,9 @@ Field by field:
   at any time (refresh_token, offline_access)`**. Leave **everything else** in *Available*: `Access the
   identity URL service (id…)`, `web`, `Full access (full)`, `chatter_api`, `visualforce`, and all Data
   Cloud / platform scopes (`cdp_segment_api`, `cdp_identityresolution_api`,
-  `cdp_calculated_insight_api`, `sfap_api`, `interaction_api`, `cdp_api`). `refresh_token` is required
-  even though this flow never issues or uses a refresh token — see
-  [the auth guide](docs/getting-started.md) for why. `openid`
+  `cdp_calculated_insight_api`, `sfap_api`, `interaction_api`, `cdp_api`). Salesforce requires the
+  `refresh_token` / `offline_access` scope to authorise pre-approved JWT bearer requests even though
+  this flow never issues or uses a refresh token. `openid`
   is needed only if you leave `salesforce.org_id` unset; set `org_id` in config to avoid needing it.
 - **Introspect all Tokens** — ❌ leave unticked (authorises introspecting *every* token in the org; the
   app can already introspect its own).
@@ -173,11 +173,9 @@ Field by field:
   **Enable Device Flow** — ❌. **Enable Token Exchange Flow** — ❌.
   (Each disabled flow is one fewer way to mint a token from this app — least privilege.)
 
-**Security** — leave every default as-is (`Require secret for Web Server Flow` / `…Refresh Token Flow`
+**Security** - leave every default as-is (`Require secret for Web Server Flow` / `...Refresh Token Flow`
 / `Require PKCE` ticked; refresh-token rotation/idle-TTL/IP-allowlist and named-user JWT access tokens
-unticked). These toggles govern flows and refresh-token behaviour this connector doesn't use — see
-[the auth guide](docs/getting-started.md) if you want the
-reasoning for each.
+unticked). These toggles govern browser and refresh-token flows this connector does not use.
 
 Then: **OAuth Settings → JWT Bearer Flow → upload `server.crt`**, **Save**, and copy the **Consumer
 Key** (App Settings) → this is `salesforce.client_id`.
@@ -245,8 +243,8 @@ Simpler than JWT bearer — no keypair, certificate, or user pre-authorisation. 
 
 > Trade-off: client credentials transmits a shared secret (symmetric); JWT bearer never sends a secret
 > over the wire (asymmetric key). Both yield an access token that works identically for the Pub/Sub,
-> REST/SOQL, and EventLogFile paths. See [the auth guide](docs/getting-started.md)
-> for the protocol-level detail.
+> REST/SOQL, and EventLogFile paths. See [Configuration](docs/configuration/index.md) for every
+> `salesforce` field.
 
 ### Token lifetime and reconnect churn (ops note)
 
@@ -273,15 +271,15 @@ generated reference (every key, type, default, and description).
 Both `config.example.yaml` and `docs/config-reference.md` are **generated from the Pydantic config
 schema** — do not hand-edit them. Regenerate after changing config models with `just gen-config`, or
 run `just gen` for every committed generated artifact. The
-[CLI reference](docs/reference/cli.md#sf2loki-config-examplereferenceschema) shows how to print either
-file without regenerating it. CI fails the build if either file drifts from the schema.
+[CLI reference](docs/reference/cli.md#sf2loki-config-examplereferenceschemahelm-values) shows how to print any
+generated artifact without regenerating it. CI fails the build if any generated file drifts from the schema.
 
 ```bash
 # run locally against a config file
 uv run --locked python -m sf2loki --config config.example.yaml
 
 # validate config + wiring (secrets, label allowlist, source-overlap guard) without
-# any network calls — exits 0 (ok) or 1 (invalid)
+# any network calls - exits 0 (ok) or 2 (invalid config)
 uv run --locked python -m sf2loki --config config.example.yaml --check
 ```
 
@@ -339,8 +337,8 @@ reachability, reports which configured EventLogFile types the org has actually p
 and pushes exactly **one** test log line to Loki (labelled `source=sf2loki-doctor`) to confirm the
 write path end-to-end. It also checks [access to state and lease files](docs/reference/cli.md#sf2loki-doctor)
 without changing them. Exits `0` if nothing FAILed (WARNs are fine, for example when the org
-hasn't produced a configured EventType), `1` if anything FAILed. Add `--json` for machine-readable
-output in CI.
+hasn't produced a configured EventType), `1` if anything FAILed, or `2` on invalid config or org
+selection. Add `--json` for machine-readable output in CI (and `--all-orgs` for multi-org configs).
 
 Checks run in order, and later checks that depend on an earlier one SKIP automatically instead of
 failing confusingly — e.g. if `auth` FAILs, `permissions`/`pubsub`/`entitlement`/`limits` all report
@@ -512,8 +510,9 @@ workload identity and secret mount setup.
 `sf2loki backfill` is a one-shot CLI for pushing historical EventLogFile data into Loki — useful
 when you enable ingestion on an org that already has weeks of ELF history you want in Grafana, or
 to refill a gap after an outage. It reads the same config file as the daemon but keeps its own
-checkpoint file (a `-backfill` sibling of `state.file.path`), so it's safe to run alongside the
-running service and is resumable if interrupted.
+checkpoint document in the configured state store (`-backfill` appended to the file, S3, GCS or
+Azure target; see [Backfill checkpoints](docs/deployment/state.md#backfill-checkpoints)), so it's
+safe to run alongside the running service and is resumable if interrupted.
 
 ```bash
 sf2loki --config config.yaml backfill --since 2026-05-01 --until 2026-06-01 \
@@ -549,14 +548,20 @@ successfully pushed file — already-pushed files are not re-downloaded. If a ru
 label strategy (byte-identical lines dedup in Loki); in `--ingest-timestamps` mode a rare
 retry-related duplicate won't dedup — acceptable for a one-shot backfill tool.
 
-The command prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls
-used, elapsed time) and exits `1` only if Loki pushes fail persistently (10 consecutive failures) —
-a transient Salesforce or Loki hiccup is retried automatically.
+The command prints a summary on exit (files processed, rows attempted/pushed/dropped/delivery-unknown,
+bytes pushed, API calls used, elapsed time) and exits `0` on completion, `1` on persistent Loki push
+failures (10 consecutive failures), org-ID resolution failure, or `--dry-run` preview failure, and `2`
+on invalid config or arguments - transient Salesforce or Loki hiccups are retried automatically.
 
 ## Run with Docker / docker-compose
 
-The container is the primary run target (alongside ECS). The image is slim, runs as a non-root user,
-and exposes `:8080` (`/healthz`, `/readyz`). Metrics are pushed via OTLP, so there is no scrape port.
+The container is the primary run target (alongside ECS). The image is slim, runs as a non-root user
+(uid `10001`, with root-owned `/app`), and exposes `:8080` (`/healthz`, `/readyz`, `/statusz`).
+Metrics and stage traces push via OTLP, so there is no scrape port. `docker-compose.yml` ships
+hardened defaults (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and a `/tmp`
+`tmpfs` for EventLogFile spools over 8 MiB) - see
+[Deployment & Operations](docs/deployment/index.md#docker-docker-compose) for spool sizing and
+2.0.0 migration notes.
 
 Every push to `main` publishes a multi-arch image to GHCR (`ghcr.io/rknightion/sf2loki:main`, plus
 `:main-<sha>`); releases add semver + `:latest`. The compose file pulls **`:latest`** by default, so
@@ -576,9 +581,9 @@ edge image instead — it can carry unreleased and breaking changes, so it's opt
 default. `SF2LOKI_TAG=main-<sha>` pins a specific edge build.
 
 **Upgrades.** Releases are semver'd by [release-please](https://github.com/googleapis/release-please)
-from conventional commits — check the [CHANGELOG](CHANGELOG.md) for a `feat!:`/`BREAKING CHANGE:`
-entry between your current and target version before bumping `:latest`, the same way you'd check
-any other dependency's major-version notes.
+from conventional commits - check the [CHANGELOG](CHANGELOG.md) and the
+[2.0.0 upgrade guide](docs/changelog.md#upgrading-to-200) for breaking changes before bumping
+`:latest`.
 
 [`docker-compose.yml`](docker-compose.yml) mounts [`config.docker.yaml`](config.docker.yaml) (no
 secrets — env-driven via `${VAR}` + `*_file`) at `/etc/sf2loki/config.yaml` and `./secrets` (the
@@ -612,9 +617,10 @@ when Loki pushes have been failing continuously for longer than
 `service.unready_after_sink_failing` (default 15m; 0 disables) — data is checkpointed and retried,
 so this signals "degraded, surface me", not "restart me"; `/healthz` deliberately stays 200 through
 a Loki outage. Docker/ECS collapse container health into a single signal for a **standalone**
-instance, so they should probe `/readyz` — the Dockerfile `HEALTHCHECK` already does. For **ECS**,
-set the task definition `healthCheck` to `CMD-SHELL curl -f http://localhost:8080/readyz || exit 1`
-with a `startPeriod` (~20s) covering normal startup, and mark the container `essential: true` so a
+instance, so they should probe `/readyz` - the Dockerfile `HEALTHCHECK` already does. For **ECS**,
+the `python:3.15-slim` image does not ship `curl`, so use Python in the task definition `healthCheck`:
+`CMD-SHELL python -c "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=2).status == 200 else 1)"`
+(or `/healthz` on an HA replica; see below) with a `startPeriod` (~20s) covering normal startup, and mark the container `essential: true` so a
 fast-fail (e.g. bad Salesforce credentials → process exits) restarts the task. Also set `stopTimeout`
 to cover the shutdown drain — ECS's default (30s) is borderline against `service.shutdown_grace`
 (25s) plus the app's own ~5s closer budget; raise `stopTimeout` to at least 35s (mirroring the
@@ -738,7 +744,9 @@ observability/`kubectl describe` but never read back for staleness math, so cros
 skew cannot cause a premature (or delayed) takeover. The state store must still be shared (the
 remote store above) so the standby resumes from the leader's checkpoints.
 
-The pod's ServiceAccount needs `get`/`create`/`update` on `leases` in the coordinator's namespace:
+The pod's dedicated ServiceAccount needs `get` and `update` scoped to the Lease name plus `create`
+on `leases` in the coordinator's namespace (the Helm chart refuses to bind HA lease RBAC to the
+shared `default` ServiceAccount):
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -749,11 +757,18 @@ metadata:
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "create", "update"]
+    resourceNames: ["sf2loki-leader"]
+    verbs: ["get", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
 ```
 
-Bind it to the pod's ServiceAccount with a `RoleBinding`, and set `identity` (or rely on the default
-`$HOSTNAME` = pod name) so each replica writes a distinct `holderIdentity`.
+Bind it to the pod's dedicated ServiceAccount with a `RoleBinding`, and set `identity` (or rely on
+the default `$HOSTNAME` = pod name) so each replica writes a distinct `holderIdentity`. If you pair
+`k8s_lease` with a shared `state.store: file`, pre-provision an unheld Lease with
+`spec.leaseTransitions: 0` so epoch fencing can verify leadership; see
+[Kubernetes Lease recovery with file checkpoints](docs/deployment/high-availability.md#kubernetes-lease-recovery-with-file-checkpoints).
 
 A production Helm chart (Deployment, ServiceAccount + the Role/RoleBinding above, probes, PDB,
 resource requests/limits, optional NetworkPolicy/External-Secrets) lives in

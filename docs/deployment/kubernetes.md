@@ -11,9 +11,9 @@ that renders the ServiceAccount, Deployment, Service, PodDisruptionBudget, and
 
 - Kubernetes >= 1.21 (the chart's floor is `policy/v1` PodDisruptionBudget).
 - Helm 3.x or later with OCI registry support (built in since Helm 3.8).
-- A Salesforce connected app (JWT bearer or client_credentials) and a Loki push
-  endpoint — see [Configuration](../configuration/index.md) if you haven't set
-  these up yet.
+- A Salesforce External Client App (or legacy Connected App) configured for JWT bearer
+  or `client_credentials` and a Loki push endpoint - see
+  [Configuration](../configuration/index.md) if you have not set these up yet.
 
 ## Quick install (single instance)
 
@@ -21,7 +21,7 @@ The chart is published to GHCR as an OCI artifact and cosign-signed by the
 shared container-publish pipeline:
 
 ```bash
-helm show values oci://ghcr.io/rknightion/charts/sf2loki --version 0.2.0
+helm show values oci://ghcr.io/rknightion/charts/sf2loki --version 2.0.0
 ```
 
 Write a `my-values.yaml` with your Salesforce/Loki config (see
@@ -29,16 +29,24 @@ Write a `my-values.yaml` with your Salesforce/Loki config (see
 
 ```bash
 helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-  --version 0.2.0 \
+  --version 2.0.0 \
   -n sf2loki --create-namespace \
   -f my-values.yaml
 ```
 
 This installs a **single replica**, `coordinate.type: noop`, and
-`state.store: file` on an emptyDir — fine for one instance, but the state is
+`state.store: file` on an emptyDir - fine for one instance, but the state is
 lost if the pod is rescheduled onto a different node. Point `state.store` at
 `s3`, `gcs` or `azure` even for a single-instance deployment if you want checkpoints to
-survive a pod replacement; it's required for HA regardless (see below).
+survive a pod replacement; it is required for HA regardless (see below).
+
+!!! note "Optional extras are not baked into the published image"
+    `ghcr.io/rknightion/sf2loki` ships with core dependencies only. Using
+    `coordinate.type: k8s_lease` or a remote state backend (`s3`, `gcs`, `azure`)
+    requires building a small derived image with the needed extras installed and
+    pointing `image.repository` / `image.tag` at it - see
+    [Installation](../installation.md) and the
+    [chart README](https://github.com/rknightion/sf2loki/tree/main/deploy/helm).
 
 ## Configuration
 
@@ -58,7 +66,7 @@ Values pass through two independent knobs:
 
   ```bash
   helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-    --version 0.2.0 -n sf2loki --create-namespace \
+    --version 2.0.0 -n sf2loki --create-namespace \
     --set-file configOverride=./config.yaml \
     -f my-values.yaml
   ```
@@ -78,7 +86,7 @@ ways to get them there:
 
    ```bash
    helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-     --version 0.2.0 -n sf2loki --create-namespace \
+     --version 2.0.0 -n sf2loki --create-namespace \
      --set secrets.create=true \
      --set-file secrets.data.server\.key=./server.key \
      --set-file secrets.data.loki-token=./loki-token \
@@ -121,7 +129,7 @@ config:
       namespace: ${POD_NAMESPACE}   # injected via the downward API — leave as-is
       name: sf2loki-leader          # must equal ha.leaseName
   state:
-    store: s3   # or gcs — file is a per-pod emptyDir, INVALID for HA
+    store: s3   # or gcs / azure; file is a per-pod emptyDir, INVALID for HA
     s3:
       bucket: my-sf2loki-state-bucket
       key: sf2loki/state.json
@@ -129,11 +137,18 @@ config:
 
 `ha.enabled: true` additionally renders:
 
-- **Lease RBAC** — a namespace-scoped `Role`/`RoleBinding` granting
-  `get`/`create`/`update` on `coordination.k8s.io` `leases`, nothing
-  cluster-wide.
-- **Anti-affinity + topology spread** — best-effort host and zone spread so a
+- **Lease RBAC** - a namespace-scoped `Role`/`RoleBinding` granting `get` and
+  `update` scoped by `resourceNames` to `ha.leaseName`, plus `create` on
+  `coordination.k8s.io` `leases`, nothing cluster-wide. The chart refuses to
+  render HA lease RBAC against the shared `default` ServiceAccount: leave
+  `serviceAccount.create: true` (default) or supply a dedicated
+  `serviceAccount.name`.
+- **Anti-affinity + topology spread** - best-effort host and zone spread so a
   single node/AZ failure can't take out both replicas.
+
+If you pair `k8s_lease` with a shared `state.store: file` instead of object
+storage, pre-provision the unheld Lease with `spec.leaseTransitions: 0` before
+startup; see [Kubernetes Lease recovery with file checkpoints](high-availability.md#kubernetes-lease-recovery-with-file-checkpoints).
 
 See [High Availability](high-availability.md) for the coordinator model and
 [State & Checkpoints](state.md) for the remote backend details.
@@ -172,13 +187,22 @@ and the Kubernetes API when `ha.enabled`).
 
 ## Upgrades & uninstall
 
-**Breaking change in 2.0.0:** the Helm chart no longer mounts a Kubernetes API token on a
-default install. Before upgrading, set `serviceAccount.automount: true` if an extra container
-or another custom integration relies on the previously implicit token mount.
+**Breaking changes in 2.0.0** (see also [Upgrading to 2.0.0](../changelog.md#upgrading-to-200)):
+
+- **Kubernetes API token mount:** the chart no longer mounts the API token on a
+  default single-instance install. Set `serviceAccount.automount: true` before
+  upgrading if a sidecar or custom integration relies on the old implicit mount.
+- **Dedicated ServiceAccount for HA:** `ha.enabled: true` refuses to render if
+  the resolved ServiceAccount is `default`. Keep `serviceAccount.create: true`
+  or provide a dedicated `serviceAccount.name`.
+- **Security-context render guard:** setting `securityContext.privileged: true`,
+  `securityContext.allowPrivilegeEscalation: true`, `podSecurityContext.runAsNonRoot: false`,
+  or `podSecurityContext.runAsUser: 0` now fails the render unless you also set
+  `unsafeAllowPrivilegedSecurityContext: true`.
 
 ```bash
 helm upgrade sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-  --version <new-version> -n sf2loki -f my-values.yaml
+  --version 2.0.0 -n sf2loki -f my-values.yaml
 ```
 
 A config change rolls the pods via the checksum annotation

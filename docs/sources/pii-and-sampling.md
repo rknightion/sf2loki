@@ -1,10 +1,11 @@
 # PII redaction & sampling
 
-Every source (`pubsub`, `eventlog_objects`, `eventlogfile`) can redact or filter each decoded
+Every source (`pubsub`, `eventlog_objects`, `eventlogfile`, `apexlog`) can redact or filter each decoded
 payload with declarative **transform rules**, and shed volume with deterministic **sampling**.
-Both run at the source decode boundary — before field routing, label promotion, and timestamp
-extraction — so a redacted column is redacted everywhere downstream: the JSON log line,
-structured metadata, and the fallback timestamp.
+Both run at the source decode boundary - before field routing, label promotion, and timestamp
+extraction - so a redacted column is redacted everywhere downstream: the JSON log line,
+structured metadata, and the fallback timestamp. For `apexlog`, transforms run on the log's
+metadata fields only and do **not** redact the raw debug-log body shipped as the log line.
 
 ## Transform rules
 
@@ -35,15 +36,16 @@ sources:
       - action: drop_field
         fields: [SOQL_QUERY]           # free-text SOQL can carry PII in literals
       - action: drop_row
-        name: drop-monitoring-user     # -> rows_filtered{rule="drop-monitoring-user"}
+        name: drop-monitoring-user     # -> sf2loki_rows_filtered{rule="drop-monitoring-user"}
         match: {USER_NAME: "monitoring@*"}
 ```
 
 !!! warning "Always salt hash rules"
     Set `sources.transform_salt` (or `transform_salt_file`) whenever any `hash` rule is
     configured. Unsalted hashes of low-entropy values (IPs, usernames) are trivially reversible
-    by rainbow table. The salt is deployment-wide, so the same input hashes identically across
-    sources and restarts — correlation stays intact.
+    by rainbow table. In single-org mode the salt applies across all sources and restarts; in
+    multi-org mode `sources` is per-org (`orgs[].sources.transform_salt`), so set the same
+    salt across orgs if you want cross-org correlation.
 
 `drop_field` of a column promoted to an ELF stream label is rejected at config load — it would
 silently drop the label. Use `hash`/`mask` instead; a pseudonymised label is fine. See
@@ -61,6 +63,7 @@ intact. Sampling is applied *after* transforms. A sampled-out row is counted in
 | `sources.eventlogfile.event_types[].sample` | Per ELF type; wildcard-discovered types inherit the `*` entry's `sample`. |
 | `sources.eventlog_objects.objects[].sample` | Per polled object. |
 | `sources.pubsub.sample` | `{topic-glob: rate}`, first matching glob wins. |
+| `sources.apexlog.sample` | Per-source keep-fraction, deterministic by log `Id`. |
 
 ```yaml
 sources:
@@ -74,15 +77,15 @@ sources:
 
 **Caveats and invariants:**
 
-- Sampling and `drop_row` **still advance checkpoints**. A dropped Pub/Sub event commits its
-  replay id via a checkpoint-only entry; a dropped SOQL-polled record still enters the dedup
-  id-window; a dropped ELF row still lets the file's checkpoint advance. Nothing gets stuck
-  re-fetching dropped data.
-- Sampling is **lossy** — sampled-out data is gone, not delayed. Use the rate caps or daily byte
+- Sampling and `drop_row` **still advance checkpoints** on standard sources. Even when an
+  entire file, page or stream chunk is dropped or sampled out, each source emits a
+  checkpoint-only entry so the cursor commits cleanly instead of re-fetching dropped data on
+  restart.
+- **Managed Pub/Sub subscriptions:** `sources.pubsub.sample` (< `1.0`) and `drop_row`
+  transforms are rejected at config load when `sources.pubsub.managed_subscriptions` is
+  configured, because managed subscriptions only commit delivered records.
+- Sampling is **lossy** - sampled-out data is gone, not delayed. Use the rate caps or daily byte
   budget in [Cost Controls](cost-controls.md) for lossless volume control instead.
-- If a source's entire tail (the last file / page / stream chunk) is dropped/sampled-out, that
-  segment's advanced checkpoint isn't persisted until the next emitted entry; on restart it's
-  deterministically re-fetched and re-dropped (no data loss, minor rework).
 - **Backfill** applies the same `sources.eventlogfile.transforms` (backfilled history never leaks
-  fields the live path redacts) but does **not** sample — a backfill is an explicit, bounded
+  fields the live path redacts) but does **not** sample - a backfill is an explicit, bounded
   operation; narrow it with `--since`/`--until`/`--event-types` instead.

@@ -47,9 +47,11 @@ the duplication is deliberate. See [Sources: one category, one source](sources/i
 ### Can I ingest more than one Salesforce org?
 
 Yes - swap the top-level `salesforce:`/`sources:` config for an `orgs:` list. Each org keeps its
-own connection, API limits, and checkpoint-key prefix in one shared Loki sink, and one org's auth
-outage doesn't stop the others. See [Configuration](configuration/index.md#salesforce-orgs-connection-and-org-selection)
-and [Presets](configuration/presets.md) for a worked example.
+own connection, API limits, and checkpoint-key prefix, and can either share the deployment Loki
+sink or specify a per-org `orgs[].sink` destination and credentials; one org's auth outage doesn't
+stop the others. See [Configuration](configuration/index.md#salesforce-orgs-connection-and-org-selection),
+[Per-org Loki routes](configuration/index.md#per-org-loki-routes), and
+[Presets](configuration/presets.md) for a worked example.
 
 ### Why does a `*_file` secret path or `${ENV}` reference fail at startup instead of just warning?
 
@@ -70,9 +72,11 @@ other three. See [Sources](sources/index.md).
 ### Why don't I see `user_id` or `source_ip` as a Loki label?
 
 Deliberately excluded. Only a fixed allowlist (`job`, `service_name`, `source`, `event_type`,
-`sf_org_id`, `environment`, `org`) is ever promoted to a stream label; a startup guard rejects
-anything else. High-cardinality fields travel in structured metadata or the JSON line instead,
-which is what keeps active Loki streams in roughly the 30-90 range regardless of event volume. See
+`sf_org_id`, `environment`, `org`) is promoted by default; a startup guard rejects anything else in
+`sink.loki.labels` (with narrow opt-in exceptions for bounded EventLogFile promoted columns via
+`sources.label_value_limit` and `backfill="true"` on event-time backfills). High-cardinality fields
+travel in structured metadata or the JSON line instead, which is what keeps active Loki streams
+bounded regardless of event volume. See
 [Architecture: label / cardinality strategy](architecture.md#label-cardinality-strategy).
 
 ### Can I redact PII before it reaches Loki?
@@ -85,9 +89,12 @@ like IPs are trivially reversible by rainbow table. See
 
 ### If I sample or drop rows, does the checkpoint still advance?
 
-Yes - sampling and `drop_row` still commit checkpoints, so nothing gets stuck re-fetching data you
-deliberately discarded. Sampling is lossy (the data is gone, not delayed); use the rate caps or
-daily byte budget instead if you want lossless volume control. See
+Yes on standard sources - sampling and `drop_row` still commit checkpoints, so nothing gets stuck
+re-fetching data you deliberately discarded. The exception is Pub/Sub
+[managed subscriptions](sources/pubsub.md#managed-subscriptions-beta), where `sample` (< `1.0`) and
+`drop_row` are rejected at config load because managed cursors only commit delivered records.
+Sampling is lossy (the data is gone, not delayed); use the rate caps or daily byte budget instead
+if you want lossless volume control. See
 [PII Redaction & Sampling: sampling](sources/pii-and-sampling.md#sampling) and
 [Cost Controls](sources/cost-controls.md).
 
@@ -126,10 +133,28 @@ so there's no data loss, just reconnect churn. See
 
 ### A source's checkpoint looks stuck - how do I unstick it?
 
-Find the key with `sf2loki state show` (checkpoint keys map from the `source`/`object` labels on
-`sf2loki_watermark_timestamp_seconds`, e.g. `eventlog_objects:LoginEvent`), then use
-`sf2loki state set` or `sf2loki state delete` to move it past a poison record. Treat it as a tool
-of last resort once logs and permissions are ruled out. See [State & Checkpoints](deployment/state.md).
+Find the key with `sf2loki --config config.yaml state show` (checkpoint keys map from the
+`source`/`object` labels on `sf2loki_watermark_timestamp_seconds`, e.g.
+`eventlog_objects:LoginEvent`), then use `state set` or `state delete` to move it past a poison
+record (or `state export`/`import` to migrate backends). With any HA coordinator configured, stop
+all replicas first and pass `--force`. Treat manual edits as a last resort once logs and
+permissions are ruled out. See [State & Checkpoints](deployment/state.md).
+
+### Is there a Helm chart or support for stateless checkpoint backends?
+
+Yes - sf2loki publishes a cosign-signed OCI Helm chart at `oci://ghcr.io/rknightion/charts/sf2loki`
+([Kubernetes](deployment/kubernetes.md)) and supports `file`, `s3`, `gcs` and `azure` checkpoint
+stores ([State & Checkpoints](deployment/state.md)). Remember that the published container image
+omits optional extras, so remote state backends and `k8s_lease` need a derived image with those
+extras installed.
+
+### Can sf2loki capture permanently rejected Loki rows or archive raw events?
+
+Yes - enable `sink.loki.dead_letter` to spool permanently dropped entries locally and replay them
+with `sf2loki deadletter replay` ([Recover Loki Drops](deployment/dead-letter.md)), and enable
+`sink.archive` to write daemon events to an immutable S3 Object Lock bucket
+([S3 Object Lock Archive](deployment/s3-archive.md)). For pipeline bottleneck diagnostics, enable
+opt-in OTLP [stage traces](observability/traces.md).
 
 ## Security
 

@@ -18,7 +18,7 @@ import textwrap
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
-from typing import Any, Union, get_args, get_origin
+from typing import Annotated, Any, Union, get_args, get_origin
 
 from pydantic import BaseModel, SecretStr
 from pydantic.fields import FieldInfo
@@ -62,7 +62,9 @@ def _fmt_duration(td: timedelta) -> str:
 def _is_secret_field(name: str, annotation: Any) -> bool:
     if _unwrap_optional(annotation) is SecretStr:
         return True
-    return name.endswith("_file") and ("secret" in name or "key" in name or "token" in name)
+    return name.endswith("_file") and any(
+        marker in name for marker in ("secret", "key", "token", "salt")
+    )
 
 
 def _is_inline_secret_field(annotation: Any) -> bool:
@@ -364,6 +366,11 @@ def _fmt_type(annotation: Any) -> str:
     inner = _unwrap_optional(annotation)
     origin = get_origin(inner)
 
+    if origin is Annotated:
+        args = get_args(inner)
+        if args:
+            return _fmt_type(args[0])
+
     if origin is not None:
         args = get_args(inner)
         if origin is list:
@@ -399,11 +406,11 @@ def _render_field_row(name: str, field: FieldInfo) -> str:
     if _is_secret_field(name, annotation):
         # Never render real secret material or a filesystem placeholder here.
         default_str = "*(secret)*"
-    elif _is_model_type(annotation) or _list_item_model_type(annotation) is not None:
+    elif _is_model_type(annotation) or _list_item_model_type(annotation) is not None or is_required:
         default_str = ""
     else:
-        value = _resolve_value(field)
-        default_str = _fmt_scalar(value) if value is not None else "null"
+        default = field.get_default(call_default_factory=True)
+        default_str = "" if default is PydanticUndefined else _fmt_scalar(default)
 
     description = _md_escape(_first_line(field.description))
     required_str = "yes" if is_required else "no"

@@ -13,7 +13,7 @@ tests and ships on.
 | Use case | Install | Notes |
 | --- | --- | --- |
 | **Run the daemon** (recommended) | `docker pull ghcr.io/rknightion/sf2loki:latest` | The long-running service. Multi-arch image, non-root, slim. |
-| **CLI / setup tooling** | `docker run --rm ghcr.io/rknightion/sf2loki:latest --help` | The image entrypoint *is* the CLI, so `--check`, `doctor`, `backfill` and `config` run straight out of it - handy during Salesforce app setup before any infra exists. |
+| **CLI / setup tooling** | `docker run --rm ghcr.io/rknightion/sf2loki:latest --help` | The image entrypoint *is* the CLI, so `--check`, `doctor`, `backfill`, `state`, `deadletter` and `config` run straight out of it - handy during Salesforce app setup before any infra exists. |
 | **As a library / from source** | `git clone` then `uv sync --locked` | See [From source (uv)](#from-source-uv). Optional `s3`, `gcs`, `azure` and `k8s` extras for the non-default checkpoint stores and the Kubernetes-Lease coordinator, installed with `uv sync --extra <name>`. |
 
 ```bash
@@ -41,8 +41,11 @@ surfaces (`doctor`, `--check`, `backfill`) you run by hand around setup and trou
 
 Every push to `main` publishes a multi-arch image to GHCR (`ghcr.io/rknightion/sf2loki:main`,
 plus `:main-<sha>`); releases add semver tags and `:latest`. The container is slim, runs as a
-non-root user (uid 10001), and exposes `:8080` for `/healthz` and `/readyz` — metrics push over
-OTLP, so there is no scrape port.
+non-root user (uid 10001), and exposes `:8080` for `/healthz`, `/readyz` and `/statusz` - metrics
+and traces push over OTLP, so there is no scrape port. The shipped `docker-compose.yml` mounts the
+root filesystem read-only (`read_only: true`), drops all Linux capabilities (`cap_drop: [ALL]`),
+sets `no-new-privileges:true`, and adds a `/tmp` `tmpfs` for EventLogFile spools (see
+[Deployment & Operations](deployment/index.md#docker-docker-compose)).
 
 ```bash
 # run the published :latest release image — non-secret values from .env.dev, secrets from ./secrets
@@ -56,9 +59,8 @@ Set `SF2LOKI_TAG=main` (e.g. in `.env.dev`) to track the rolling edge build inst
 
 !!! warning "Check the changelog before bumping `:latest`"
     Releases are semver'd by [release-please](https://github.com/googleapis/release-please) from
-    conventional commits. Check the repository's changelog for a `feat!:` / `BREAKING CHANGE:`
-    entry between your current and target version before upgrading, the same way you'd check any
-    other dependency's major-version notes.
+    conventional commits. Check the [Changelog & 2.0.0 upgrade guide](changelog.md) for any
+    `feat!:` / `BREAKING CHANGE:` entry between your current and target version before upgrading.
 
 ### Volumes and permissions
 

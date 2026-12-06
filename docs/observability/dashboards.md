@@ -12,12 +12,13 @@ There is no generator and no drift gate for these — edit the JSON directly.
 | Overview | [`sf2loki-overview.json`](https://github.com/rknightion/sf2loki/blob/main/deploy/grafana/dashboards/sf2loki-overview.json) | All sources: event volumes, top users/IPs, orgs |
 | Security & access | [`sf2loki-security-access.json`](https://github.com/rknightion/sf2loki/blob/main/deploy/grafana/dashboards/sf2loki-security-access.json) | Login/Logout events: failures, geo, TLS, top users |
 | API & integration | [`sf2loki-api-integration.json`](https://github.com/rknightion/sf2loki/blob/main/deploy/grafana/dashboards/sf2loki-api-integration.json) | ApiTotalUsage/RestApi/Bulk/Composite events plus Salesforce org limits |
-| Apex performance | [`sf2loki-apex-performance.json`](https://github.com/rknightion/sf2loki/blob/main/deploy/grafana/dashboards/sf2loki-apex-performance.json) | ApexCallout events, run-time/CPU/DB-time percentiles, error reports |
+| Apex performance | [`sf2loki-apex-performance.json`](https://github.com/rknightion/sf2loki/blob/main/deploy/grafana/dashboards/sf2loki-apex-performance.json) | `ApexCallout` counts, error rate, duration percentiles and status; `RUN_TIME` p95, `DB_TOTAL_TIME` average and `Report` row counts |
 | Connector health | [`sf2loki-connector-health.json`](https://github.com/rknightion/sf2loki/blob/main/deploy/grafana/dashboards/sf2loki-connector-health.json) | The connector's own OTLP self-observability (see [Metrics](metrics.md)) |
 
-The four SF-data dashboards query **Loki** (the ingested Salesforce events);
-`sf2loki-connector-health.json` queries **Prometheus** (the OTLP metrics
-sf2loki emits about itself).
+Three SF-data dashboards query **Loki** (the ingested Salesforce events);
+`sf2loki-api-integration.json` binds **both** Loki and Prometheus (events plus
+Salesforce org limits); and `sf2loki-connector-health.json` queries **Prometheus**
+(the OTLP metrics sf2loki emits about itself).
 
 ## Datasource binding
 
@@ -40,8 +41,8 @@ datasources — they embed the Grafana Cloud UIDs `grafanacloud-logs` /
 - **Loki's 500-series cap** — very-high-cardinality breakdowns (e.g. per API
   resource) aren't feasible as instant queries; those panels use a
   lower-cardinality dimension (users, families) instead.
-- **Fixed label allowlist** — panels only filter/group on
-  `job`/`source`/`event_type`/`sf_org_id`/`environment`/`org`; everything
+- **Fixed label allowlist** - panels only filter/group on
+  `job`/`service_name`/`source`/`event_type`/`sf_org_id`/`environment`/`org`; everything
   else lives in the JSON line body and is pulled out with scoped `| json`.
 - **Connector-health panels query suffixed metric names** —
   `sf2loki_events_ingested_total`, `sf2loki_ingest_lag_seconds_bucket`, etc.

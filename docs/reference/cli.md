@@ -2,8 +2,9 @@
 
 The `sf2loki` executable has one top-level command that runs the daemon, plus subcommands for
 setup, preflight, and operations. From a source checkout, use `uv run --locked python -m sf2loki`
-in place of the installed executable. All subcommands accept `--config PATH` (default: env vars +
-built-in defaults, no file).
+in place of the installed executable. Pass `--config PATH` **before** the subcommand
+(`sf2loki --config config.yaml <subcommand> ...`); only `deadletter list` and `deadletter replay`
+also accept `--config` after the subcommand. Without `--config`, env vars and built-in defaults apply.
 
 ```console
 $ sf2loki --help
@@ -14,7 +15,7 @@ $ sf2loki --help
 | Flag | Description |
 |---|---|
 | `--version` | Print the installed version and exit. |
-| `--config PATH` | YAML config file. Env vars override file values; built-in defaults apply if omitted entirely. |
+| `--config PATH` | YAML config file (place before the subcommand). Env vars override file values; built-in defaults apply if omitted entirely. |
 | `--check` | Validate config and wiring (secrets resolve, labels are legal, sources don't overlap) with no network calls, then exit. Only applies when no subcommand is given. |
 
 ## Exit codes
@@ -28,7 +29,7 @@ loaded/selected, but uses exit **1** for a live-preflight check FAIL on an other
 |---|---|
 | `0` | Success (or `--check`/`doctor` passed with no FAIL). |
 | `1` | `doctor` found at least one FAIL. `backfill` failed, or its preview could not finish listing. `deadletter list` or `replay` could not complete, or `replay` had rows Loki permanently rejected. A `state` operation failed (state file locked, HA coordinator refusal without `--force`, write conflict, corrupt checkpoint document, or a store error). |
-| `2` | Config/wiring error — bad secrets, invalid YAML, source overlap, bad org selection. `deadletter` and `state` also return `2` when the config cannot be loaded. |
+| `2` | Config, wiring or CLI-input error - bad secrets, invalid YAML, source overlap, bad org selection, invalid arguments (including `--json` without `--dry-run` on `backfill`), missing optional state-backend extra, unreadable/unwritable backfill state directory, or invalid stdin JSON / reserved `__fence_epoch__` key on `state import`. |
 
 ## `sf2loki` (run the daemon)
 
@@ -55,7 +56,9 @@ sf2loki --check --config config.yaml
 
 Live end-to-end preflight: authenticates for real, checks the integration user's permissions,
 probes Pub/Sub topic reachability, reports which configured EventLogFile types the org has
-produced files for, and pushes a synthetic test line to Loki. The probe uses deployment labels
+produced files for, checks ApexLog `TraceFlag` presence, transforms, labels, org limits, URL
+userinfo hygiene, OTLP telemetry/traces, dead-letter spool and S3 archive (when configured), and
+pushes a synthetic test line to Loki. The probe uses deployment labels
 and `source=sf2loki-doctor`. With one org selected, it also uses that org's label defaults
 (omitting an unknown `sf_org_id`). With `--all-orgs` on a named-org deployment, the line has no
 per-org identity. The probe carries a sample metadata field when any checked org has an enabled
@@ -149,8 +152,8 @@ Upgrading does not relabel those records or reset backfill checkpoints. If you d
 replay that history, new pushes use the new label set and can duplicate records across
 streams.
 
-A real run prints a summary on exit (files processed, rows pushed/dropped, bytes pushed, API calls
-used, elapsed time).
+A real run prints a summary on exit (files processed, rows attempted/pushed/dropped/delivery-unknown,
+bytes pushed, API calls used, elapsed time).
 
 ### Preview a historical window
 
@@ -213,7 +216,7 @@ if Loki permanently rejects any rows. It never changes checkpoints. See the
 |---|---|---|
 | `files...` | `replay` | Pending segment files to replay. Default: all pending segments. |
 | `--dry-run` | `replay` | Validate the selected segments and report the row count without sending. |
-| `--config PATH` | `list`, `replay` | YAML config file, as for every subcommand. |
+| `--config PATH` | `list`, `replay` | YAML config file (accepted here as well as before `deadletter`). |
 
 ## `sf2loki state`
 
@@ -221,8 +224,13 @@ Inspects, repairs and migrates checkpoints in the configured state store. See th
 [state runbook](../deployment/state.md) for stuck-watermark recovery walkthroughs.
 
 State subcommands refuse by default when the config selects an HA coordinator.
-`--force` bypasses that refusal and the file store's exclusive lock. Stop the leader
+All five subcommands (`show`, `set`, `delete`, `export`, `import`) accept `--force`
+to bypass that refusal and the file store's exclusive lock. Stop the leader
 and all standbys before using it.
+
+`state set` and `state delete` refuse the reserved `__fence_epoch__` key (exit `1`),
+except `state set __fence_epoch__ <non-negative int> --force` on a file store for
+[fence-epoch repair](../deployment/high-availability.md#recovering-a-file-lease-or-fence-epoch).
 
 ### `state show`
 
@@ -258,7 +266,12 @@ sf2loki --config config.yaml state delete 'pubsub:/event/LoginEventStream'
 
 ### `state export` and `state import`
 
-Export writes a JSON checkpoint document to stdout. Import reads that format from
-stdin and merges it into the configured store. Use `--if-empty` to avoid merging
-into a target that already has checkpoints. See the
-[offline migration procedure](../deployment/state.md#migrating-state-backends).
+Export writes a JSON checkpoint document to stdout (excluding `__fence_epoch__`). Import reads
+that format from stdin and merges it into the configured store.
+
+| Flag | Applies to | Description |
+|---|---|---|
+| `--force` | `export`, `import` | Bypass the exclusive state-file lock and the HA refusal. |
+| `--if-empty` | `import` | Refuse if the target store already contains checkpoints. |
+
+See the [offline migration procedure](../deployment/state.md#migrating-state-backends).

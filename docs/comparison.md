@@ -5,7 +5,7 @@ description: A factual, dated account of how sf2loki differs from Salesforce Eve
 
 # Why This Shipper
 
-*Last reviewed: 2026-08.*
+*Last reviewed: 2026-12.*
 
 There is more than one way to get Salesforce Event Monitoring data somewhere useful, and for
 some orgs the built-in answer is the whole answer. This page states what `sf2loki` does
@@ -46,9 +46,10 @@ labels would create a stream for each distinct value. Select those fields as
 [structured metadata](sources/index.md#label-cardinality-discipline) instead so you can filter
 on them without multiplying streams.
 
-**HA that respects the API's actual constraint.** Salesforce allows one Pub/Sub subscriber,
-so the model is active-passive with a file lease or a Kubernetes `Lease`, not active-active.
-A crashed leader fails over without a second instance double-delivering. See
+**HA that respects the API's actual constraint.** The Salesforce Pub/Sub API has no
+consumer-group semantics (two active subscribers both receive every event), so the model is
+active-passive with a file lease, a Kubernetes `Lease`, or an S3/GCS object lease, not
+active-active. A crashed leader fails over without a second instance double-delivering. See
 [High Availability](deployment/high-availability.md).
 
 **Checkpoints are a first-class concern.** Unattended operation means surviving restarts
@@ -62,7 +63,9 @@ data is user activity by definition.
 ## When to pick something else
 
 **Compliance retention into a SIEM is the requirement.** Use the supported connector. Loki is
-a log store optimised for querying by label, not an archive of record.
+a log store optimised for querying by label, not a SIEM archive of record (though sf2loki does
+offer an opt-in [S3 Object Lock archive](deployment/s3-archive.md) for immutable raw event
+retention alongside Loki).
 
 **You want one event type, occasionally.** A cron and a CSV download is less to run and less
 to understand.

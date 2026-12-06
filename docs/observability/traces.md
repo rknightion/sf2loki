@@ -18,10 +18,11 @@ service:
     trace_sample_ratio: 0.1
 ```
 
-With this config, traces go to `http://alloy:4318/v1/traces`. The same rule preserves a path
+With this config, traces go to `http://alloy:4318/v1/traces` (`traces_enabled: true`
+requires `service.telemetry.enabled: true`). The same rule preserves a path
 prefix, so `https://collector.example/otlp/v1/metrics` becomes
 `https://collector.example/otlp/v1/traces`. Derivation requires the metrics URL to end in
-`/v1/metrics` with no query. Set `traces_endpoint` to a full OTLP/HTTP URL when the metrics URL
+`/v1/metrics` with no query, fragment or whitespace. Set `traces_endpoint` to a full OTLP/HTTP URL when the metrics URL
 does not match or the traces receiver is elsewhere. Both routes receive the configured
 telemetry headers, so send them only to receivers you trust. Do not put credentials in either
 URL. See the [config reference](../config-reference.md) for header and authentication settings.
@@ -45,14 +46,16 @@ Traces keep `service.version` on their OTLP resource for per-span build attribut
 whereas metrics omit it from the metrics resource and expose version via
 `sf2loki_build_info` (see [Querying the build version](metrics.md#querying-the-build-version)).
 
-Stage names are fixed. Span metadata contains operational counts, attempt numbers and status,
+Stage names are fixed: `elf.poll_cycle`, `elf.event_type`, `elf.download`, `elf.parse`,
+`eventlog_objects.drain_segment`, `loki.push` (with `retry_attempt` span events), and
+`checkpoint.commit_many`. Span metadata contains operational counts, attempt numbers and status,
 not event fields, record IDs, checkpoint values, URLs, credentials or exception messages. Keep
 custom resource attributes free of private values too. For consistent authentication between
 the exporter and `doctor`, configure headers in `service.telemetry` rather than with SDK
 environment overrides that `doctor` does not read.
 
-Sampling applies to root traces; children follow the root decision. `1.0` samples all roots
-when enabled; `0.0` samples none. Sampling does not change which events are sent to Loki or
+Sampling applies to root traces; children follow the root decision. `trace_sample_ratio`
+defaults to `1.0` (sample all roots when enabled); `0.0` samples none. Sampling does not change which events are sent to Loki or
 when their checkpoints advance. Start low for busy deployments: volume depends on files,
 drain segments and batches, and collector ingest or trace retention can add cost. Shutdown
 drains pending spans on a best-effort basis; spans are not durable and should not be used as

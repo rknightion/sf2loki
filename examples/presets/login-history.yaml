@@ -46,12 +46,14 @@ sources:
   #   topics:
   #     - /event/LoginEventStream
 
-  # (b-polled) Alternative — SOQL-poll LoginEvent instead of streaming it.
+  # (b-polled) Alternative - SOQL-poll LoginEvent instead of streaming it.
+  # LoginEvent is a Big Object (rejects ORDER BY ASC), so big_object: true is required.
   # eventlog_objects:
   #   enabled: true
   #   objects:
   #     - name: LoginEvent
   #       timestamp_field: EventDate   # the default
+  #       big_object: true
   #       poll_interval: 5m
   #       lookback: 1h
 
@@ -66,9 +68,8 @@ sources:
   #     - Login
   #   poll_interval: 1h
   #   lookback: 24h
-  #   settle_window: 5m         # skip files created within this grace window,
-  #                             # so a half-written Hourly file isn't pulled
-  #                             # mid-write (default 0s = off; use for Hourly)
+  #   settle_window: 0s         # skip files created within this grace window;
+  #                             # defaults to 0s for Daily and 5m for Hourly when omitted
   #   download_max_age: 24h     # abandon a file whose body keeps failing to
   #                             # download once it's older than this, so a
   #                             # permanently-missing file can't wedge the

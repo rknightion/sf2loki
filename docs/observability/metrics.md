@@ -86,23 +86,23 @@ for how the health rules handle missing telemetry.
 
 | Metric name | Type | Labels | Meaning |
 |---|---|---|---|
-| `sf2loki_events_ingested` | Counter | (none) | Total events ingested from Salesforce sources |
-| `sf2loki_decode_errors` | Counter | (none) | Total Avro/payload decode errors |
-| `sf2loki_loki_push` | Counter | (none) | Total Loki push attempts |
+| `sf2loki_events_ingested` | Counter | `source`, `event_type` | Total events ingested from Salesforce sources (deployment-wide; omits `org`) |
+| `sf2loki_decode_errors` | Counter | `reason`, `topic` | Total Avro/payload decode errors |
+| `sf2loki_loki_push` | Counter | `outcome` | Total Loki push attempts (`success` or `retried`) |
 | `sf2loki_loki_entries_dropped` | Counter | `reason`, `source`, `event_type`, `org` (when configured) | Entries discarded after permanent Loki rejection (`bad_request` or `oversized_413`) or when the egress budget is exhausted in drop mode (`budget`). The `org` label is the configured name, not the Salesforce org ID. |
 | `sf2loki_deadletter_entries_written` | Counter | `reason` | Dropped entries written to the [dead-letter spool](../deployment/dead-letter.md). |
-| `sf2loki_deadletter_bytes_written` | Counter | - | NDJSON row bytes written to the spool, excluding segment headers. |
-| `sf2loki_deadletter_write_errors` | Counter | - | Dropped entries that capture failed to write. |
-| `sf2loki_archive_objects` | Counter | `outcome` | Archive object write attempts, `success` for confirmed and `unconfirmed` otherwise. |
-| `sf2loki_archive_bytes` | Counter | (none) | Stored bytes of confirmed archive objects, after compression if enabled. |
-| `sf2loki_archive_write_duration` | Histogram | (none) | Archive object write attempt duration in seconds. |
-| `sf2loki_archive_entries_dropped` | Counter | `reason` | Entries leaving the archive step without a confirmed write in `on_error: drop` mode (`write_failed`). |
-| `sf2loki_archive_failing` | Gauge | `lane` | 1 after an unconfirmed archive write in the lane, 0 after success; independent of Loki readiness. |
-| `sf2loki_pipeline_entries_abandoned` | Counter | (none) | Log entries left for replay when shutdown abandons a retryable push. The affected checkpoint keys do not advance until the next run. |
+| `sf2loki_deadletter_bytes_written` | Counter | (none) | NDJSON row bytes written to the spool, excluding segment headers. |
+| `sf2loki_deadletter_write_errors` | Counter | (none) | Dropped entries that capture failed to write. |
+| `sf2loki_archive_objects` | Counter | `outcome` | Archive object write attempts, `success` for confirmed and `unconfirmed` otherwise (registered only when `sink.archive` is configured). |
+| `sf2loki_archive_bytes` | Counter | (none) | Stored bytes of confirmed archive objects, after compression if enabled (registered only when `sink.archive` is configured). |
+| `sf2loki_archive_write_duration` | Histogram | (none) | Archive object write attempt duration in seconds (registered only when `sink.archive` is configured). |
+| `sf2loki_archive_entries_dropped` | Counter | `reason` | Entries leaving the archive step without a confirmed write in `on_error: drop` mode (`write_failed`; registered only when `sink.archive` is configured). |
+| `sf2loki_archive_failing` | Gauge | `lane` | 1 after an unconfirmed archive write in the lane, 0 after success; independent of Loki readiness (registered only when `sink.archive` is configured). |
+| `sf2loki_pipeline_entries_abandoned` | Counter | `reason` | Log entries left for replay when shutdown abandons a retryable push (`reason="shutdown"`). The affected checkpoint keys do not advance until the next run. |
 | `sf2loki_loki_push_duration_seconds` | Histogram | (none) | Duration of Loki push requests in seconds |
 | `sf2loki_loki_bytes_pushed` | Counter | (none) | Total bytes pushed to Loki |
 | `sf2loki_last_push_success_timestamp_seconds` | Gauge | (none) | Unix ts of the last successful Loki push |
-| `sf2loki_ingest_lag_seconds` | Histogram | `source`, `event_type` | `now - event timestamp` (the ingest-lag SLI). Buckets reach 24h because EventLogFile can arrive hours late. Use the `source` label to keep scheduled delivery separate from realtime lag. |
+| `sf2loki_ingest_lag_seconds` | Histogram | `source`, `event_type` | `now - event timestamp` (the ingest-lag SLI; deployment-wide, omits `org`). Buckets reach 24h because EventLogFile can arrive hours late. Use the `source` label to keep scheduled delivery separate from realtime lag. |
 | `sf2loki_last_replay_commit_timestamp_seconds` | Gauge | `topic`, `org` (multi-org only) | Unix ts of the last committed replay_id |
 | `sf2loki_pubsub_pending_credits` | Gauge | per topic | Pending Pub/Sub flow-control credits |
 | `sf2loki_pubsub_reconnects` | Counter | per topic | Total Pub/Sub stream reconnects |
@@ -123,9 +123,9 @@ for how the health rules handle missing telemetry.
 | `sf2loki_eventlogfile_files_processed` | Counter | per event type | EventLogFile records downloaded and parsed |
 | `sf2loki_eventlogfile_rows_ingested` | Counter | per event type | CSV rows ingested from EventLogFiles |
 | `sf2loki_label_cardinality_exceeded` | Counter | `event_type`, `label` | First overflow of a promoted EventLogFile column; new values route to metadata. Increments once per type and column per source instance. |
-| `sf2loki_eventlogfile_download_bytes` | Counter | (none) | Bytes downloaded from EventLogFile LogFile endpoints |
-| `sf2loki_eventlogfile_download_errors` | Counter | per reason | EventLogFile listing/download errors |
-| `sf2loki_soql_poll_errors` | Counter | per source and object/event type | Failed SOQL poll cycles |
+| `sf2loki_eventlogfile_download_bytes` | Counter | `event_type` | Bytes downloaded from EventLogFile LogFile endpoints |
+| `sf2loki_eventlogfile_download_errors` | Counter | `reason` | EventLogFile listing/download errors |
+| `sf2loki_soql_poll_errors` | Counter | `source`, `object` | Failed SOQL poll cycles |
 | `sf2loki_apexlog_logs_ingested` | Counter | (none) | ApexLog debug logs ingested |
 | `sf2loki_apexlog_download_bytes` | Counter | (none) | Bytes downloaded from ApexLog Body endpoints |
 | `sf2loki_apexlog_bodies_skipped` | Counter | per reason | ApexLog bodies not shipped (over `max_body_bytes` or download error) |

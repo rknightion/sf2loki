@@ -51,10 +51,17 @@ Everything else (batching, structured metadata, HA, telemetry) has a working def
 
 ## 2. Provide secrets and run it
 
-```bash title="docker-compose.yml"
+```yaml title="docker-compose.yml"
 services:
   sf2loki:
     image: ghcr.io/rknightion/sf2loki:latest
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
     environment:
       SF_CLIENT_ID: "your-consumer-key"
       GC_LOKI: "https://logs-prod-<zone>.grafana.net/loki/api/v1/push"

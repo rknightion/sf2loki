@@ -21,22 +21,22 @@ dashboards and alerts can read a cheap metric instead of re-scanning logs.
     together and adjust the thresholds. See [Metrics](metrics.md) for the lag signal.
 
 Replace references to these four `:count5m` metrics with `:count12h` and retune count-based
-thresholds for twelve hours. Rule UIDs are unchanged, so applying the updated files replaces
-existing rules rather than installing duplicate evaluations.
+thresholds for twelve hours. Rule `metadata.name` UIDs stay `sf2loki-rec-*-5m`, so applying the
+updated files replaces existing rules rather than installing duplicate evaluations.
 
 | Rule file | Recorded metric | Source query |
 |---|---|---|
-| `sf2loki-rec-login-failures-12h` | `sf2loki_login_failures:count12h` | Failed `Login` events (`LOGIN_STATUS` ≠ `LOGIN_NO_ERROR`), 12h |
-| `sf2loki-rec-apex-callout-errors-12h` | `sf2loki_apex_callout_errors:count12h` | `ApexCallout` events with `SUCCESS="0"`, 12h |
-| `sf2loki-rec-events-12h` | `sf2loki_events:count12h` | All events, `by (source, event_type)`, 12h |
-| `sf2loki-rec-api-usage-12h` | `sf2loki_api_usage:count12h` | `ApiTotalUsage` events, `by (API_FAMILY)`, 12h |
+| `sf2loki-rec-login-failures-12h.yaml` | `sf2loki_login_failures:count12h` | Failed `Login` events (`LOGIN_STATUS` ≠ `LOGIN_NO_ERROR`), 12h |
+| `sf2loki-rec-apex-callout-errors-12h.yaml` | `sf2loki_apex_callout_errors:count12h` | `ApexCallout` events with `SUCCESS="0"`, 12h |
+| `sf2loki-rec-events-12h.yaml` | `sf2loki_events:count12h` | All events, `by (source, event_type)`, 12h |
+| `sf2loki-rec-api-usage-12h.yaml` | `sf2loki_api_usage:count12h` | `ApiTotalUsage` events, `by (API_FAMILY)`, 12h |
 
 ## Alert rules
 
 | Rule | Severity | Signal | Datasource |
 |---|---|---|---|
 | `sf2loki-login-failure-spike` | warning | More than 720 EventLogFile login failures over twelve hours | Loki (`grafanacloud-logs`) |
-| `sf2loki-apex-callout-error-rate` | warning | `ApexCallout` error rate above 10% over twelve hours, with at least 20 callouts | Loki (`grafanacloud-logs`) |
+| `sf2loki-apex-callout-error-rate` | warning | EventLogFile `ApexCallout` error rate above 10% over twelve hours, with at least 20 callouts | Loki (`grafanacloud-logs`) |
 | `sf2loki-api-limit-low` | critical | Lowest Salesforce org-limit headroom below 10% (`sf2loki_salesforce_limit_remaining` / `sf2loki_salesforce_limit_max`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-ingest-lag-high` | warning | Per-source Pub/Sub or ApexLog p95 ingest lag above 15m, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-ingest-lag-high-bulk` | warning | Per-source EventLogFile or Event Log Objects p95 ingest lag above 12h, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
@@ -64,14 +64,16 @@ replica so a recorded demotion replaces an earlier `1`, rather than carrying
 that `1` forward as a range maximum. Missing telemetry for just one replica is
 not an all-series No Data event. Traffic-based alerts keep their own No Data policy.
 
-!!! warning "Connector-metric alerts need suffixed names + `add_metric_suffixes`"
-    `sf2loki-api-limit-low`, both ingest-lag alerts, `sf2loki-loki-push-failing`,
-    and `sf2loki-no-recent-push` query the OpenTelemetry→Prometheus **suffixed**
-    metric names (`sf2loki_loki_push_total`, `sf2loki_ingest_lag_seconds_bucket`, …).
+!!! warning "Counter and histogram alerts need suffixed names + `add_metric_suffixes`"
+    Both ingest-lag alerts (`sf2loki-ingest-lag-high`, `sf2loki-ingest-lag-high-bulk`),
+    `sf2loki-loki-push-failing`, and `sf2loki-managed-cursor-held` query the
+    OpenTelemetry-to-Prometheus **suffixed** metric names (`sf2loki_loki_push_total`,
+    `sf2loki_ingest_lag_seconds_bucket`, `sf2loki_pubsub_managed_held_total`).
     If you route metrics through your own Collector or Grafana Alloy instead of
     Grafana Cloud's OTLP endpoint, `add_metric_suffixes` must stay enabled or
-    those queries have no matching series. The two health alerts report missing
-    telemetry; traffic-based alerts may remain quiet. See
+    those queries have no matching series and remain quiet. Gauge-based alerts
+    (`sf2loki-api-limit-low`, `sf2loki-no-recent-push`, `sf2loki-leader-anomaly`)
+    query bare gauge names in both cases. See
     [Metric-name suffixes](metrics.md#metric-name-suffixes).
 
 ## Managed subscription cursor held
@@ -109,8 +111,9 @@ gcx resources push     -p deploy/grafana/rules/
 ## Editing
 
 Copy an existing file, change `metadata.name` and `spec.title`, and adjust
-the `expressions` map — the alerting condition is the leaf `threshold`
-expression (`C`) evaluated against the query result (`A`). `source: true` marks the
+the `expressions` map - the alerting condition is the leaf `threshold`
+expression (`C`) evaluated against the query result (`A`, or the intermediate
+`math` expression `B` in `sf2loki-leader-anomaly`). `source: true` marks the
 condition and belongs on `C`: on `A`, Grafana ignores the threshold and fires on any non-zero value. Keep the
 datasource-UID and metric-suffix caveats above in mind. Re-validate and push
 after any change.

@@ -51,7 +51,9 @@ coordinate:
 
 ### `k8s_lease` — Kubernetes `coordination.k8s.io/v1` Lease
 
-Requires the `sf2loki[k8s]` extra. No shared volume is needed for the Lease itself.
+Requires the `sf2loki[k8s]` extra (`uv sync --locked --extra k8s` from a source
+checkout or installed in a derived image - the published image ships with no
+extras). No shared volume is needed for the Lease itself.
 
 ```yaml
 coordinate:
@@ -75,8 +77,9 @@ coordinate:
   leader's `renewTime` (wall-clock) is written for observability/`kubectl describe` but
   never read back for staleness math, so cross-host clock skew can't cause a premature
   or delayed takeover.
-- The pod's ServiceAccount needs `get`/`create`/`update` on `leases` in the coordinator's
-  namespace — see [Kubernetes](kubernetes.md) for the full RBAC + Deployment example.
+- The pod's ServiceAccount needs `get`/`update` (scoped to `ha.leaseName`) and `create`
+  on `leases` in the coordinator's namespace - see [Kubernetes](kubernetes.md#high-availability)
+  for the Helm chart HA configuration and RBAC rules.
   Without a separate `kubeconfig`, the coordinator also needs the mounted Kubernetes API
   token. Helm enables that mount for `k8s_lease` by default. Do not set
   `serviceAccount.automount: false` for an in-cluster Lease client.
@@ -223,12 +226,11 @@ reset the counter to zero to unblock startup. See the
 ## Observability
 
 `sf2loki_leader` is `1` on the active leader (and on any standalone instance), `0` on
-the standby — `sum(sf2loki_leader)` across replicas should always be exactly `1`; a
+the standby - `sum(sf2loki_leader)` across replicas should always be exactly `1`; a
 sustained `0` (leaderless gap) or `2` (split-brain) means the coordinator has failed to
 converge. See [Metrics](../observability/metrics.md) for the metric and
-[Alerts](../observability/alerts.md) for the shipped alert pack — there is currently no
-dedicated alert on `sf2loki_leader` cardinality in that pack, so alerting on it is a
-gap to close yourself if you need it.
+[Alerts](../observability/alerts.md#alert-rules) for the shipped `sf2loki-leader-anomaly`
+alert rule that fires when the leader count diverges from `1` or goes missing.
 
 !!! warning "`/readyz` on the standby is `503` forever, by design"
     That's correct for a load balancer / target-group check (routes traffic only to the
@@ -240,7 +242,7 @@ gap to close yourself if you need it.
 
 ## See also
 
-- [Kubernetes](kubernetes.md) — the runnable manifest example for `k8s_lease`.
+- [Kubernetes](kubernetes.md) - Helm chart HA configuration for `k8s_lease`.
 - [State & Checkpoints](state.md) — checkpoint backends and inspection/repair.
 - [Configuration reference](../config-reference.md) — `CoordinateConfig` /
   provider-specific field details.

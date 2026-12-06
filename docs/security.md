@@ -24,7 +24,7 @@ The shipped Compose service and Helm chart run as non-root UID `10001`, with a
 read-only root filesystem, all Linux capabilities dropped and privilege escalation
 disabled. The image also keeps `/app` root-owned, independently of those runtime
 settings. In both deployments, checkpoint state and `/tmp` need writable mounts;
-config and secrets do not. See [deployment guidance](deployment/index.md#docker--docker-compose)
+config and secrets do not. See [deployment guidance](deployment/index.md#docker-docker-compose)
 for spool sizing and migration. Removing these protections is an operator decision,
 not a requirement for EventLogFile ingestion.
 
@@ -33,8 +33,10 @@ not a requirement for EventLogFile ingestion.
 ### Credentials and tokens
 
 sf2loki handles Salesforce credentials (a JWT-bearer private key or a client-credentials consumer
-secret) and a Grafana Cloud Loki/OTLP token. All of these are secrets in scope for the reporting
-process above:
+secret), Loki and OTLP tokens (including per-org `orgs[].sink.auth_token_file` entries), and
+optional storage or transform secrets (`sources.transform_salt_file`, `state.gcs.service_file`,
+`coordinate.gcs_lease.service_file`, `state.azure.connection_string_file`). All of these are
+secrets in scope for the reporting process above:
 
 - Credentials are injected from `*_file` paths (mounted read-only, e.g. `salesforce.private_key_file`,
   `sink.loki.auth_token_file`) or `${ENV}` interpolation at config load — never inlined as plain

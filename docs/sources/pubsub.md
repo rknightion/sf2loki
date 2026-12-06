@@ -16,7 +16,8 @@ sources:
 ## How it works
 
 - **One task per topic.** Each topic in `topics` (or discovered via `"*"`) gets its own gRPC
-  subscription that decodes Avro payloads against the schema the API returns inline.
+  subscription that decodes Avro payloads against schemas fetched via `GetSchema` on cache miss
+  and cached in memory.
 - **Checkpointing.** Progress is tracked by `replay_id`, the opaque cursor the Pub/Sub API hands
   back per event. On restart, the source resumes from the last committed `replay_id` per topic —
   never a timestamp — so resumption is exact regardless of clock skew.

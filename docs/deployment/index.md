@@ -1,9 +1,9 @@
 # Deployment & Operations
 
-sf2loki is a long-running process — one container, one process, no worker pool. The
-container image is the primary run target; there is no Helm chart or Terraform module
-yet, so Kubernetes and ECS both run from the plain manifests / task-definition JSON
-described on this page and in [Kubernetes](kubernetes.md).
+sf2loki is a long-running process - one container, one process, no worker pool. The
+container image is the primary run target. Kubernetes deployments use the published
+OCI Helm chart ([Kubernetes](kubernetes.md)); standalone Docker hosts use
+`docker-compose.yml` below, and ECS/Fargate uses your own task definition.
 
 ## Container image
 
@@ -59,11 +59,14 @@ to read the config and secrets and write the state.
 
 The container runs on ECS the same way: mount the config and secrets the same way
 (EFS or a secrets provider in place of bind mounts), and set the task definition's
-`healthCheck` to poll `/readyz`:
+`healthCheck` using Python (the `python:3.15-slim` image does not ship `curl`):
 
 ```bash
-CMD-SHELL curl -f http://localhost:8080/readyz || exit 1
+CMD-SHELL python -c "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status == 200 else 1)"
 ```
+
+Use `/readyz` only on a standalone (`coordinate.type: noop`) task or a target-group
+check, never as a task-level `healthCheck` on an HA replica (see the warning below).
 
 with a `startPeriod` of ~20s covering normal startup, and the container marked
 `essential: true` so a fast-fail (e.g. bad Salesforce credentials) restarts the task.
@@ -88,18 +91,23 @@ EventLogFile spools and let UID `10001` write to it. Fargate does not support
 
 ## Health endpoints
 
-The container exposes `:8080` with two unauthenticated endpoints (loopback-only by
-default in `docker-compose.yml` — don't expose them to the network without a reason):
+The container exposes `:8080` with three unauthenticated endpoints (loopback-only by
+default in `docker-compose.yml` - keep them on a trusted network and out of public ingress):
 
-- **`/healthz`** — liveness. `200` whenever the process is up, even mid-startup before
+- **`/healthz`** - liveness. `200` whenever the process is up, even mid-startup before
   Salesforce auth resolves, and stays `200` through a Loki outage. This is what a
   restart/liveness check should target.
-- **`/readyz`** — readiness. `200` only once auth has resolved and the pipeline is
+- **`/readyz`** - readiness. `200` only once auth has resolved and the pipeline is
   running; degrades to `503` (with a reason in the body) when Loki pushes have been
   failing continuously for longer than `service.unready_after_sink_failing` (default
-  15m; `0` disables). Data is checkpointed and retried during that window, so a `503`
+  15m; `0` disables), when the daily egress byte budget is paused, or when a multi-org
+  auth loop fails. Data is checkpointed and retried during that window, so a `503`
   here means "degraded, surface me", not "restart me". This is what a load-balancer /
   target-group check should target.
+- **`/statusz`** - bounded JSON runtime snapshot (enabled by default; disable with
+  `service.status_endpoint: false`). Reports operational counts, leadership state and
+  liveness markers without credentials, URLs, org names or checkpoint values. See
+  [Troubleshooting](../troubleshooting.md) and [Security](../security.md#health-endpoints).
 
 On an active-passive HA pair the standby reports `503 standby` on `/readyz` forever
 while staying `200` on `/healthz` — that's correct (it keeps traffic off the standby)
@@ -110,14 +118,14 @@ options.
 ## Known gaps
 
 - **No Terraform module.** ECS/Fargate task definitions and any supporting
-  infrastructure (EFS, secrets provider, log groups) are yours to author; nothing is
-  published for either.
+  infrastructure (EFS, secrets provider, log groups) are yours to author.
 
 ## See also
 
-- [Kubernetes](kubernetes.md) — example manifests for the HA pair.
-- [High Availability](high-availability.md) — the active-passive model and coordinators.
-- [State & Checkpoints](state.md) — checkpoint backends and the `sf2loki state` CLI.
+- [Kubernetes](kubernetes.md) - OCI Helm chart install, HA and upgrades.
+- [High Availability](high-availability.md) - the active-passive model and coordinators.
+- [State & Checkpoints](state.md) - checkpoint backends and the `sf2loki state` CLI.
+- [Recover Loki Drops](dead-letter.md) - dead-letter spool capture and replay.
 - [S3 Object Lock archive](s3-archive.md) - retain daemon events beyond Loki's retention window.
 - [Configuration](../configuration/index.md) and the
   [full config reference](../config-reference.md).

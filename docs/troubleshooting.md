@@ -68,7 +68,8 @@ You've pointed a liveness/restart check at `/readyz` instead of `/healthz`.
     `/healthz` is liveness: 200 whenever the process is up, even mid-startup or while standing by
     as an HA standby. `/readyz` is readiness: 200 only once auth has resolved and the pipeline is
     actively running, and it degrades to 503 if Loki pushes have failed continuously past
-    `service.unready_after_sink_failing`. On an active-passive HA pair the standby's `/readyz` is
+    `service.unready_after_sink_failing`, when the daily egress byte budget is paused, or when a
+    multi-org auth loop fails. On an active-passive HA pair the standby's `/readyz` is
     **503 forever, by design** — it never becomes the leader until the active instance fails. A
     Kubernetes `livenessProbe`, an ECS task-level `healthCheck`, or a Docker `HEALTHCHECK` pointed
     at `/readyz` restart-loops the standby continuously and defeats failover. Use `/readyz` only
@@ -129,3 +130,79 @@ You've enabled the same event category on more than one source.
     affected category, or set `sources.allow_overlap: true` if the duplication is deliberate (for
     example, relying on Loki to drop byte-identical entries, or intentionally running both a lean
     real-time stream and a richer batch source side by side).
+
+## Permanently dropped Loki entries and dead-letter replay
+
+When Loki permanently rejects a batch (HTTP 400 or 413), sf2loki drops the affected entries,
+increments `sf2loki_loki_entries_dropped`, and advances checkpoints on standard sources so the
+pipeline does not stall. If `sink.loki.dead_letter.enabled: true` is configured, dropped entries
+are written to local spool segments for offline recovery:
+
+```bash
+sf2loki --config config.yaml deadletter list
+sf2loki --config config.yaml deadletter replay --dry-run
+sf2loki --config config.yaml deadletter replay
+```
+
+Segments that fail validation or permanent replay are renamed `.ndjson.failed` so they are not
+retried indefinitely; see [Recover Loki Drops](deployment/dead-letter.md) for permissions,
+spool budget limits, and route-scope checks.
+
+## Managed Pub/Sub cursor is held (`sf2loki-managed-cursor-held`)
+
+On a [managed subscription](sources/pubsub.md#managed-subscriptions-beta), sf2loki only commits
+the server-side cursor after records are delivered (and archived, when enabled). A record that
+fails decoding, is rejected by Loki, or hits an egress budget drop holds the cursor and triggers
+a forced reconnect. Check `sf2loki_pubsub_managed_held_total` by `topic` and `reason`
+(`dropped`, `undecodable`, `filtered`), and resolve the cause before the last confirmed commit
+leaves Salesforce's ~72-hour replay retention window. See
+[Managed subscription cursor held](observability/alerts.md#managed-subscription-cursor-held).
+
+## `sf2loki state` refuses to run or fails with a lock or conflict error
+
+- **HA coordinator refusal:** `sf2loki state` refuses by default whenever an active-passive
+  coordinator (`file_lease`, `k8s_lease`, `s3_lease`, `gcs_lease`) is configured. Stop the leader
+  and every standby first, then pass `--force`. See
+  [Repairing checkpoints in an HA pair](deployment/state.md#repairing-checkpoints-in-an-ha-pair).
+- **Exclusive file lock (`StateFileLockError`):** in standalone mode, stop the daemon before
+  editing `state.file.path`, or use `--force` only after confirming no daemon holds the file.
+- **Object-store CAS conflict:** another writer updated the S3, GCS or Azure checkpoint object
+  concurrently; confirm all writers are stopped and retry.
+- **Reserved `__fence_epoch__` key:** `state delete __fence_epoch__` is always rejected. Only
+  `sf2loki --config config.yaml state set __fence_epoch__ <N> --force` on a file store is allowed
+  for verified epoch repair.
+
+## HA lease, fencing or split-brain errors
+
+- **`stale leader (epoch N) rejected` (`StateFenceError`):** a demoted replica attempted to commit
+  checkpoints after losing leadership, or the lease file was lost while the checkpoint file kept a
+  higher epoch. Replicas move to standby without exiting; if the lease file was damaged on a file
+  store, follow [Recovering a file lease or fence epoch](deployment/high-availability.md#recovering-a-file-lease-or-fence-epoch).
+- **`k8s_lease` with `state.store: file` refuses startup:** sf2loki refuses to create a missing
+  Kubernetes `Lease` when paired with file checkpoints. Pre-provision an unheld Lease with
+  `spec.leaseTransitions` at or above `__fence_epoch__`; see
+  [Kubernetes Lease recovery with file checkpoints](deployment/high-availability.md#kubernetes-lease-recovery-with-file-checkpoints).
+- **Object-lease (`s3_lease` / `gcs_lease`) errors:** check IAM permissions (`s3:ListBucket` +
+  `s3:GetObject`/`s3:PutObject`, or GCS `storage.objects.get`/`create`/`delete`), confirm the
+  endpoint enforces conditional writes (`If-None-Match`/`If-Match` or `ifGenerationMatch`) using
+  `sf2loki doctor`, and keep replicas from suspending their elapsed clocks.
+- **`sf2loki-leader-anomaly` alert:** `sum(sf2loki_leader)` diverged from `1` (0 = leaderless,
+  2 = split-brain) or leader telemetry went missing. Check `/statusz` on each replica and verify
+  both point at the exact same lease and state store.
+
+## S3 Object Lock archive failures
+
+`sf2loki_archive_failing{lane=...}` switches to `1` after an unconfirmed archive write,
+independently of `/readyz`. With `sink.archive.on_error: retry` (default), the affected lane
+backs off and blocks Loki delivery until the archive write succeeds; with `on_error: drop`,
+entries increment `sf2loki_archive_entries_dropped{reason="write_failed"}` and continue to Loki.
+Run `sf2loki --config config.yaml doctor` to verify bucket reachability and permissions; see
+[S3 Object Lock Archive](deployment/s3-archive.md).
+
+## Interpreting CLI exit codes
+
+| Exit code | Meaning | Where to look |
+|---|---|---|
+| `0` | Command succeeded (`doctor` had no FAIL; WARNs are allowed). | Normal completion. |
+| `1` | Runtime or preflight failure (`doctor` FAIL, `backfill` push/preview/org-ID failure, `deadletter` failure or rejected rows, `state` lock/HA-refusal/conflict/store error). | Read stderr or the `doctor` FAIL row; see [CLI exit codes](reference/cli.md#exit-codes). |
+| `2` | Config, wiring or CLI-input error (invalid YAML, missing secret, `OverlapError`, bad flags, `--config` placed after a non-deadletter subcommand, missing optional backend extra, invalid `state import` JSON). | Run `sf2loki --config config.yaml --check` to isolate config/wiring errors offline. |

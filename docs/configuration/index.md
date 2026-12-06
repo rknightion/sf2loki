@@ -104,8 +104,10 @@ at the top level.
 `sink.loki` holds the push URL, tenant id, auth, wire encoding
 (protobuf+snappy by default), batching, static labels, and the
 structured-metadata field list; `sink.loki.egress` holds the opt-in rate caps
-and daily byte budget. This is where Loki's cardinality discipline is
-enforced — see the fixed label allowlist in
+and daily byte budget, and `sink.loki.dead_letter` controls local capture of
+permanently dropped entries ([Recover Loki Drops](../deployment/dead-letter.md)).
+`sink.archive` configures optional immutable [S3 Object Lock archiving](../deployment/s3-archive.md).
+This is where Loki's cardinality discipline is enforced - see the fixed label allowlist in
 [`src/sf2loki/sinks/loki/labels.py`](https://github.com/rknightion/sf2loki/blob/main/src/sf2loki/sinks/loki/labels.py).
 
 #### Per-org Loki routes
@@ -113,7 +115,9 @@ enforced — see the fixed label allowlist in
 Set `orgs[].sink` to change only the Loki push URL, tenant or auth for that org.
 For example, `sink: {tenant_id: sandbox-logs}` inside an org reuses the deployment
 URL and token. An org without `sink` uses `sink.loki`. Batching, encoding, egress
-limits, static labels and the checkpoint store remain shared. If two orgs resolve
+limits, static labels and the checkpoint store remain shared (in multi-org mode,
+`sink.loki.labels` rejects `org`, `environment` and `sf_org_id` because each org
+supplies its own identity labels). If two orgs resolve
 to the same destination and tenant, they intentionally share that tenant.
 
 - The same origin means the same scheme, host and effective port. An explicit
@@ -135,24 +139,25 @@ to the same destination and tenant, they intentionally share that tenant.
 [Doctor and backfill](../reference/cli.md#sf2loki-doctor) use the selected org's
 route. See the [multi-org preset](presets.md#multi-org) for an example.
 
-### `state` — checkpoint persistence
+### `state` - checkpoint persistence
 
 Where per-topic replay ids and per-object watermarks are durably stored
-between restarts: a local JSON file (default) or an S3-/GCS-compatible object
-store for stateless deployments. See [State](../deployment/state.md).
+between restarts: a local JSON file (default) or an S3, GCS or Azure Blob
+Storage backend for stateless deployments. See [State](../deployment/state.md).
 
-### `coordinate` — active-passive HA
+### `coordinate` - active-passive HA
 
 Leadership election for running two replicas safely: `noop` (single
-instance, the default), a shared file lease, or a Kubernetes `Lease`. See
-[High availability](../deployment/high-availability.md).
+instance, the default), `file_lease`, `k8s_lease`, `s3_lease`, or `gcs_lease`.
+See [High availability](../deployment/high-availability.md).
 
-### `service` (+ `telemetry`) — runtime and observability
+### `service` (+ `telemetry`) - runtime and observability
 
-Log level/format, the health-check server (`/healthz`, `/readyz`), and the
-shutdown grace period; nested under it, `service.telemetry` controls OTLP
-metrics egress (endpoint, auth, export interval). See
-[Metrics](../observability/metrics.md).
+Log level/format, the health and status server (`/healthz`, `/readyz`,
+`/statusz` via `service.status_endpoint`), and the shutdown grace period;
+nested under it, `service.telemetry` controls OTLP metrics and opt-in
+[stage traces](../observability/traces.md) (`traces_enabled`, `traces_endpoint`,
+`trace_sample_ratio`). See [Metrics](../observability/metrics.md).
 
 ## Presets
 

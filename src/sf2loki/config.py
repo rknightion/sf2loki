@@ -191,8 +191,8 @@ class SalesforceConfig(StrictModel):
     client_secret_file: Path | None = Field(
         default=None,
         description=(
-            "File path to the client_credentials secret; required when "
-            "auth_mode: client_credentials."
+            "File path to the client_credentials secret (alternative to client_secret; "
+            "one of the two is required when auth_mode: client_credentials)."
         ),
         examples=["/etc/sf2loki/secrets/client-secret"],
     )
@@ -579,7 +579,7 @@ class EventLogObjectConfig(StrictModel):
         default=1.0,
         description=(
             "Opt-in lossy volume control: keep fraction (0-1] of rows, deterministic "
-            "by record Id hash (replay-stable). 1.0 keeps everything."
+            "by record Id (ASC path) or EventIdentifier (big_object path). 1.0 keeps everything."
         ),
     )
     big_object: bool = Field(
@@ -600,10 +600,10 @@ class EventLogObjectConfig(StrictModel):
             "Cap on records collected into memory per big_object DESC drain cycle. "
             "The drain buffers a cycle's window in memory to re-sort it ascending; a "
             "post-outage catch-up over a large gap would otherwise be unbounded and "
-            "can OOM. When the cap is hit the drain emits that (internally sorted) "
-            "segment and ratchets its upper bound down so catch-up proceeds in bounded "
-            "chunks across cycles. 0 = unbounded (pre-cap behaviour). Ignored on the "
-            "ASC path (streamed page-by-page, already bounded)."
+            "can OOM. When the cap is hit the drain keeps the oldest max_catchup_records "
+            "uncommitted rows in memory (evicting newer ones from the buffer) so catch-up "
+            "proceeds oldest-first in bounded chunks across cycles. 0 = unbounded (pre-cap "
+            "behaviour). Ignored on the ASC path (streamed page-by-page, already bounded)."
         ),
     )
 
@@ -843,7 +843,7 @@ class EventLogFileConfig(StrictModel):
                 "ELF EventTypes to ingest (required when enabled — there is no sensible "
                 '"all" default given ~70 types and the either/or-per-category model). '
                 'Each item is a bare string (e.g. "Login") or a per-type object (name + '
-                'optional structured_metadata_fields/labels). Use "*" to discover and '
+                'optional structured_metadata_fields/labels/sample). Use "*" to discover and '
                 "ingest every EventType the org produces for this interval."
             ),
             examples=[["API", "RestApi", "BulkApi", "Report", "Login"]],
@@ -859,13 +859,13 @@ class EventLogFileConfig(StrictModel):
     )
     poll_interval: Duration = Field(
         default=timedelta(hours=1),
-        description="How often to list new files (Daily files land ~once/day).",
+        description="How often to list new EventLogFile blobs (Hourly or Daily).",
     )
     lookback: Duration = Field(
         default=timedelta(hours=24),
         description=(
             "Initial window on first run (no checkpoint); reach back far enough to "
-            "catch the last few settled Daily files."
+            "cover recent settled EventLogFile blobs."
         ),
     )
     timestamp_column: str = Field(
@@ -1000,9 +1000,9 @@ class SourcesConfig(StrictModel):
     transform_salt: SecretStr | None = Field(
         default=None,
         description=(
-            "Deployment-wide salt for `hash` transform rules (stable pseudonyms that "
-            "still correlate within this deployment). Strongly recommended whenever a "
-            "hash rule is configured — unsalted hashes of low-entropy values (IPs, "
+            "Salt for `hash` transform rules (stable pseudonyms across sources and restarts; "
+            "per-org when configured under orgs[]). Strongly recommended whenever a "
+            "hash rule is configured - unsalted hashes of low-entropy values (IPs, "
             "usernames) are trivially reversible by table lookup."
         ),
     )
@@ -1147,7 +1147,10 @@ class LokiConfig(StrictModel):
         default="protobuf", description="Wire encoding for the push request."
     )
     compression: Literal["snappy", "gzip", "none"] = Field(
-        default="snappy", description="Compression: snappy (protobuf) | gzip (json) | none."
+        default="snappy",
+        description=(
+            "Compression: snappy (always used for protobuf) | gzip (json) | none (json only)."
+        ),
     )
     batch: LokiBatchConfig = Field(
         default_factory=LokiBatchConfig, description="Push batching settings."
@@ -1776,7 +1779,8 @@ class Config(BaseSettings):
         description=(
             "Multi-org list: ingest several Salesforce orgs from one process. Set this OR "
             "top-level `salesforce` (exactly one). Each entry carries its own salesforce "
-            "+ sources and an optional sink destination; delivery/state/service stay shared."
+            "+ sources and an optional sink destination; delivery, state, coordinate and "
+            "service stay shared."
         ),
         # Generated docs (config.example.yaml / Helm values) render this block
         # COMMENTED OUT: it is the multi-org alternative to the single-org
