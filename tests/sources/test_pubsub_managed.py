@@ -175,6 +175,16 @@ class ConfirmingArchive:
         pass
 
 
+class FailingArchive:
+    """An archive whose write is never confirmed."""
+
+    async def push(self, batch: Batch) -> None:
+        raise PermanentSinkError("archive write failed")
+
+    async def aclose(self) -> None:
+        pass
+
+
 class RecordingStore:
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
@@ -219,7 +229,7 @@ class Harness:
         sink: GatedSink,
         *,
         config: PubSubConfig | None = None,
-        archive: ConfirmingArchive | None = None,
+        archive: ConfirmingArchive | FailingArchive | None = None,
         daily_byte_budget: int | None = None,
         batch_entries: int = 1,
         **source_options: object,
@@ -256,6 +266,7 @@ class Harness:
             batch=LokiBatchConfig(max_entries=batch_entries, flush_interval=flush_interval),
             metrics=self.metrics,
             archive=archive,
+            archive_on_error="drop",
             governor=governor,
             managed_commits=router,
         )
@@ -323,6 +334,18 @@ async def test_archived_record_counts_as_delivered(wait_until: WaitUntil) -> Non
         await wait_until(lambda: sink.pushed == [A, C])
         await wait_until(lambda: client.connections[0].commits[-1:] == [C])
         assert harness.held("dropped") is None
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_archive_and_failed_loki_hold_the_cursor(wait_until: WaitUntil) -> None:
+    # on_error: drop lets the batch continue to Loki after the archive write
+    # failed. B is then rejected permanently, so neither store holds it.
+    client = FakeManagedClient([[event(A), event(B), event(C)]])
+    sink = GatedSink(reject=frozenset({B}))
+    async with Harness(client, sink, archive=FailingArchive()) as harness:
+        await wait_until(lambda: sink.pushed == [A, C])
+        await wait_until(lambda: harness.held("dropped") == 1)
+        assert client.connections[0].commits == [A], "committed past B, which no store holds"
 
 
 @pytest.mark.asyncio
@@ -563,13 +586,18 @@ def _loki_sink(kind: str, http: httpx.AsyncClient, metrics: Metrics) -> Sink:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kind", "archived"),
-    [("loki", False), ("fanout", False), ("loki", True)],
-    ids=["loki", "fanout", "loki-archived"],
+    [("loki", False), ("fanout", False), ("loki", True), ("loki", None)],
+    ids=["loki", "fanout", "loki-archived", "loki-archive-unconfirmed"],
 )
 async def test_record_rejected_inside_a_split_batch_holds_the_cursor(
-    kind: str, archived: bool, wait_until: WaitUntil
+    kind: str, archived: bool | None, wait_until: WaitUntil
 ) -> None:
     posts: list[bool] = []
+    archives: dict[bool | None, ConfirmingArchive | FailingArchive | None] = {
+        False: None,
+        True: ConfirmingArchive(),
+        None: FailingArchive(),
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = bytes(cramjam.snappy.decompress_raw(request.content))
@@ -596,7 +624,8 @@ async def test_record_rejected_inside_a_split_batch_holds_the_cursor(
             state=RecordingStore(),
             batch=batch,
             metrics=metrics,
-            archive=ConfirmingArchive() if archived else None,
+            archive=archives[archived],
+            archive_on_error="drop",
             managed_commits=router,
         )
         task = asyncio.create_task(pipeline.run(stop))
