@@ -1332,6 +1332,72 @@ async def test_exit_code_1_after_exhausting_consecutive_push_failures(
     assert await FileCheckpointStore(state_path).load(key) == raw
 
 
+@respx.mock
+async def test_aborted_summary_excludes_unacknowledged_chunk(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sink_module, "_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(backfill_module, "_RETRY_BACKOFF_BASE", 0.0)
+    monkeypatch.setattr(backfill_module, "_MAX_CONSECUTIVE_PUSH_FAILURES", 2)
+    cfg = _make_cfg(tmp_path, private_key_pem, sink={"loki": {"batch": {"max_entries": 2}}})
+    _mock_token()
+    complete = _file("complete", "Login", _created(2))
+    incomplete = _file("incomplete", "Login", _created(1))
+    _mock_list_files({"Login": [complete, incomplete]})
+    _mock_downloads(
+        {
+            "complete": _csv([(_ts(2), "prior"), (_ts(2), "rejected")]),
+            "incomplete": _csv([(_ts(1), row) for row in ["first", "second", "third", "fourth"]]),
+        }
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        rows = [_row_label(str(value[1])) for value in _all_values([json.loads(request.content)])]
+        if "rejected" in rows:
+            return httpx.Response(400)
+        if "third" in rows:
+            return httpx.Response(500)
+        return httpx.Response(204)
+
+    route = respx.post(LOKI_URL).mock(side_effect=respond)
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert code == 1
+    assert [
+        [_row_label(str(value[1])) for value in _all_values([body])]
+        for body in _decode_pushes(route)
+    ] == [
+        ["prior", "rejected"],
+        ["prior"],
+        ["rejected"],
+        ["first", "second"],
+        ["third", "fourth"],
+        ["third", "fourth"],
+    ]
+    saved = json.loads((tmp_path / "state-backfill.json").read_text())
+    assert json.loads(saved["backfill:Daily:Login"]) == {
+        "last_created": complete.created_date,
+        "done_ids": [complete.id],
+    }
+    out = capsys.readouterr().out
+    totals = re.search(r"\brows_pushed=(\d+) rows_dropped=(\d+)\b", out)
+    assert totals is not None
+    assert totals.groups() == ("3", "1")
+    assert re.search(r"\brows_attempted=6\b", out)
+    assert re.search(r"\brows_delivery_unknown=2\b", out)
+
+
 # ---------------------------------------------------------------------------
 # Event type resolution
 # ---------------------------------------------------------------------------
