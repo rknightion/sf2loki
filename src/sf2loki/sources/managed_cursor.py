@@ -9,8 +9,12 @@ only for records that reached Loki (or the archive):
   in which every record was acknowledged as delivered, so an acknowledgement
   that arrives out of order never commits past an earlier unacknowledged one.
 - A record that was dropped, could not be decoded or was filtered is never
-  acknowledged. It holds the cursor for the rest of that connection; after a
-  reconnect Salesforce replays from the last commit.
+  acknowledged. It holds the cursor for the rest of that connection; the
+  source then ends the connection after a bounded wait, and Salesforce
+  replays from the last commit (issue #648).
+- A checkpoint-only token (a keepalive) carries no record to deliver, so it is
+  acknowledged whatever happened to the batch it rode in (issue #652). The
+  prefix rule still keeps it behind any earlier undelivered record.
 - Closing a cursor (on any reconnect) discards its pending state, and later
   acknowledgements for its tokens are ignored, so a commit can never outlive
   the stream it was meant for.
@@ -72,6 +76,8 @@ class ManagedCursor:
         self._delivered: set[int] = set()
         self._ready_replay_id: bytes | None = None
         self._ready = asyncio.Event()
+        self._held = asyncio.Event()
+        self._advanced = False
         self._closed = False
         # Lowest held sequence: nothing at or after it can commit on this
         # connection, so it is no longer tracked (memory stays bounded).
@@ -104,8 +110,18 @@ class ManagedCursor:
             self._delivered.discard(done)
             advanced = replay_id
         if advanced is not None:
+            self._advanced = True
             self._ready_replay_id = advanced
             self._ready.set()
+
+    @property
+    def advanced(self) -> bool:
+        """True once any position on this connection became ready to commit."""
+        return self._advanced
+
+    async def wait_held(self) -> None:
+        """Return once a record on this connection has held the cursor."""
+        await self._held.wait()
 
     def hold(self, seq: int, reason: HoldReason) -> None:
         """Count a record that will never be acknowledged on this connection."""
@@ -119,10 +135,11 @@ class ManagedCursor:
                 self._pending.pop()
             self._delivered = {s for s in self._delivered if s < seq}
         if first:
+            self._held.set()
             log.warning(
                 "pubsub managed cursor held: a record was not delivered, so no later "
-                "record commits on this connection; Salesforce replays from the last "
-                "commit after the next reconnect",
+                "record commits on this connection; sf2loki reconnects after a bounded "
+                "wait and Salesforce replays from the last commit",
                 topic=self.topic,
                 reason=reason,
             )
@@ -186,8 +203,11 @@ class ManagedCommitRouter:
 
         Managed tokens never reach the CheckpointStore. When *delivered*, a
         token whose value is in *held* (an entry the sink dropped inside an
-        otherwise successful push) is held, not acknowledged. A token whose
-        cursor has closed (its stream reconnected) is discarded.
+        otherwise successful push) is held, not acknowledged. A
+        checkpoint-only token is acknowledged whatever the outcome: it has no
+        record of its own to lose, and the cursor's prefix rule keeps it from
+        committing past an earlier record that was held. A token whose cursor
+        has closed (its stream reconnected) is discarded.
         """
         rest: list[LogEntry] = []
         for entry in entries:
@@ -198,8 +218,8 @@ class ManagedCommitRouter:
             cursor = self._cursors.get(parsed[0])
             if cursor is None:
                 continue
-            if delivered and entry.checkpoint.value not in held:
+            if entry.checkpoint_only or (delivered and entry.checkpoint.value not in held):
                 cursor.acknowledge(parsed[1])
-            elif not entry.checkpoint_only:
+            else:
                 cursor.hold(parsed[1], "dropped")
         return rest

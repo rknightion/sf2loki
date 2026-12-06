@@ -166,7 +166,8 @@ is the one exception to the store: its cursor lives in Salesforce. The pipeline 
 tokens to a commit router instead of the `CheckpointStore`, without changing either protocol.
 The router commits on the subscription's own stream, only for delivered (or archived) records
 and never past an earlier undelivered one. A deliberate drop, which advances an ordinary
-checkpoint, holds a managed cursor.
+checkpoint, holds a managed cursor, and the source reconnects a held stream after a bounded wait
+so Salesforce replays from the last commit.
 
 ### Backpressure is structural, not a queue you can silently overflow
 

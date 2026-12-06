@@ -73,6 +73,25 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
     telemetry; traffic-based alerts may remain quiet. See
     [Metric-name suffixes](metrics.md#metric-name-suffixes).
 
+## Managed subscription cursor held
+
+The rule pack does not ship this alert yet. Add it yourself if you use
+[managed subscriptions](../sources/pubsub.md#managed-subscriptions-beta). It fires when records
+keep holding a subscription's cursor and no commit has been confirmed for an hour, which is what
+a record that fails on every replay looks like. A single held record clears on the forced
+reconnect and commits again, so it does not fire.
+
+```promql
+sum by (org, topic) (increase(sf2loki_pubsub_managed_held_total[1h])) > 0
+unless on (org, topic)
+  (time() - max by (org, topic) (sf2loki_last_replay_commit_timestamp_seconds)) < 3600
+```
+
+Give the rule a 30 minute pending period and the `grafanacloud-prom` datasource. The
+`reason` label on `sf2loki_pubsub_managed_held_total` says why records were held:
+`dropped` (the daily egress budget, or a record Loki rejected), `undecodable` or `filtered`.
+Fix the cause before the last commit leaves the replay retention window, roughly 72 hours.
+
 ## Datasource UIDs
 
 Grafana-managed rules can't template datasources, so every rule embeds a

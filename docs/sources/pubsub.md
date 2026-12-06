@@ -100,15 +100,27 @@ A record that is not delivered holds the cursor instead of being skipped. That c
 dropped by the daily [egress budget](cost-controls.md), a record Loki permanently rejects
 without a confirmed archive write (including one rejected record inside a batch whose other
 records were delivered), and an event whose payload cannot be decoded. Nothing after it commits
-on that stream. A held cursor clears only on the next reconnect, when Salesforce replays from
-the last commit; until then every later record on that stream stays uncommitted. Records sent
-again that way are duplicates Loki collapses when they are byte-identical. Watch the
-`sf2loki_pubsub_managed_held` counter: it shows each held record and its reason.
+on that stream.
+
+A held cursor clears on the next reconnect, when Salesforce replays from the last commit, and
+sf2loki forces that reconnect. It keeps a held stream open for 60 seconds after the first held
+record, so records ahead of it can still commit, then ends the stream and reconnects. When a
+replay holds again before anything commits, as a record that fails every time does, the wait
+doubles on each such reconnect up to 30 minutes, and drops back to 60 seconds once a connection
+commits. Records sent again this way are duplicates Loki collapses when they are byte-identical.
+
+A record that fails on every replay stops the cursor for good. Once the last commit is older
+than the subscription's replay retention, a reconnect starts from its `errorRecoveryReplay`
+instead and can skip events. Watch the `sf2loki_pubsub_managed_held` counter, which shows each
+held record and its reason, and alert on a cursor that stays held with the
+[held cursor query](../observability/alerts.md#managed-subscription-cursor-held).
 
 For the same reason, configuration that drops records on purpose is rejected at load time for
 managed topics: a `sample` rate below 1, or any `drop_row` transform in `sources.pubsub`.
 A keepalive's `latest_replay_id` is committed only once every earlier record on the stream has
 been delivered, which keeps a quiet subscription's cursor inside the replay retention window.
+A keepalive carries no record of its own, so a batch that fails because of another topic's record
+does not hold it.
 
 Each stream connection keeps its own commit state. A reconnect discards anything not yet
 committed, so a commit never outlives the stream it was meant for. A graceful stop closes the

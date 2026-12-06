@@ -12,7 +12,14 @@ import asyncio
 import base64
 import fnmatch
 import random
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+)
 from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -60,6 +67,14 @@ _MANAGED_CONFIG_ERRORS = frozenset(
         grpc.StatusCode.FAILED_PRECONDITION,
     }
 )
+
+# How long a managed connection stays open after a record holds its cursor
+# before sf2loki ends it so Salesforce replays from the last commit (#648).
+# The wait lets records ahead of the held one commit first. It doubles on each
+# reconnect that commits nothing (a record that fails again on every replay),
+# up to the cap, which stays far inside the replay retention window.
+_HOLD_RECONNECT_DELAY = 60.0
+_HOLD_RECONNECT_MAX = 1800.0
 
 # Approximate per-entry overhead (dict/label/checkpoint scaffolding) added to
 # the raw line length when byte-charging the internal bridge queue (#56).
@@ -114,14 +129,19 @@ type _StreamItem = DecodedEvent | KeepaliveEvent | UndecodableEvent
 
 
 async def _receive_until_stop[T: _StreamItem](
-    stream: AsyncIterator[T], stop: asyncio.Event
+    stream: AsyncIterator[T], stop: asyncio.Event, end: asyncio.Event | None = None
 ) -> AsyncGenerator[T]:
-    """Interrupt only the receive, not downstream work on an event already received."""
+    """Interrupt only the receive, not downstream work on an event already received.
+
+    Receiving ends when *stop* is set, or when *end* (one connection's own
+    signal) is set.
+    """
+    signals = [stop] if end is None else [stop, end]
     waiters: set[asyncio.Future[Literal[True]] | asyncio.Future[T]] = {
-        asyncio.create_task(stop.wait())
+        asyncio.create_task(signal.wait()) for signal in signals
     }
     try:
-        while not stop.is_set():
+        while not any(signal.is_set() for signal in signals):
             receive = asyncio.ensure_future(anext(stream))
             waiters.add(receive)
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
@@ -232,6 +252,15 @@ class PubSubSource:
         Shared with the pipeline; required when ``cfg.managed_subscriptions`` is
         set. Those topics read through ManagedSubscribe and commit their
         server-side cursor through it, never through the CheckpointStore.
+    hold_reconnect_delay:
+        Seconds a managed connection stays open after a record holds its
+        cursor before it is ended, so Salesforce replays from the last commit.
+        Doubles on each reconnect that commits nothing, up to
+        *hold_reconnect_max*, and resets once a connection commits.
+    hold_reconnect_max:
+        Upper bound for *hold_reconnect_delay* (seconds).
+    hold_sleep:
+        Performs the hold-reconnect wait; injected so tests use a fake clock.
     owned_categories:
         Canonical event categories (see :mod:`sf2loki.sources.overlap`) owned by
         *other* enabled sources.  Wildcard-DISCOVERED topics in these categories
@@ -258,6 +287,9 @@ class PubSubSource:
         owned_categories: frozenset[str] = frozenset(),
         transform_salt: str = "",
         managed_commits: ManagedCommitRouter | None = None,
+        hold_reconnect_delay: float = _HOLD_RECONNECT_DELAY,
+        hold_reconnect_max: float = _HOLD_RECONNECT_MAX,
+        hold_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._managed: dict[str, PubSubManagedSubscription] = {
             sub.topic: sub for sub in cfg.managed_subscriptions
@@ -265,6 +297,9 @@ class PubSubSource:
         if self._managed and managed_commits is None:
             raise ValueError("managed Pub/Sub subscriptions need a ManagedCommitRouter")
         self._managed_commits = managed_commits
+        self._hold_reconnect_delay = hold_reconnect_delay
+        self._hold_reconnect_max = max(hold_reconnect_max, hold_reconnect_delay)
+        self._hold_sleep = hold_sleep
         self._cfg = cfg
         self._client = client
         self._sm_fields = list(sm_fields)
@@ -748,11 +783,13 @@ class PubSubSource:
         Every connection gets a fresh cursor that is closed when the connection
         ends, so a reconnect discards uncommitted progress and Salesforce
         replays from its last commit. A record that is filtered or cannot be
-        decoded holds the cursor rather than being skipped.
+        decoded holds the cursor rather than being skipped, and a held
+        connection is ended after a bounded wait so that replay happens (#648).
         """
         assert self._managed_commits is not None  # enforced in __init__
         topic = sub.topic
         backoff = self._reconnect_backoff
+        hold_delay = self._hold_reconnect_delay
         attempt = 0
         stream_up = self._metrics.pubsub_stream_up.labels(topic=topic)
         log.info("pubsub managed subscribing", topic=topic, subscription=sub.name)
@@ -765,6 +802,8 @@ class PubSubSource:
                 received = False  # any record or keepalive seen on THIS connection
                 position = b""  # last replay id seen on THIS connection
                 cursor = self._managed_commits.open(topic, self._metrics)
+                held_end = asyncio.Event()
+                hold_timer = asyncio.create_task(self._end_after_hold(cursor, hold_delay, held_end))
                 try:
                     try:
                         stream = self._client.managed_subscribe(
@@ -774,7 +813,7 @@ class PubSubSource:
                             commits=cursor,
                             num_requested=self._cfg.default_num_requested,
                         )
-                        async with aclosing(_receive_until_stop(stream, stop)) as events:
+                        async with aclosing(_receive_until_stop(stream, stop, held_end)) as events:
                             async for ev in events:
                                 if not received:
                                     received = True
@@ -806,13 +845,28 @@ class PubSubSource:
                                 entry.checkpoint = self._managed_token(topic, cursor, seq, position)
                                 await bridge.enqueue(entry)  # blocks when full = backpressure
                     finally:
+                        hold_timer.cancel()
+                        await asyncio.gather(hold_timer, return_exceptions=True)
                         # Reconnect or stop: nothing pending may commit on a later stream.
                         cursor.close()
+                        if cursor.advanced:
+                            hold_delay = self._hold_reconnect_delay
+                        elif held_end.is_set():
+                            # Held again before anything committed: likely the same
+                            # record failing on every replay, so back off.
+                            hold_delay = min(hold_delay * 2, self._hold_reconnect_max)
 
-                    # Stream ended normally.
+                    # Stream ended normally, or was ended because its cursor held.
                     stream_up.set(0)
                     if stop.is_set():
                         return
+                    if held_end.is_set():
+                        log.warning(
+                            "pubsub managed cursor held; reconnecting so Salesforce "
+                            "replays from the last commit",
+                            topic=topic,
+                            next_hold_wait=hold_delay,
+                        )
                     backoff = self._reconnect_backoff  # reset on clean close
                     if await self._sleep_or_stop(stop, backoff):
                         return
@@ -842,6 +896,14 @@ class PubSubSource:
         finally:
             stream_up.set(0)
             await self._put_sentinel(bridge.queue)
+
+    async def _end_after_hold(
+        self, cursor: ManagedCursor, delay: float, end: asyncio.Event
+    ) -> None:
+        """Set *end* once *cursor* has held for *delay* seconds."""
+        await cursor.wait_held()
+        await self._hold_sleep(delay)
+        end.set()
 
     @staticmethod
     def _managed_token(

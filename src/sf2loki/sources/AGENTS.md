@@ -38,3 +38,12 @@ org's `sf_org_id` and `environment` into every entry and rewrites checkpoint key
 stays unprefixed so `source` and `org` remain orthogonal label dimensions for dashboards, and a
 single-org config never constructs an `OrgSource` at all, keeping that path bit-identical to the
 single-org behaviour.
+
+## Managed Pub/Sub cursors (`managed_cursor.py`)
+
+Only a record delivered to Loki or archived advances a managed cursor, and a commit never passes
+an earlier undelivered record. The prefix rule in `ManagedCursor.acknowledge` enforces the
+second half, so a keepalive (checkpoint-only token) is acknowledged whatever its flush's outcome:
+it has no record to lose, and the prefix keeps it behind a held one. A held cursor never clears
+on its own connection; `PubSubSource` ends that connection after a bounded wait so Salesforce
+replays from the last commit.
