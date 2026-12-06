@@ -72,7 +72,11 @@ def test_tracing_exports_with_the_metrics_resource() -> None:
         metrics_data = metrics._in_memory.get_metrics_data()
         assert metrics_data is not None
         (resource_metrics,) = metrics_data.resource_metrics
-        assert finished.resource.attributes == resource_metrics.resource.attributes
+        assert "service.version" not in resource_metrics.resource.attributes
+        trace_attrs_without_version = {
+            k: v for k, v in finished.resource.attributes.items() if k != "service.version"
+        }
+        assert trace_attrs_without_version == dict(resource_metrics.resource.attributes)
         assert get_tracer_provider() is global_provider
         tracing.tracer().start_span("loki.push").end()
         tracing.shutdown()

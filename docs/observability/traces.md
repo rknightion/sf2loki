@@ -39,8 +39,11 @@ which can include waiting for downstream capacity. A Big Object span covers a wh
 segment, not each SOQL page or row. Loki records one event per push attempt, including the
 successful attempt and any parsed retry delay. A separate checkpoint span times the store's
 batch write. No tracing context crosses the queue: push and checkpoint spans start their own
-traces, not child spans of a Salesforce poll. Use their times and shared service resource to
-compare them, not trace IDs to follow a particular record.
+traces, not child spans of a Salesforce poll. Use their times and shared service resource (`service.name` and any configured
+`resource_attributes`) to compare them, not trace IDs to follow a particular record.
+Traces keep `service.version` on their OTLP resource for per-span build attribution,
+whereas metrics omit it from the metrics resource and expose version via
+`sf2loki_build_info` (see [Querying the build version](metrics.md#querying-the-build-version)).
 
 Stage names are fixed. Span metadata contains operational counts, attempt numbers and status,
 not event fields, record IDs, checkpoint values, URLs, credentials or exception messages. Keep
