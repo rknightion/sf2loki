@@ -13,7 +13,7 @@ from sf2loki.model import Batch, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics
 from sf2loki.obs.tracing import Tracing
-from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
+from sf2loki.sinks.base import RetryableSinkError
 from sf2loki.sinks.loki.labels import LabelGuardError, guard_static_labels
 from sf2loki.sinks.loki.sink import LokiSink
 
@@ -83,16 +83,14 @@ class FanOutSink:
                 unroutable += len(entries)
                 continue
             dropped: dict[str, list[LogEntry]] = {}
-            truncated: set[int] = set()
             try:
                 truncated = await sink._push(Batch(entries), dropped)
-            except PermanentSinkError as exc:
-                dropped.setdefault(exc.reason, []).extend(entries)
             except RetryableSinkError as exc:
                 if retryable is None:
                     retryable = exc
-            if dropped:
-                pending.append((sink, dropped, truncated))
+            else:
+                if dropped:
+                    pending.append((sink, dropped, truncated))
 
         if unroutable:
             message = "Loki fan-out found an unknown or empty org alias; holding for replay"

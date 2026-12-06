@@ -9,18 +9,22 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import cramjam
+import httpx
 import pytest
 import structlog.testing
 from opentelemetry.sdk.metrics.export import Gauge
 
 from sf2loki import app as app_module
 from sf2loki.app import App, Pipeline
-from sf2loki.config import Config, DeadLetterConfig, EgressConfig, LokiBatchConfig
+from sf2loki.config import Config, DeadLetterConfig, EgressConfig, LokiBatchConfig, LokiConfig
 from sf2loki.deadletter import DeadLetterWriter, ReplayScope, build_writer, iter_dead_letters
 from sf2loki.egress import EgressGovernor
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
+from sf2loki.sinks.loki._generated import loki_push_pb2
+from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.state.base import CheckpointStore
 from sf2loki.state.file_store import FileCheckpointStore
@@ -202,7 +206,7 @@ async def test_deadletter_pipeline_captures_permanent_drop_before_commit(tmp_pat
             records = list(iter_dead_letters(file))
             assert [record.entry for record in records] == [first, last]
             assert [record.reason for record in records] == ["permanent", "permanent"]
-            assert all(record.scope == scope for record in records)
+            assert all(record.scope == scope and not record.truncated for record in records)
             await super().commit(key, value)
 
     state = InspectedState()
@@ -224,6 +228,59 @@ async def test_deadletter_pipeline_captures_permanent_drop_before_commit(tmp_pat
         == 2
     )
     assert metrics.registry.sum_samples("sf2loki_deadletter_bytes_written_total") > 0
+
+
+@pytest.mark.parametrize(("status", "reason"), [(400, "bad_request"), (413, "oversized_413")])
+async def test_deadletter_pipeline_captures_capped_singleton_as_sent(
+    tmp_path: Path, status: int, reason: str
+) -> None:
+    path = tmp_path / "spool"
+    spool = DeadLetterConfig(enabled=True, path=path, max_file_bytes=512)
+    writer = build_writer(spool)
+    batch = _batch_cfg(max_entries=1, max_line_bytes=15)
+    scope = ReplayScope("https://loki.example.invalid/push", "fixture-tenant")
+    loki = LokiConfig(url=scope.push_url, tenant_id=scope.tenant_id, batch=batch)
+    original = "é" * 512
+    row = _entry("cursor", "next", original)
+    row.structured_metadata = {"sample": "雪"}
+    metrics, state = Metrics(), FakeState()
+    sent: list[bytes] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        assert not state.committed
+        assert request.headers["Content-Type"] == "application/x-protobuf"
+        body = bytes(cramjam.snappy.decompress_raw(request.content))
+        push = loki_push_pb2.PushRequest()
+        push.ParseFromString(body)
+        (stream,) = push.streams
+        (entry,) = stream.entries
+        sent.append(entry.line.encode("utf-8"))
+        return httpx.Response(status)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
+        pipe = Pipeline(
+            sources=[FakeSource([row])],
+            sink=LokiSink(loki, client, metrics=metrics, dead_letter=writer),
+            state=state,
+            batch=batch,
+            metrics=metrics,
+            dead_letter=writer,
+            dead_letter_scope=lambda _: scope,
+        )
+        await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+
+    assert sent == [("é" * 7).encode("utf-8")]
+    assert row.line == original and row.line_nbytes() > spool.max_file_bytes
+    assert state.committed == {"cursor": "next"}
+    assert metrics.registry.sum_samples("sf2loki_loki_entries_dropped_total") == 1
+    assert metrics.registry.sum_samples("sf2loki_deadletter_write_errors_total") == 0
+    (segment,) = path.glob("*.ndjson")
+    assert segment.stat().st_size <= spool.max_file_bytes
+    (record,) = iter_dead_letters(segment)
+    assert record.entry.line.encode("utf-8") == sent[0]
+    assert (record.truncated, record.reason, record.scope) == (True, reason, scope)
+    assert record.entry.checkpoint == row.checkpoint
+    assert record.entry.structured_metadata == row.structured_metadata
 
 
 @pytest.mark.parametrize("include_budget_drops", [False, True])

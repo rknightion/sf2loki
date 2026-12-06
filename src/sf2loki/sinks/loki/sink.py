@@ -104,6 +104,14 @@ def _compute_wait(retry_state: tenacity.RetryCallState) -> float:
     return min(max(base, retry_after), _RETRY_AFTER_CAP)
 
 
+class CappedLokiEntryRejected(PermanentSinkError):
+    """Loki rejected a capped singleton; capture this wire entry, not the original."""
+
+    def __init__(self, message: str, *, reason: str, entry: LogEntry) -> None:
+        super().__init__(message, reason=reason)
+        self.entry = entry
+
+
 class LokiSink:
     """Push Batch objects to a Loki HTTP endpoint.
 
@@ -302,10 +310,22 @@ class LokiSink:
     async def _push(
         self, batch: Batch, dropped: dict[str, list[LogEntry]] | None = None
     ) -> set[int]:
-        """Push without recording split drops if the caller owns a wider replay unit."""
+        """Push and defer drop recording if the caller owns a wider replay unit."""
         capped, truncated = self._cap_lines(batch)
         rejected: dict[str, list[LogEntry]] = {}
-        await self._deliver(capped, rejected, replay=False)
+        try:
+            await self._deliver(capped, rejected, replay=False)
+        except PermanentSinkError as exc:
+            # Only a rejected top-level singleton escapes _deliver. Fan-out
+            # settles it like a split drop; a direct caller still owns the drop.
+            if dropped is not None:
+                rejected[exc.reason] = capped.entries
+            elif truncated:
+                raise CappedLokiEntryRejected(
+                    str(exc), reason=exc.reason, entry=capped.entries[0]
+                ) from exc
+            else:
+                raise
         if dropped is not None:
             # Fan-out records only after all routes finish. Truncation is
             # tracked by identity of the capped copies, alongside this result.

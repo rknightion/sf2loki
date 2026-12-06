@@ -56,7 +56,7 @@ from sf2loki.obs.metrics import Metrics, record_entries_dropped
 from sf2loki.obs.tracing import Tracing
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.fanout import FanOutSink, route_key
-from sf2loki.sinks.loki.sink import LokiSink
+from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
 from sf2loki.sources._lifecycle import closing_events
 from sf2loki.sources.apexlog_source import ApexLogSource
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
@@ -550,7 +550,10 @@ class Pipeline:
                     reason=exc.reason,
                     error=str(exc),
                 )
-                await self._capture_drop(batch.entries, exc.reason)
+                if isinstance(exc, CappedLokiEntryRejected):
+                    await self._capture_drop([exc.entry], exc.reason, truncated={id(exc.entry)})
+                else:
+                    await self._capture_drop(batch.entries, exc.reason)
                 await self._commit(lane, all_entries)
                 return
             else:
@@ -564,10 +567,16 @@ class Pipeline:
                 await self._commit(lane, all_entries)
                 return
 
-    async def _capture_drop(self, entries: list[LogEntry], reason: str) -> None:
+    async def _capture_drop(
+        self, entries: list[LogEntry], reason: str, *, truncated: set[int] | None = None
+    ) -> None:
         if self._dead_letter is not None and self._dead_letter_scope is not None:
             await self._dead_letter.capture(
-                entries, reason=reason, metrics=self._metrics, resolve_scope=self._dead_letter_scope
+                entries,
+                reason=reason,
+                metrics=self._metrics,
+                resolve_scope=self._dead_letter_scope,
+                truncated=truncated,
             )
 
     async def _commit(self, lane: _LaneState, batch: Batch) -> None:

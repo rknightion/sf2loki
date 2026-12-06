@@ -73,7 +73,7 @@ from sf2loki.shaping import (
     route_fields,
 )
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
-from sf2loki.sinks.loki.sink import LokiSink
+from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
 from sf2loki.sources.eventlogfile_source import _parse_checkpoint
 from sf2loki.state import build_store
 from sf2loki.state.base import CheckpointStore
@@ -342,7 +342,10 @@ async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bo
             backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
             continue
         except PermanentSinkError as exc:
-            await sink.capture_drop(batch.entries, exc.reason)
+            if isinstance(exc, CappedLokiEntryRejected):
+                await sink.capture_drop([exc.entry], exc.reason, truncated={id(exc.entry)})
+            else:
+                await sink.capture_drop(batch.entries, exc.reason)
             record_entries_dropped(metrics, batch.entries, exc.reason)
             log.error(
                 "backfill: dropping undeliverable batch",
