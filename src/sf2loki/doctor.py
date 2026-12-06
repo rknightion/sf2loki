@@ -59,6 +59,7 @@ from sf2loki.config import (
 from sf2loki.coordinate._object_lease import _AccessDenied, _Adapter, _Conflict
 from sf2loki.coordinate.gcs_lease import _gcs_client, _GcsAdapter
 from sf2loki.coordinate.s3_lease import _s3_client, _S3Adapter
+from sf2loki.deadletter import ReplayScope, check_spool
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import redact_url_userinfo, url_userinfo_warnings
 from sf2loki.obs.metrics import Metrics
@@ -1200,6 +1201,27 @@ async def _check_org_loki(loki: LokiConfig, org: OrgConfig, checks: _OrgChecks) 
     )
 
 
+def _check_dead_letter(default: LokiConfig, routes: dict[str, LokiConfig]) -> CheckResult:
+    try:
+        for route in (default, *routes.values()):
+            ReplayScope.from_loki(route)
+    except ValueError:
+        return CheckResult(
+            "deadletter",
+            "FAIL",
+            "use an absolute Loki push URL without userinfo, query or fragment"
+            " and a valid tenant on each route",
+        )
+    try:
+        return CheckResult("deadletter", "PASS", check_spool(default.dead_letter.path))
+    except OSError:
+        return CheckResult(
+            "deadletter",
+            "FAIL",
+            "spool needs a trusted writable parent and a private owned directory",
+        )
+
+
 async def run_doctor(
     config_path: Path | None,
     *,
@@ -1289,6 +1311,8 @@ async def _run_checks(
     results.append(await _check_telemetry(cfg))
     results.append(await _check_traces(cfg))
     results.append(await _check_state(cfg))
+    if cfg.sink.loki.dead_letter.enabled:
+        results.append(await asyncio.to_thread(_check_dead_letter, cfg.sink.loki, routes))
     results.append(await _check_coordinator(cfg))
     if legacy is not None:
         results.append(legacy.limits)

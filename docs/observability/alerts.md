@@ -97,6 +97,11 @@ after any change.
 
 ## When an alert fires
 
+For `sf2loki-loki-push-failing` or `sf2loki-no-recent-push`, check the Loki drop counter separately.
+A permanent rejection can discard rows even when the connector is still pushing. If local capture
+is enabled, follow [Recover dropped Loki entries](../deployment/dead-letter.md) rather than
+rewinding a checkpoint to recover the rejected rows.
+
 If a checkpoint is the poison record blocking the pipeline queue (a likely
 cause behind `sf2loki-no-recent-push` or either ingest-lag alert), see
 [State & checkpoints](../deployment/state.md) for how to inspect and advance

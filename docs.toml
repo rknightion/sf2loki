@@ -58,6 +58,7 @@ Architecture = "architecture.md"
     { Kubernetes = "deployment/kubernetes.md" },
     { "High Availability" = "deployment/high-availability.md" },
     { "State & Checkpoints" = "deployment/state.md" },
+    { "Recover Loki Drops" = "deployment/dead-letter.md" },
 ]
 
 [[site.nav]]

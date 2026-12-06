@@ -192,6 +192,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Emit a machine-readable preview instead of the table (requires --dry-run).",
     )
 
+    deadletter_parser = subparsers.add_parser(
+        "deadletter", help="Inspect or replay locally captured Loki drops."
+    )
+    deadletter_subparsers = deadletter_parser.add_subparsers(
+        dest="deadletter_command", required=True
+    )
+    deadletter_list = deadletter_subparsers.add_parser("list", help="List spool segments.")
+    deadletter_replay = deadletter_subparsers.add_parser(
+        "replay", help="Replay pending segments into their original Loki destinations."
+    )
+    deadletter_replay.add_argument(
+        "files", type=Path, nargs="*", help="Pending files (all by default)."
+    )
+    deadletter_replay.add_argument(
+        "--dry-run", action="store_true", help="Validate without sending."
+    )
+    for action in (deadletter_list, deadletter_replay):
+        action.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+
     state_parser = subparsers.add_parser(
         "state",
         help="Inspect/repair checkpoints in the configured state store (see "
@@ -304,6 +323,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 legacy_fallback=legacy_fallback,
                 dry_run=args.dry_run,
                 json_output=args.json_output,
+            )
+        )
+
+    if args.command == "deadletter":
+        from sf2loki.deadlettercmd import run_deadletter
+
+        return uvloop.run(
+            run_deadletter(
+                args.config,
+                command=args.deadletter_command,
+                files=getattr(args, "files", []),
+                dry_run=getattr(args, "dry_run", False),
             )
         )
 

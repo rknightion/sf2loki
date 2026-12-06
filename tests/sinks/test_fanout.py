@@ -6,13 +6,15 @@ import base64
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import pytest
 import structlog.testing
 from pydantic import SecretStr
 
-from sf2loki.config import LokiConfig
+from sf2loki.config import DeadLetterConfig, LokiConfig
+from sf2loki.deadletter import ReplayScope, build_writer, iter_dead_letters
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.sinks.base import RetryableSinkError
@@ -229,6 +231,67 @@ async def test_retry_attempts_all_orgs_and_defers_nested_and_singleton_drop_coun
         "mock-private-token",
     ):
         assert sensitive not in repr(logs)
+
+
+async def test_fanout_defers_capped_singleton_capture_until_all_routes_settle(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "spool"
+    spool = DeadLetterConfig(enabled=True, path=path, max_file_bytes=512)
+    metrics = Metrics()
+    drops = "sf2loki_loki_entries_dropped_total"
+    errors = "sf2loki_deadletter_write_errors_total"
+    recovered = False
+    sent: list[list[str]] = []
+    default_statuses: list[int] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert not path.exists()
+        assert metrics.registry.sum_samples(drops) == 0
+        if request.headers["X-Scope-OrgID"] == "tenant-a":
+            sent.append(_lines(request))
+            return httpx.Response(413)
+        status = 204 if recovered else 403
+        default_statuses.append(status)
+        return httpx.Response(status)
+
+    route = _cfg("tenant-a", url=OTHER_URL)
+    route.batch.max_line_bytes = 15
+    fanout = FanOutSink(
+        _cfg("shared"),
+        {"a": route},
+        client_factory=_Clients(respond).build,
+        metrics=metrics,
+        dead_letter=build_writer(spool),
+    )
+    poison = _entry("é" * 512, "a")
+    # Keep the cursor small independently of the oversized line.
+    poison.checkpoint = CheckpointToken(key=poison.checkpoint.key, value="next")
+    batch = Batch([poison, _entry("default", None)])
+    try:
+        with pytest.raises(RetryableSinkError, match="HTTP 403"):
+            await fanout.push(batch)
+        assert not path.exists()
+        assert metrics.registry.sum_samples(drops) == 0
+        assert metrics.registry.sum_samples(errors) == 0
+        recovered = True
+        await fanout.push(batch)
+    finally:
+        await fanout.aclose()
+
+    assert sent == [["é" * 7], ["é" * 7]]
+    assert default_statuses == [403, 204]
+    assert poison.line == "é" * 512
+    assert metrics.registry.sum_samples(drops) == 1
+    assert metrics.registry.sum_samples(errors) == 0
+    (segment,) = path.glob("*.ndjson")
+    (record,) = iter_dead_letters(segment)
+    assert record.entry.line == sent[-1][0]
+    assert (record.truncated, record.reason, record.scope) == (
+        True,
+        "oversized_413",
+        ReplayScope(OTHER_URL, "tenant-a"),
+    )
 
 
 async def test_redirect_never_makes_a_second_request_even_if_client_follows_redirects() -> None:

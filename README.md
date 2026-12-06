@@ -591,6 +591,9 @@ at `/var/lib/sf2loki`) so resume survives container recreation — the container
 so make it writable first: `mkdir -p state && chmod 770 state && chown 10001 state` (770 + chown,
 not a permissive 777 — `sf2loki doctor`'s own FAIL hint recommends the same).
 
+Enable optional [dead-letter capture](docs/deployment/dead-letter.md) to keep permanently dropped
+Loki rows on a private persistent volume and replay them without rewinding checkpoints.
+
 **Secret file permissions — same uid-10001 rule.** The files in `./secrets` must be *readable* by
 uid 10001 or the service crash-loops at startup with an actionable "permission denied" error. A
 root-owned `chmod 0600` key file (the natural way to store one) is exactly the trap: use

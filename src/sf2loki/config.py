@@ -977,6 +977,32 @@ class EgressConfig(StrictModel):
     )
 
 
+class DeadLetterConfig(StrictModel):
+    """Optional private, bounded spool for shaped entries dropped by Loki delivery."""
+
+    enabled: bool = Field(default=False, description="Capture permanently dropped entries.")
+    path: Path = Field(
+        default=Path("/var/lib/sf2loki/deadletter"),
+        description="Private spool directory under a trusted, existing parent.",
+    )
+    max_bytes: int = Field(
+        default=67_108_864, ge=65, description="Total spool bytes; prune oldest segments first."
+    )
+    max_file_bytes: int = Field(default=8_388_608, ge=65, description="Rotate at this byte limit.")
+    retention: Duration = Field(
+        default=timedelta(days=7), gt=timedelta(0), description="Prune older segments on capture."
+    )
+    include_budget_drops: bool = Field(
+        default=False, description="Also capture entries discarded by the egress budget."
+    )
+
+    @model_validator(mode="after")
+    def _validate_limits(self) -> DeadLetterConfig:
+        if self.max_file_bytes > self.max_bytes:
+            raise ValueError("max_file_bytes must not exceed max_bytes")
+        return self
+
+
 class LokiConfig(StrictModel):
     """Loki push-API sink.
 
@@ -1013,6 +1039,9 @@ class LokiConfig(StrictModel):
     egress: EgressConfig = Field(
         default_factory=EgressConfig,
         description="Egress guardrails: rate caps + daily byte budget (all off by default).",
+    )
+    dead_letter: DeadLetterConfig = Field(
+        default_factory=DeadLetterConfig, description="Local dead-letter capture and replay."
     )
     labels: dict[str, str] = Field(
         default_factory=dict,

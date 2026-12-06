@@ -642,6 +642,13 @@ config:
         max_bytes_per_second: 0  # Token-bucket cap on pushed (pre-compression) bytes/second; 0 disables.
         daily_byte_budget: 0  # Maximum pre-compression bytes pushed per UTC day; 0 disables. The used counter persists in the state store, so restarts don't reset it. WARN at 80%, ERROR + budget_action at 100%.
         budget_action: pause  # What to do when the daily budget is exhausted: pause (hold pushes + checkpoints until the next UTC day; data delayed, never lost, readiness reports degraded) | drop (keep running, discard over-budget entries).
+      dead_letter:  # Local dead-letter capture and replay.
+        enabled: false  # Capture permanently dropped entries.
+        path: /var/lib/sf2loki/deadletter  # Private spool directory under a trusted, existing parent.
+        max_bytes: 67108864  # Total spool bytes; prune oldest segments first.
+        max_file_bytes: 8388608  # Rotate at this byte limit.
+        retention: 1w  # Prune older segments on capture.
+        include_budget_drops: false  # Also capture entries discarded by the egress budget.
       labels: {service_name: salesforce}  # Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged.
       structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey]  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
   state:  # Checkpoint/state store settings.

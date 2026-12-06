@@ -173,6 +173,7 @@
 | `compression` | `Literal['snappy', 'gzip', 'none']` | snappy | no | Compression: snappy (protobuf) \| gzip (json) \| none. |
 | `batch` | `LokiBatchConfig` |  | no | Push batching settings. |
 | `egress` | `EgressConfig` |  | no | Egress guardrails: rate caps + daily byte budget (all off by default). |
+| `dead_letter` | `DeadLetterConfig` |  | no | Local dead-letter capture and replay. |
 | `labels` | `dict[str, str]` | {service_name: salesforce} | no | Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged. |
 | `structured_metadata_fields` | `list[str]` | [replay_id, UserId, Username, SourceIp, SessionKey] | no | Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name. |
 
@@ -195,6 +196,17 @@
 | `max_bytes_per_second` | `float` | 0 | no | Token-bucket cap on pushed (pre-compression) bytes/second; 0 disables. |
 | `daily_byte_budget` | `int` | 0 | no | Maximum pre-compression bytes pushed per UTC day; 0 disables. The used counter persists in the state store, so restarts don't reset it. WARN at 80%, ERROR + budget_action at 100%. |
 | `budget_action` | `Literal['pause', 'drop']` | pause | no | What to do when the daily budget is exhausted: pause (hold pushes + checkpoints until the next UTC day; data delayed, never lost, readiness reports degraded) \| drop (keep running, discard over-budget entries). |
+
+## DeadLetterConfig
+
+| Field | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | `bool` | false | no | Capture permanently dropped entries. |
+| `path` | `Path` | /var/lib/sf2loki/deadletter | no | Private spool directory under a trusted, existing parent. |
+| `max_bytes` | `int` | 67108864 | no | Total spool bytes; prune oldest segments first. |
+| `max_file_bytes` | `int` | 8388608 | no | Rotate at this byte limit. |
+| `retention` | `Duration` | 1w | no | Prune older segments on capture. |
+| `include_budget_drops` | `bool` | false | no | Also capture entries discarded by the egress budget. |
 
 ## StateConfig
 
