@@ -22,6 +22,18 @@ def test_each_alert_file_is_one_grafana_alert() -> None:
         assert rule["metadata"]["name"] == path.stem
 
 
+def test_each_alert_fires_on_its_threshold_expression() -> None:
+    # `source: true` marks the expression Grafana evaluates as the condition.
+    # On the query itself the threshold is ignored and any non-zero value fires.
+    for path in sorted(_ALERTS.glob("*.yaml")):
+        expressions = yaml.safe_load(path.read_text())["spec"]["expressions"]
+        conditions = [ref for ref, expression in expressions.items() if expression.get("source")]
+        assert len(conditions) == 1, path.name
+        model = expressions[conditions[0]]["model"]
+        assert model["type"] == "threshold", path.name
+        assert model["conditions"][0]["evaluator"]["params"], path.name
+
+
 @pytest.mark.parametrize(
     ("rule_name", "metric", "lookback", "range_function"),
     [
