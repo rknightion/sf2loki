@@ -27,8 +27,8 @@ loaded/selected, but uses exit **1** for a live-preflight check FAIL on an other
 | Code | Meaning |
 |---|---|
 | `0` | Success (or `--check`/`doctor` passed with no FAIL). |
-| `1` | `doctor` found at least one FAIL. `backfill` failed, or its preview could not finish listing. |
-| `2` | Config/wiring error — bad secrets, invalid YAML, source overlap, bad org selection. |
+| `1` | `doctor` found at least one FAIL. `backfill` failed, or its preview could not finish listing. `deadletter list` or `replay` could not complete, or `replay` had rows Loki permanently rejected. A `state` operation failed (state file locked, HA coordinator refusal without `--force`, write conflict, corrupt checkpoint document, or a store error). |
+| `2` | Config/wiring error — bad secrets, invalid YAML, source overlap, bad org selection. `deadletter` and `state` also return `2` when the config cannot be loaded. |
 
 ## `sf2loki` (run the daemon)
 
@@ -187,7 +187,7 @@ cannot finish, the preview reports partial figures (`complete: false` in JSON) a
 Do not use an incomplete result to approve a run. A full listing page at one `CreatedDate` can
 block further progress; increase `sources.eventlogfile.page_size` and preview again.
 
-## `sf2loki config example|reference|schema`
+## `sf2loki config example|reference|schema|helm-values`
 
 Prints generated configuration documentation to stdout — no config file needed.
 
@@ -196,6 +196,7 @@ Prints generated configuration documentation to stdout — no config file needed
 | `example` | Annotated example YAML (same content as [`config.example.yaml`](https://github.com/rknightion/sf2loki/blob/main/config.example.yaml)). |
 | `reference` | Markdown reference of every key, type, default, and description (same content as [config-reference.md](../config-reference.md)). |
 | `schema` | The config's JSON schema. |
+| `helm-values` | The generated `config:` block of the Helm chart's `values.yaml`, between its BEGIN and END markers. Maintainers splice it in with `just gen`; operators rarely need it. |
 
 ```bash
 sf2loki config example > config.yaml
@@ -207,6 +208,12 @@ Use `deadletter list` to see local spool segments and `deadletter replay` to val
 pending segments to their original Loki destinations. Replay returns 1 if it cannot complete or
 if Loki permanently rejects any rows. It never changes checkpoints. See the
 [recovery runbook](../deployment/dead-letter.md) before replaying.
+
+| Argument or flag | Applies to | Description |
+|---|---|---|
+| `files...` | `replay` | Pending segment files to replay. Default: all pending segments. |
+| `--dry-run` | `replay` | Validate the selected segments and report the row count without sending. |
+| `--config PATH` | `list`, `replay` | YAML config file, as for every subcommand. |
 
 ## `sf2loki state`
 
