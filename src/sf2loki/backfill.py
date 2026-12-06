@@ -179,6 +179,7 @@ class _RunStats:
 
     files_processed: int = 0
     rows_attempted: int = 0
+    rows_disposed: int = 0  # Acknowledged or permanently dropped in completed chunks.
     bytes_attempted: int = 0
     api_calls: int = 0
 
@@ -395,7 +396,10 @@ async def _process_file(
             chunk.sort(key=lambda entry: entry.timestamp)
         stats.rows_attempted += len(chunk)
         stats.bytes_attempted += size
-        return await _push_with_retry(sink, Batch(entries=chunk), metrics)
+        if not await _push_with_retry(sink, Batch(entries=chunk), metrics):
+            return False
+        stats.rows_disposed += len(chunk)
+        return True
 
     created = _parse_created(file_meta.created_date)
     batch_cfg = cfg.sink.loki.batch
@@ -831,11 +835,15 @@ async def _preview_backfill(
 
 def _print_summary(stats: _RunStats, metrics: Metrics, elapsed: float) -> None:
     dropped = _dropped_from_metrics(metrics)
-    pushed = max(stats.rows_attempted - dropped, 0)
+    pushed = stats.rows_disposed - dropped
+    # A failed push may have delivered part of a split. The sink only finalises
+    # the outcome of the whole chunk on success, so treat that chunk as unknown.
+    unknown = stats.rows_attempted - stats.rows_disposed
     print(
         f"{_LOG_PREFIX} summary: files={stats.files_processed} rows_pushed={pushed} "
         f"rows_dropped={dropped} bytes_pushed={stats.bytes_attempted} "
-        f"api_calls={stats.api_calls} elapsed={elapsed:.1f}s"
+        f"api_calls={stats.api_calls} elapsed={elapsed:.1f}s "
+        f"rows_attempted={stats.rows_attempted} rows_delivery_unknown={unknown}"
     )
 
 
