@@ -10,6 +10,16 @@ Do not assume JSON is the normal path when reading a sink log line or writing a 
 `sink.loki.compression` (`snappy` / `gzip` / `none`) only applies on the JSON path: protobuf is
 snappy-block-compressed inside `encode_protobuf` whatever that setting says.
 
+## Drops are reported from the push task only (#649)
+
+A sink that drops an entry and still returns normally calls `outcome.note_dropped`. The pipeline
+collects those calls with `collect_dropped()` through a context variable, so `note_dropped` must run
+in the task that executes `push` (or a child created inside it). A long-lived background task
+created earlier does not see the collection, and a managed Pub/Sub cursor would advance past its
+drops. With managed commits configured the pipeline calls `outcome.require_collection(True)` and
+such a drop is logged as an error. `Sink.push` is a frozen seam: do not widen it, keep pushing
+from the caller task. `tests/sinks/test_outcome.py` pins this.
+
 ## Three HTTP status buckets in `sink.py`, not two
 
 - 429, 5xx and transport failures: bounded tenacity retry honouring `Retry-After`, then
