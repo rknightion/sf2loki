@@ -21,7 +21,6 @@ spec:
     description: sf2loki {{ $labels.source }} p95 ingest lag is {{ $values.A.Value }}s (above 43200s) for 10m.
   expressions:
     A:
-      source: true
       datasourceUID: grafanacloud-prom
       relativeTimeRange:
         from: 15m
@@ -35,6 +34,7 @@ spec:
           type: prometheus
           uid: grafanacloud-prom
     C:
+      source: true
       datasourceUID: __expr__
       model:
         refId: C

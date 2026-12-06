@@ -24,7 +24,6 @@ spec:
     description: sf2loki reports {{ $values.A.Value }} active leader(s) (expected exactly 1) — 0 is a leaderless ingestion gap, 2+ is split-brain (double ingestion).
   expressions:
     A:
-      source: true
       datasourceUID: grafanacloud-prom
       relativeTimeRange:
         from: 5m
@@ -47,6 +46,7 @@ spec:
           type: __expr__
           uid: __expr__
     C:
+      source: true
       datasourceUID: __expr__
       model:
         refId: C

@@ -24,7 +24,6 @@ spec:
     description: Lowest Salesforce org-limit headroom is {{ $values.A.Value }}% (below 10%).
   expressions:
     A:
-      source: true
       datasourceUID: grafanacloud-prom
       relativeTimeRange:
         from: 10m
@@ -38,6 +37,7 @@ spec:
           type: prometheus
           uid: grafanacloud-prom
     C:
+      source: true
       datasourceUID: __expr__
       model:
         refId: C

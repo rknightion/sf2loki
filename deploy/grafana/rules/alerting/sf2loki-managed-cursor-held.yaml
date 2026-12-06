@@ -24,7 +24,6 @@ spec:
     description: Records keep holding the managed subscription cursor for {{ $labels.topic }} and no commit was confirmed in the last hour. Check sf2loki_pubsub_managed_held_total by reason and fix the cause before the last commit leaves the roughly 72-hour replay retention.
   expressions:
     A:
-      source: true
       datasourceUID: grafanacloud-prom
       relativeTimeRange:
         from: 1h
@@ -41,6 +40,7 @@ spec:
           type: prometheus
           uid: grafanacloud-prom
     C:
+      source: true
       datasourceUID: __expr__
       model:
         refId: C

@@ -24,7 +24,6 @@ spec:
     description: sf2loki last successful push was {{ $values.A.Value }}s ago (pipeline may be stalled).
   expressions:
     A:
-      source: true
       datasourceUID: grafanacloud-prom
       relativeTimeRange:
         from: 30m
@@ -38,6 +37,7 @@ spec:
           type: prometheus
           uid: grafanacloud-prom
     C:
+      source: true
       datasourceUID: __expr__
       model:
         refId: C

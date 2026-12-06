@@ -110,7 +110,8 @@ gcx resources push     -p deploy/grafana/rules/
 
 Copy an existing file, change `metadata.name` and `spec.title`, and adjust
 the `expressions` map — the alerting condition is the leaf `threshold`
-expression (`C`) evaluated against the query result (`A`). Keep the
+expression (`C`) evaluated against the query result (`A`). `source: true` marks the
+condition and belongs on `C`: on `A`, Grafana ignores the threshold and fires on any non-zero value. Keep the
 datasource-UID and metric-suffix caveats above in mind. Re-validate and push
 after any change.
 
