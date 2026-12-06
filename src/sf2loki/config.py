@@ -462,6 +462,7 @@ class PubSubConfig(StrictModel):
             "Redaction/filter rules applied to each decoded event payload before "
             "shaping (see TransformRule)."
         ),
+        json_schema_extra={"doc_list_example_commented": True},
     )
     bridge_max_bytes: int = Field(
         default=134_217_728,
@@ -622,7 +623,9 @@ class EventLogObjectsConfig(StrictModel):
 
     enabled: bool = Field(default=False, description="Enable the event-object polling source.")
     objects: list[EventLogObjectConfig] = Field(
-        default_factory=list, description="Event objects to poll."
+        default_factory=list,
+        description="Event objects to poll.",
+        json_schema_extra={"doc_list_example_commented": True},
     )
     transforms: list[TransformRule] = Field(
         default_factory=list,
@@ -630,6 +633,7 @@ class EventLogObjectsConfig(StrictModel):
             "Redaction/filter rules applied to each polled record before shaping "
             "(see TransformRule)."
         ),
+        json_schema_extra={"doc_list_example_commented": True},
     )
 
 
@@ -691,6 +695,7 @@ class ApexLogConfig(StrictModel):
     transforms: list[TransformRule] = Field(
         default_factory=list,
         description="Redaction/filter rules applied to each log's metadata before shaping.",
+        json_schema_extra={"doc_list_example_commented": True},
     )
 
     @model_validator(mode="after")
@@ -842,6 +847,7 @@ class EventLogFileConfig(StrictModel):
                 "ingest every EventType the org produces for this interval."
             ),
             examples=[["API", "RestApi", "BulkApi", "Report", "Login"]],
+            json_schema_extra={"doc_list_example_commented": True},
         )
     )
     exclude: list[str] = Field(
@@ -889,6 +895,7 @@ class EventLogFileConfig(StrictModel):
         description=(
             "Redaction/filter rules applied to each CSV row before shaping (see TransformRule)."
         ),
+        json_schema_extra={"doc_list_example_commented": True},
     )
     concurrency: int = Field(
         default=4,

@@ -26,19 +26,20 @@ def test_example_yaml_marks_required_fields():
     assert "client_id" in text and "url" in text
 
 
-def test_example_yaml_renders_list_of_models_as_yaml_list():
-    # Regression: list[Model] fields (e.g. EventLogObjectConfig, EventLogFileTypeConfig)
-    # must render as a YAML list of mappings, not a single collapsed mapping.
-    doc = yaml.safe_load(configdoc.example_yaml())
-    objects = doc["sources"]["eventlog_objects"]["objects"]
-    assert isinstance(objects, list)
-    assert isinstance(objects[0], dict)
-    assert "name" in objects[0]
-
-    event_types = doc["sources"]["eventlogfile"]["event_types"]
-    assert isinstance(event_types, list)
-    assert isinstance(event_types[0], dict)
-    assert "name" in event_types[0]
+def test_example_yaml_renders_list_of_models_as_empty_list_with_commented_item():
+    # list[Model] fields (e.g. EventLogObjectConfig, EventLogFileTypeConfig) render
+    # as their valid empty default, with the example item as a YAML list of
+    # mappings in comments: an active placeholder item does not validate.
+    text = configdoc.example_yaml()
+    doc = yaml.safe_load(text)
+    assert doc["sources"]["eventlog_objects"]["objects"] == []
+    assert doc["sources"]["eventlogfile"]["event_types"] == []
+    assert "# Example item (uncomment and adapt):" in text
+    uncommented = [
+        line.replace("# ", "", 1) if line.lstrip().startswith("# ") else line
+        for line in text.splitlines()
+    ]
+    assert any(line.lstrip().startswith("- name:") for line in uncommented)
 
 
 def test_example_yaml_renders_wildcard_list_as_literal_list():
