@@ -54,6 +54,7 @@ from sf2loki.config import (
     Config,
     ConfigError,
     EventLogFileTypeConfig,
+    LokiConfig,
     StateConfig,
 )
 from sf2loki.model import Batch, CheckpointToken, LogEntry
@@ -876,6 +877,7 @@ async def run_backfill(
     legacy_fallback: bool = False,
     dry_run: bool = False,
     json_output: bool = False,
+    loki_route: LokiConfig | None = None,
 ) -> int:
     """Backfill ELF history for [since, until) into Loki; return an exit code.
 
@@ -883,7 +885,8 @@ async def run_backfill(
     ``json_output`` selects the machine-readable preview instead of a table.
 
     ``cfg`` must be a single-org view (see ``config.as_single_org_view``): the CLI
-    resolves ``--org`` to one org before calling, so ``cfg.salesforce`` is set.
+    resolves ``--org`` and its optional ``loki_route`` before calling, so
+    ``cfg.salesforce`` is set and the push uses the selected route if present.
     ``event_types`` is a validated list of names, ``["*"]`` to force discovery for
     ``interval``, or ``None`` to use the configured types and their discovery fallback.
 
@@ -950,8 +953,12 @@ async def run_backfill(
                 json_output=json_output,
             )
 
-        loki_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
-        sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics)
+        sink = LokiSink(
+            cfg.sink.loki if loki_route is None else loki_route,
+            httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
+            metrics=metrics,
+            org=org_name if loki_route is not None else None,
+        )
         stack.push_async_callback(sink.aclose)
 
         stats = _RunStats()

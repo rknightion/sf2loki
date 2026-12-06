@@ -110,6 +110,7 @@ class LokiSink:
         *,
         metrics: Metrics | None = None,
         tracing: Tracing | None = None,
+        org: str | None = None,
     ) -> None:
         # Fail fast on disallowed/reserved static label keys (config error).
         guard_static_labels(cfg.labels)
@@ -119,6 +120,7 @@ class LokiSink:
         self._headers = self._build_headers()
         self._metrics = metrics if metrics is not None else Metrics()
         self._tracing = tracing if tracing is not None else Tracing()
+        self._log = log if org is None else log.bind(org=org)
         self._consecutive_auth_failures = 0
 
     # ------------------------------------------------------------------
@@ -242,13 +244,15 @@ class LokiSink:
                     self._cfg.url,
                     content=body,
                     headers={**self._headers, **content_headers},
+                    follow_redirects=False,
                 )
             except asyncio.CancelledError:
                 record_attempt(outcome="cancelled")
                 raise
             except httpx.TransportError as exc:
                 record_attempt(outcome="transport_error")
-                raise _TransientError(str(exc)) from exc
+                # Transport messages can include data from a request or remote peer.
+                raise _TransientError(type(exc).__name__) from None
 
             status = resp.status_code
             retryable = status == 429 or 500 <= status < 600
@@ -286,6 +290,7 @@ class LokiSink:
         await self._push(batch)
 
     async def _push(self, batch: Batch, dropped: dict[str, list[LogEntry]] | None = None) -> None:
+        """Push without recording split drops if the caller owns a wider replay unit."""
         if not batch.entries:
             return
 
@@ -330,13 +335,7 @@ class LokiSink:
             # A retryable sibling failure causes the caller to replay the whole
             # batch. Count drops only once the outer split finishes.
             if dropped is None:
-                for drop_reason, entries in rejected.items():
-                    record_entries_dropped(self._metrics, entries, drop_reason)
-                    log.warning(
-                        "dropping undeliverable Loki entries (permanent error during split)",
-                        entries=len(entries),
-                        reason=drop_reason,
-                    )
+                self._record_drops(rejected)
             return
 
         # Any other status is unexpected: retry rather than silently dropping
@@ -344,12 +343,19 @@ class LokiSink:
         # poison payload (400 / single-entry 413).
         raise RetryableSinkError(f"Loki push failed with unexpected HTTP {status}")
 
+    def _record_drops(self, dropped: dict[str, list[LogEntry]]) -> None:
+        for reason, entries in dropped.items():
+            record_entries_dropped(self._metrics, entries, reason)
+            self._log.warning(
+                "dropping undeliverable Loki entries", entries=len(entries), reason=reason
+            )
+
     def _note_auth_failure(self, status: int) -> None:
         """Log auth/config rejections loudly, rate-limited across retries."""
         self._consecutive_auth_failures += 1
         n = self._consecutive_auth_failures
         if n == 1 or n % _AUTH_LOG_EVERY == 0:
-            log.error(
+            self._log.error(
                 "Loki push rejected (auth/config) — check auth token / tenant_id / url; "
                 "retrying with backoff, no data dropped",
                 status=status,
@@ -358,7 +364,7 @@ class LokiSink:
 
     def _note_auth_ok(self) -> None:
         if self._consecutive_auth_failures:
-            log.info(
+            self._log.info(
                 "Loki push auth recovered",
                 after_failures=self._consecutive_auth_failures,
             )

@@ -43,6 +43,7 @@ from sf2loki.config import (
     FileLeaseConfig,
     FileStateConfig,
     K8sLeaseConfig,
+    LokiConfig,
     OrgConfig,
     PubSubConfig,
     SalesforceConfig,
@@ -51,6 +52,7 @@ from sf2loki.config import (
     TransformRule,
     as_single_org_view,
     load,
+    resolve_loki_routes,
     select_org,
     telemetry_headers,
 )
@@ -410,12 +412,12 @@ async def _loki_rejection(sink: LokiSink, entry: LogEntry, exc: PermanentSinkErr
 
 
 async def _check_loki(
-    cfg: Config, labels: dict[str, str], *, include_metadata: bool
+    cfg: LokiConfig, labels: dict[str, str], *, include_metadata: bool, org: str | None = None
 ) -> CheckResult:
-    """Push a synthetic line using deployment labels and, if needed, sample metadata."""
+    """Push a synthetic line using the resolved Loki destination and credentials."""
     loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
     try:
-        sink = LokiSink(cfg.sink.loki, loki_http, metrics=Metrics())
+        sink = LokiSink(cfg, loki_http, metrics=Metrics(), org=org)
         now = datetime.now(UTC)
         entry = LogEntry(
             timestamp=now,
@@ -431,8 +433,9 @@ async def _check_loki(
         except RetryableSinkError as exc:
             hint = ""
             if "401" in str(exc) or "403" in str(exc):
+                tenant_field = "the resolved tenant_id" if org else "sink.loki.tenant_id"
                 hint = (
-                    " — check that sink.loki.tenant_id (the numeric Loki 'User' id from "
+                    f" — check that {tenant_field} (the numeric Loki 'User' id from "
                     "Cloud Portal → your stack → Loki → Details) matches the stack the "
                     "auth_token was issued for, and that the token has the logs:write scope"
                 )
@@ -1179,6 +1182,24 @@ async def _check_org(cfg: Config, org: OrgConfig) -> _OrgChecks:
     return _OrgChecks(org_id, salesforce, [_check_transforms(view), _check_labels(view)], limits)
 
 
+async def _check_org_loki(loki: LokiConfig, org: OrgConfig, checks: _OrgChecks) -> CheckResult:
+    labels = {
+        **deployment_static_labels(loki.labels),
+        "org": org.name,
+        "environment": org.salesforce.environment,
+    }
+    org_id = checks.org_id or org.salesforce.org_id
+    if org_id:
+        labels["sf_org_id"] = org_id
+    return await _check_loki(
+        loki,
+        labels,
+        include_metadata=bool(loki.structured_metadata_fields)
+        or _sources_emit_structured_metadata(org.sources),
+        org=org.name,
+    )
+
+
 async def run_doctor(
     config_path: Path | None,
     *,
@@ -1189,6 +1210,7 @@ async def run_doctor(
     """Check one org by default, or all configured orgs in order with ``all_orgs``.
 
     Validate the whole deployment before probing and run shared checks once.
+    With route overrides, Loki is checked once per selected org.
     Return 0 for PASS/WARN/SKIP, 1 for any check failure, or 2 for invalid config
     or org selection.
     """
@@ -1207,6 +1229,15 @@ async def _run_checks(
         _skip_remaining(results, _CHECKS_AFTER_CONFIG, "config failed")
         return results, _CONFIG_ERROR_EXIT_CODE
 
+    try:
+        routes = resolve_loki_routes(cfg)
+    except ConfigError as exc:
+        # A route file may have changed since the wiring check. Fail closed
+        # before any probe and do not retain any previously resolved identity.
+        results = [CheckResult("config", "FAIL", str(exc))]
+        _skip_remaining(results, _CHECKS_AFTER_CONFIG, "config failed")
+        return results, _CONFIG_ERROR_EXIT_CODE
+
     for warning in url_userinfo_warnings(cfg):
         field, _, _ = warning.partition(" ")
         results.append(CheckResult(f"url-userinfo:{field}", "WARN", warning))
@@ -1216,9 +1247,11 @@ async def _run_checks(
         legacy = None
         for org in orgs:
             checks = await _check_org(cfg, org)
+            rows = [*checks.salesforce, *checks.local, checks.limits]
+            if routes:
+                rows.append(await _check_org_loki(routes[org.name], org, checks))
             results.extend(
-                replace(row, name=f"org={org.name}:{row.name}", org=org.name)
-                for row in [*checks.salesforce, *checks.local, checks.limits]
+                replace(row, name=f"org={org.name}:{row.name}", org=org.name) for row in rows
             )
         labels = deployment_static_labels(cfg.sink.loki.labels)
     else:
@@ -1241,10 +1274,15 @@ async def _run_checks(
         if not labels.get("sf_org_id"):
             labels.pop("sf_org_id", None)
 
-    include_metadata = bool(cfg.sink.loki.structured_metadata_fields) or any(
-        _sources_emit_structured_metadata(org.sources) for org in orgs
-    )
-    results.append(await _check_loki(cfg, labels, include_metadata=include_metadata))
+    if not routes:
+        include_metadata = bool(cfg.sink.loki.structured_metadata_fields) or any(
+            _sources_emit_structured_metadata(item.sources) for item in orgs
+        )
+        results.append(await _check_loki(cfg.sink.loki, labels, include_metadata=include_metadata))
+    elif legacy is not None:
+        selected = orgs[0]
+        loki_result = await _check_org_loki(routes[selected.name], selected, legacy)
+        results.append(replace(loki_result, org=selected.name))
     # Keep the result order of the existing single-org and --org paths.
     if legacy is not None:
         results.extend(legacy.local)

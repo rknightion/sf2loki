@@ -79,12 +79,15 @@ normal on first boot.
 
 | Flag | Description |
 |---|---|
-| `--json` | Emit machine-readable JSON instead of the table (for CI). Each row includes `org`, empty for shared rows and runs that check only a selected org. |
+| `--json` | Emit machine-readable JSON instead of the table (for CI). Each row includes `org`, empty for shared rows. A selected-org run includes the alias on its Loki row when routing is enabled. |
 | `--org NAME` | For a multi-org config, which org to check (default: the first configured org). |
 | `--all-orgs` | Check all configured orgs in order. Cannot be combined with `--org`. On a top-level `salesforce` config, this behaves like the default. |
 
-With `--all-orgs`, named-org rows use `org=<name>:<check>`. Salesforce API calls scale with the
-number of orgs, but config, Loki, telemetry, traces, state and coordinator are checked once per run.
+With `--all-orgs`, named-org rows use `org=<name>:<check>`. Config, telemetry, traces, state and
+coordination are checked once per run. With no Loki route overrides, there is also one shared Loki
+check. When any override is set, `--all-orgs` sends a synthetic probe for every configured org,
+including those that inherit the deployment destination. There is no extra unlabelled Loki probe.
+A selected-org run checks only that org's effective Loki route.
 
 ```bash
 sf2loki --config config.yaml doctor --all-orgs
@@ -133,7 +136,8 @@ filenames.
 
 Backfilled streams carry `job=sf2loki`, `service_name=sf2loki`, the selected Salesforce
 `environment` and `sf_org_id`, plus `source=eventlogfile` and the `event_type`. Multi-org
-backfills also carry `org` with the selected org name. Single-org deployments can override
+backfills also carry `org` with the selected org name and use its effective Loki route.
+Single-org deployments can override
 the identity defaults with `sink.loki.labels`. In multi-org deployments, keep `org`,
 `environment` and `sf_org_id` per org rather than setting them in `sink.loki.labels`.
 Event-time backfills add `backfill="true"`; `--ingest-timestamps` does not. If the org ID is

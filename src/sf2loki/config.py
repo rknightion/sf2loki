@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from pydantic import (
     BaseModel,
@@ -1037,6 +1038,36 @@ class SinkConfig(StrictModel):
     loki: LokiConfig = Field(description="Loki sink settings.")
 
 
+class OrgLokiConfig(StrictModel):
+    """An org's Loki destination and credentials, not its delivery settings.
+
+    Omit fields to inherit from sink.loki on the same HTTP origin. A different
+    origin requires an explicit tenant and auth choice. Use auth_token: null
+    for no Basic auth and tenant_id: null for no tenant header.
+    """
+
+    url: str | None = Field(
+        default=None,
+        description="Push URL; omit to use sink.loki.url.",
+        examples=["${ORG_LOKI_URL}"],
+    )
+    tenant_id: str | None = Field(
+        default=None,
+        description="Loki tenant, or null to use no tenant identity.",
+        examples=["${ORG_LOKI_TENANT_ID}"],
+    )
+    auth_token_file: Path | None = Field(
+        default=None,
+        description="Path to this route's token; omit when using auth_token.",
+        examples=["/etc/sf2loki/secrets/org-loki-token"],
+    )
+    auth_token: SecretStr | None = Field(
+        default=None,
+        description="Route token, or null to use no Basic auth.",
+        examples=["${ORG_LOKI_TOKEN}"],
+    )
+
+
 class FileStateConfig(StrictModel):
     path: Path = Field(
         default=Path("/var/lib/sf2loki/state.json"),
@@ -1513,8 +1544,8 @@ class OrgConfig(StrictModel):
     ``name`` becomes the ``org`` stream label value and the checkpoint-key
     prefix (``org=<name>:``), so it must be a short slug (letters, digits,
     ``_``, ``-``). Each org carries its own ``salesforce`` connection and its
-    own ``sources`` selection; the sink, state store, coordinator, and service
-    settings stay deployment-wide (one shared pipeline).
+    own ``sources`` selection. A sink override selects a destination, but
+    delivery settings, state store, coordinator and service stay shared.
     """
 
     name: str = Field(
@@ -1531,6 +1562,11 @@ class OrgConfig(StrictModel):
     )
     sources: SourcesConfig = Field(
         default_factory=SourcesConfig, description="This org's event source selection and settings."
+    )
+    sink: OrgLokiConfig | None = Field(
+        default=None,
+        description="Optional Loki destination and auth override; omit for the deployment route.",
+        json_schema_extra={"doc_optional_override": True},
     )
 
 
@@ -1551,9 +1587,9 @@ class Config(BaseSettings):
     orgs: list[OrgConfig] = Field(
         default_factory=list,
         description=(
-            "Multi-org list: ingest several Salesforce orgs from one process into one "
-            "shared sink. Set this OR top-level `salesforce` (exactly one). Each entry "
-            "carries its own salesforce + sources; the sink/state/service stay shared."
+            "Multi-org list: ingest several Salesforce orgs from one process. Set this OR "
+            "top-level `salesforce` (exactly one). Each entry carries its own salesforce "
+            "+ sources and an optional sink destination; delivery/state/service stay shared."
         ),
         # Generated docs (config.example.yaml / Helm values) render this block
         # COMMENTED OUT: it is the multi-org alternative to the single-org
@@ -1650,6 +1686,21 @@ class Config(BaseSettings):
                     "from orgs[].salesforce.org_id if set, otherwise from Salesforce userinfo "
                     "using that org's token."
                 ) from exc
+        return self
+
+    @model_validator(mode="after")
+    def _validate_routed_default_auth(self) -> Config:
+        loki = self.sink.loki
+        if loki.auth_token is None or not any(org.sink is not None for org in self.orgs):
+            return self
+        if loki.auth_token_file is not None:
+            raise ValueError(
+                "with org sink overrides, set only one of sink.loki.auth_token or auth_token_file"
+            )
+        if not loki.auth_token.get_secret_value().strip():
+            raise ValueError(
+                "with org sink overrides, sink.loki.auth_token must be non-blank or null"
+            )
         return self
 
     @model_validator(mode="after")
@@ -1763,6 +1814,88 @@ def _resolve_secret_file(
     return SecretStr(value)
 
 
+def _loki_origin(url: str, where: str) -> tuple[str, bytes, int]:
+    # Compare the host and scheme as HTTPX will send them (including IDNA),
+    # and reject even an empty userinfo delimiter before HTTPX can elide it.
+    try:
+        parsed = httpx.URL(url)
+        has_userinfo = bool(parsed.userinfo) or "@" in urlsplit(url).netloc
+    except httpx.InvalidURL, ValueError, UnicodeError:
+        raise ConfigError(f"{where}: expected an absolute HTTP(S) push URL") from None
+    if has_userinfo:
+        raise ConfigError(f"{where}: URL userinfo is forbidden; use the Loki auth fields")
+    if parsed.scheme not in {"http", "https"} or not parsed.raw_host:
+        raise ConfigError(f"{where}: expected an absolute HTTP(S) push URL")
+    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+        raise ConfigError(f"{where}: push URL port is out of range")
+    return parsed.scheme, parsed.raw_host, parsed.port or (443 if parsed.scheme == "https" else 80)
+
+
+def _org_loki_route(
+    default: LokiConfig, origin: tuple[str, bytes, int], org: OrgConfig
+) -> LokiConfig:
+    override = org.sink
+    if override is None:
+        return default
+    where = f"org {org.name!r} sink"
+    fields = override.model_fields_set
+    if "url" in fields and override.url is None:
+        raise ConfigError(f"{where}.url: omit this key to inherit the deployment URL")
+    url = default.url if override.url is None else override.url
+    same_origin = _loki_origin(url, f"{where}.url") == origin
+    inline = "auth_token" in fields
+    from_file = "auth_token_file" in fields
+    if inline and from_file:
+        raise ConfigError(f"{where}: set only one of auth_token or auth_token_file")
+    if not same_origin and (not (inline or from_file) or "tenant_id" not in fields):
+        raise ConfigError(
+            f"{where}: a different URL origin requires an explicit tenant_id and "
+            "auth_token or auth_token_file; use auth_token: null for no Basic auth"
+        )
+    if from_file:
+        if override.auth_token_file is None:
+            raise ConfigError(f"{where}.auth_token_file: set a file or use auth_token: null")
+        try:
+            token = _resolve_secret_file(override.auth_token_file, None, "Loki auth token")
+        except ConfigError, UnicodeError:
+            raise ConfigError(
+                f"{where}.auth_token_file: expected a readable, non-empty token file"
+            ) from None
+    else:
+        token = override.auth_token if inline else default.auth_token
+        if token is not None and not token.get_secret_value().strip():
+            raise ConfigError(f"{where}.auth_token: expected a non-blank token or null")
+    tenant = override.tenant_id if "tenant_id" in fields else default.tenant_id
+    route = default.model_copy(
+        update={"url": url, "tenant_id": tenant, "auth_token": token, "auth_token_file": None}
+    )
+    _validate_loki_tenant(route, where)
+    return route
+
+
+def _validate_loki_tenant(route: LokiConfig, where: str) -> None:
+    tenant = route.tenant_id
+    if tenant is not None and (not tenant or not all(33 <= ord(ch) <= 126 for ch in tenant)):
+        raise ConfigError(f"{where}.tenant_id: use a non-blank ASCII identifier or null")
+    if tenant is not None and ":" in tenant and route.auth_token is not None:
+        raise ConfigError(f"{where}.tenant_id: a Basic auth username cannot contain a colon")
+
+
+def resolve_loki_routes(cfg: Config) -> dict[str, LokiConfig]:
+    """Resolve all trusted aliases before probing or sending to any routed destination.
+
+    An empty map means the deployment uses the original shared-sink path.
+    Never change cfg.sink.loki: it remains the fallback route and the source
+    of deployment-wide OTLP defaults. Do not cache partially resolved routes.
+    """
+    if not any(org.sink is not None for org in cfg.orgs):
+        return {}
+    default = cfg.sink.loki
+    origin = _loki_origin(default.url, "sink.loki.url")
+    _validate_loki_tenant(default, "sink.loki")
+    return {org.name: _org_loki_route(default, origin, org) for org in cfg.orgs}
+
+
 def _resolve_salesforce_secrets(sf: SalesforceConfig, *, where: str = "") -> None:
     """Resolve one Salesforce config's required secret in place (auth_mode-dependent).
 
@@ -1872,7 +2005,8 @@ def load(path: Path | None = None) -> Config:
     try:
         cfg = Config(**data)
     except ValidationError as exc:
-        raise ConfigError(f"invalid configuration:\n{_format_validation_error(exc)}") from exc
+        # Pydantic's chained traceback can repeat the raw input, including secrets.
+        raise ConfigError(f"invalid configuration:\n{_format_validation_error(exc)}") from None
     cfg.service.telemetry.resolved_traces_endpoint()
     return resolve_secrets(cfg)
 

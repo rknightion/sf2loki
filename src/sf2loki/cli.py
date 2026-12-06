@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from functools import partial
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -259,7 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json_output and not args.dry_run:
             backfill_parser.error("--json requires --dry-run")
         from sf2loki.backfill import parse_backfill_date, run_backfill
-        from sf2loki.config import as_single_org_view, select_org
+        from sf2loki.config import as_single_org_view, resolve_loki_routes, select_org
 
         try:
             since = parse_backfill_date(args.since)
@@ -274,6 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resolved = cfg.resolved_orgs()
             org_name = org.name
             legacy_fallback = bool(resolved) and org.name == resolved[0].name
+            loki_route = resolve_loki_routes(cfg).get(org_name)
             cfg = as_single_org_view(cfg, org)
         except (ConfigError, ValueError) as exc:
             print(f"sf2loki: {exc}", file=sys.stderr)
@@ -286,8 +288,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _CONFIG_ERROR_EXIT_CODE
         if note:
             print(f"sf2loki: {note}", file=sys.stderr)
+        runner = (
+            run_backfill if loki_route is None else partial(run_backfill, loki_route=loki_route)
+        )
         return uvloop.run(
-            run_backfill(
+            runner(
                 cfg,
                 since=since,
                 until=until,
