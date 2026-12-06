@@ -33,6 +33,7 @@ from sf2loki import backfill as backfill_module
 from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.cli import main
 from sf2loki.config import AzureStateConfig, Config, StateConfig
+from sf2loki.deadletter import iter_dead_letters
 from sf2loki.model import Batch
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.eventlogfile_client import (
@@ -1178,6 +1179,70 @@ async def test_permanent_sink_error_counts_rows_dropped_and_continues(
     assert "rows_pushed=0" in out
 
 
+@pytest.mark.parametrize(
+    ("max_line_bytes", "truncated"),
+    [(262144, False), (32, True)],
+    ids=["plain-400", "capped-line-400"],
+)
+@respx.mock
+async def test_rejected_batch_is_captured_to_dead_letter_before_checkpoint_advances(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    max_line_bytes: int,
+    truncated: bool,
+) -> None:
+    spool = tmp_path / "spool"
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        sink={
+            "loki": {
+                "batch": {"max_line_bytes": max_line_bytes},
+                "dead_letter": {"enabled": True, "path": spool},
+            }
+        },
+    )
+    _mock_token()
+    f1 = _file("f1", "Login", _created(1))
+    _mock_list_files({"Login": [f1]})
+    # One row -> one entry -> an unsplittable single-entry batch, so the 400
+    # reaches backfill as a PermanentSinkError (a CappedLokiEntryRejected when
+    # the line was truncated by the cap).
+    _mock_downloads({"f1": _csv([(_ts(1), "poison-row-" + "x" * 64)])})
+    respx.post(LOKI_URL).mock(return_value=httpx.Response(400, text="bad request"))
+
+    spooled_at_commit: list[int] = []
+    commit = FileCheckpointStore.commit
+
+    async def spy(self: FileCheckpointStore, key: str, value: str) -> None:
+        spooled_at_commit.append(len(list(spool.glob("*.ndjson"))))
+        await commit(self, key, value)
+
+    monkeypatch.setattr(FileCheckpointStore, "commit", spy)
+
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert code == 0
+    (segment,) = spool.glob("*.ndjson")
+    (record,) = iter_dead_letters(segment)
+    assert "poison-row-" in record.entry.line
+    assert record.reason == "bad_request"
+    assert record.truncated is truncated
+    # The checkpoint advanced, and only after the rejected row was spooled.
+    assert spooled_at_commit == [1]
+    saved = json.loads((tmp_path / "state-backfill.json").read_text())
+    assert json.loads(saved["backfill:Daily:Login"])["done_ids"] == [f1.id]
+
+
 @respx.mock
 async def test_backfill_sums_drops_across_event_types_after_split_retry(
     tmp_path,
@@ -1330,6 +1395,53 @@ async def test_exit_code_1_after_exhausting_consecutive_push_failures(
     err = capsys.readouterr().err
     assert "aborting after 2 consecutive Loki push failures" in err
     assert await FileCheckpointStore(state_path).load(key) == raw
+
+
+@respx.mock
+async def test_failed_size_triggered_push_aborts_without_committing_the_file(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sink_module, "_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(backfill_module, "_RETRY_BACKOFF_BASE", 0.0)
+    monkeypatch.setattr(backfill_module, "_MAX_CONSECUTIVE_PUSH_FAILURES", 2)
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        sink={"loki": {"batch": {"max_bytes": 100, "max_entries": 1000}}},
+    )
+    _mock_token()
+    f1 = _file("f1", "Login", _created(1))
+    _mock_list_files({"Login": [f1]})
+    # Equal-length rows: each line fits max_bytes alone, two together do not,
+    # so the second row triggers the size-based mid-file push of the first.
+    _mock_downloads({"f1": _csv([(_ts(1), "first"), (_ts(1), "other")])})
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        rows = [_row_label(str(value[1])) for value in _all_values([json.loads(request.content)])]
+        # Only the first chunk keeps failing; a later chunk would be accepted.
+        return httpx.Response(500 if "first" in rows else 204)
+
+    route = respx.post(LOKI_URL).mock(side_effect=respond)
+    code = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+
+    assert code == 1
+    assert [
+        [_row_label(str(value[1])) for value in _all_values([body])]
+        for body in _decode_pushes(route)
+    ] == [["first"], ["first"]]
+    assert "aborting after 2 consecutive Loki push failures" in capsys.readouterr().err
+    assert not (tmp_path / "state-backfill.json").exists()
 
 
 @respx.mock
