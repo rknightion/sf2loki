@@ -75,10 +75,10 @@ Exactly **one** of these is set, never both:
 
 - **`salesforce`** — single-org mode: one Salesforce connection (auth mode,
   login URL, credentials) shared by that org's sources.
-- **`orgs`** — multi-org mode: a list of `{name, salesforce, sources}`
-  entries, each with its own connection and source selection, ingesting into
-  one shared sink/state/service. Each org gets its own `org` stream label and
-  checkpoint-key prefix; a per-org outage doesn't stop the others. See
+- **`orgs`** — multi-org mode: each entry has its own Salesforce connection,
+  source selection and [optional Loki route](#per-org-loki-routes). The pipeline,
+  state store and service settings are shared. Each org gets its own `org`
+  stream label and checkpoint-key prefix. See
   [Presets](presets.md) for a worked multi-org example and
   [`doctor --all-orgs`](../reference/cli.md#sf2loki-doctor) to preflight the deployment.
 
@@ -107,6 +107,33 @@ structured-metadata field list; `sink.loki.egress` holds the opt-in rate caps
 and daily byte budget. This is where Loki's cardinality discipline is
 enforced — see the fixed label allowlist in
 [`src/sf2loki/sinks/loki/labels.py`](https://github.com/rknightion/sf2loki/blob/main/src/sf2loki/sinks/loki/labels.py).
+
+#### Per-org Loki routes
+
+Set `orgs[].sink` to change only the Loki push URL, tenant or auth for that org.
+For example, `sink: {tenant_id: sandbox-logs}` inside an org reuses the deployment
+URL and token. An org without `sink` uses `sink.loki`. Batching, encoding, egress
+limits, static labels and the checkpoint store remain shared. If two orgs resolve
+to the same destination and tenant, they intentionally share that tenant.
+
+- The same origin means the same scheme, host and effective port. An explicit
+  default port (`443` for HTTPS) does not change the origin; a different scheme
+  or non-default port does. Paths can differ without changing the origin.
+- On a different origin, set both `tenant_id` and an auth choice. Set either
+  `auth_token_file` for a mounted token, `auth_token` for an inline token, or
+  `auth_token: null` to disable Basic auth. Use `tenant_id: null` to choose no
+  tenant identity. Without a token, a non-null tenant sends `X-Scope-OrgID`;
+  with a token, the tenant is the Basic username instead. Omitting a field is
+  not the same as setting it to null.
+- In a routed deployment, Loki URLs cannot contain userinfo, and token and token
+  file cannot compete. A chosen file must be readable and non-empty. A redirect
+  is treated as a failed push and is never followed. The client and its cookie
+  jar are separate for each org, even at identical URLs.
+- A sink override does not change the telemetry destination or credentials.
+  OTLP defaults still come from the deployment's `sink.loki`.
+
+[Doctor and backfill](../reference/cli.md#sf2loki-doctor) use the selected org's
+route. See the [multi-org preset](presets.md#multi-org) for an example.
 
 ### `state` — checkpoint persistence
 

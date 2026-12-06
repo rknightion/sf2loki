@@ -9,7 +9,7 @@ own `config.yaml` alongside the `sink`/`state`/`service` sections (see the
 
 | File | Purpose |
 | --- | --- |
-| [`multi-org.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/multi-org.yaml) | Ingest two Salesforce orgs (prod + emea) from one process into one shared sink via the `orgs:` list. |
+| [`multi-org.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/multi-org.yaml) | Ingest two Salesforce orgs (prod + emea) from one process, with an optional separate Loki route for emea. |
 | [`custom-object-polling.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/custom-object-polling.yaml) | SOQL-poll an arbitrary custom object (e.g. `MyAudit__c`) on a timestamp watermark. |
 | [`event-log-objects.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/event-log-objects.yaml) | SOQL-poll Salesforce Big Objects — the stored RTEM `*Event`/`*EventStore` family (`LoginEvent`, `ApiEvent`, ...). |
 | [`login-history.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/login-history.yaml) | Ingest login activity via `LoginHistory` polling, with the streamed/polled/ELF alternatives shown as commented blocks. |
@@ -19,9 +19,9 @@ own `config.yaml` alongside the `sink`/`state`/`service` sections (see the
 ## multi-org
 
 Replaces the single-org top-level `salesforce:`/`sources:` with an `orgs:`
-list — several Salesforce orgs, one sf2loki process, one shared Loki sink.
-Each org keeps its own connection and source selection; `sink`, `state`,
-`coordinate`, and `service` stay shared. Every org gets its own `org` stream
+list. Each org has its own connection, source selection and optional
+[Loki route](index.md#per-org-loki-routes). Delivery settings, `state`,
+`coordinate` and `service` stay shared. Every org gets its own `org` stream
 label and checkpoint-key prefix (`org=<name>:`), and the overlap guard runs
 per org, so the same event category on two *different* orgs is fine.
 

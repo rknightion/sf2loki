@@ -240,7 +240,19 @@ def _render_field_block(
             lines.append(f"{indent}{name}:  # {comment}")
         else:
             lines.append(f"{indent}{name}:")
-        _render_model(inner_type, indent + "  ", lines)
+        child_indent = indent + "  "
+        extra = field.json_schema_extra
+        if isinstance(extra, dict) and extra.get("doc_optional_override"):
+            # No child is active until the reader chooses it. In an override,
+            # writing a default (even null) is not the same as omitting a key.
+            lines.append(f"{child_indent}# Uncomment only keys you want to override.")
+            children: list[str] = []
+            _render_model(inner_type, child_indent, children)
+            for line in children:
+                child = line.removeprefix(child_indent)
+                lines.append(line if child.startswith("#") else f"{child_indent}# {child}")
+        else:
+            _render_model(inner_type, child_indent, lines)
         return
 
     item_model = _list_item_model_type(annotation)

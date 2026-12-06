@@ -1,11 +1,11 @@
-# Preset: multi-org ingestion — several Salesforce orgs, one sf2loki process,
-# one shared Loki sink (see the "Multi-org ingestion" section in README.md).
+# Preset: multi-org ingestion - several Salesforce orgs, one sf2loki process,
+# with an optional separate Loki route for emea.
 #
 # Replace the single-org top-level `salesforce:`/`sources:` with an `orgs:`
 # list. Set EITHER top-level `salesforce:` (single-org) OR `orgs:` (multi-org),
 # never both. Each org carries its own salesforce connection + sources; the
-# sink, state store, coordinator, and service settings stay SHARED — one
-# pipeline, one queue, one Loki tenant.
+# state store, coordinator, service and delivery settings stay shared. An org
+# can override just its Loki destination and credentials.
 #
 # Every org's entries get an `org` stream label plus their own `sf_org_id` and
 # `environment` labels (they can differ per org — note `emea` is a sandbox
@@ -53,8 +53,13 @@ orgs:
         event_types:
           - Login
           - API
+    # Optional: uncomment and set these three keys to use a different origin.
+    # sink:
+    #   url: ${EMEA_LOKI_PUSH_URL}
+    #   tenant_id: ${EMEA_LOKI_TENANT_ID}
+    #   auth_token_file: /etc/sf2loki/secrets/emea-loki-token
 
-# Shared across all orgs below this line.
+# Deployment defaults and shared settings.
 sink:
   loki:
     url: https://logs-prod-xx.grafana.net/loki/api/v1/push

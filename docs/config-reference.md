@@ -5,7 +5,7 @@
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `salesforce` | `SalesforceConfig` |  | no | Single-org Salesforce connection and authentication. Set this OR `orgs` (exactly one). Omit when using the multi-org `orgs` list. |
-| `orgs` | `list[OrgConfig]` |  | no | Multi-org list: ingest several Salesforce orgs from one process into one shared sink. Set this OR top-level `salesforce` (exactly one). Each entry carries its own salesforce + sources; the sink/state/service stay shared. |
+| `orgs` | `list[OrgConfig]` |  | no | Multi-org list: ingest several Salesforce orgs from one process. Set this OR top-level `salesforce` (exactly one). Each entry carries its own salesforce + sources and an optional sink destination; delivery/state/service stay shared. |
 | `sources` | `SourcesConfig` |  | no | Single-org event source selection and settings. Ignored (and rejected if customized) when `orgs` is used — put per-org sources under each org. |
 | `sink` | `SinkConfig` |  | yes | Log sink settings. |
 | `state` | `StateConfig` |  | no | Checkpoint/state store settings. |
@@ -44,6 +44,7 @@
 | `name` | `str` | prod | yes | Org identifier: becomes the `org` stream label and the checkpoint key prefix. Letters, digits, underscore, hyphen only; must be unique. |
 | `salesforce` | `SalesforceConfig` |  | yes | This org's Salesforce connection and authentication. |
 | `sources` | `SourcesConfig` |  | no | This org's event source selection and settings. |
+| `sink` | `OrgLokiConfig` |  | no | Optional Loki destination and auth override; omit for the deployment route. |
 
 ## SourcesConfig
 
@@ -144,6 +145,15 @@
 | `download_max_age` | `Duration` | 2h | no | Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance. |
 | `sample` | `float` | 1.0 | no | Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything. |
 | `transforms` | `list[TransformRule]` |  | no | Redaction/filter rules applied to each log's metadata before shaping. |
+
+## OrgLokiConfig
+
+| Field | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `url` | `str` | ${ORG_LOKI_URL} | no | Push URL; omit to use sink.loki.url. |
+| `tenant_id` | `str` | ${ORG_LOKI_TENANT_ID} | no | Loki tenant, or null to use no tenant identity. |
+| `auth_token_file` | `Path` | *(secret)* | no | Path to this route's token; omit when using auth_token. |
+| `auth_token` | `SecretStr` | *(secret)* | no | Route token, or null to use no Basic auth. |
 
 ## SinkConfig
 

@@ -220,7 +220,7 @@ overlap rule** that stops the same activity being double-counted across sources.
 
 ## Multi-org ingestion
 
-One process can ingest several Salesforce orgs into one shared Loki sink. Replacing the top-level
+One process can ingest several Salesforce orgs through one pipeline. Replacing the top-level
 `salesforce:`/`sources:` config with an `orgs:` list wraps each org's raw sources in
 `sf2loki.sources.org_adapter.OrgSource`, which:
 
@@ -236,8 +236,19 @@ One process can ingest several Salesforce orgs into one shared Loki sink. Replac
   if *every* org's auth fails, otherwise the failing org is logged, surfaces a
   `degraded: org <name> auth failing` readiness reason, and keeps retrying auth reactively.
 
-Single-org deployments never construct an `OrgSource` — behavior is bit-identical to
-pre-multi-org. See [Configuration](configuration/index.md) for the `orgs:` schema.
+Single-org deployments never construct an `OrgSource` and keep the original Loki sink path,
+as do multi-org deployments without route overrides. See the
+[per-org routing config](configuration/index.md#per-org-loki-routes) to opt in.
+
+With overrides, the Loki fan-out groups each flush by the trusted `org` label and tries each
+route before deciding whether to replay. Only an absent label uses the deployment route. A blank
+or unknown alias goes nowhere and holds the flush's checkpoints. A retryable route also holds the
+whole flush; successful siblings can be sent again. Permanent drops are counted only once the
+flush needs no replay. The delivery contract is at least once, not exactly once.
+
+App and the operator commands bind the effective Loki URL and headers before pushing, using the
+same config resolver. Future sink-side recovery work should use that resolved route, not infer a
+destination from an arbitrary label or reuse the deployment credentials as a fallback.
 
 ## Label / cardinality strategy
 

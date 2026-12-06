@@ -37,6 +37,7 @@ from sf2loki.config import (
     ConfigError,
     LokiBatchConfig,
     OrgConfig,
+    resolve_loki_routes,
     telemetry_headers,
 )
 from sf2loki.coordinate.base import Coordinator, NoopCoordinator, StateFenceError
@@ -53,6 +54,7 @@ from sf2loki.obs.logging import (
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
 from sf2loki.obs.tracing import Tracing
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
+from sf2loki.sinks.loki.fanout import FanOutSink
 from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources._lifecycle import closing_events
 from sf2loki.sources.apexlog_source import ApexLogSource
@@ -1074,6 +1076,7 @@ class App:
 
         resolved = cfg.resolved_orgs()
         _check_org_wildcard_overlap(resolved)
+        routes = resolve_loki_routes(cfg)
         # A real coordinator (not noop) is the exclusivity mechanism, so the file
         # store must NOT also take its process-lifetime sidecar flock: under a
         # file-lease HA pair sharing the state volume the flock either crash-loops
@@ -1168,8 +1171,22 @@ class App:
         health = Health()
 
         sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-        loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
-        sink = LokiSink(cfg.sink.loki, loki_http, metrics=metrics, tracing=tracing)
+        sink: Sink
+        if routes:
+            sink = FanOutSink(
+                cfg.sink.loki,
+                routes,
+                client_factory=lambda _url: httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
+                metrics=metrics,
+                tracing=tracing,
+            )
+        else:
+            sink = LokiSink(
+                cfg.sink.loki,
+                httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
+                metrics=metrics,
+                tracing=tracing,
+            )
         sm_fields = cfg.sink.loki.structured_metadata_fields
 
         # One TokenProvider + client set + source set per org. Single-org (legacy)
@@ -1275,7 +1292,7 @@ class App:
         if degraded_checks:
             health.set_degraded_check(_composite_degraded_check(degraded_checks))
 
-        closers.extend([sink.aclose, sf_http.aclose, loki_http.aclose])
+        closers.extend([sink.aclose, sf_http.aclose])
 
         # Release the state store's exclusive-instance lock last, after the
         # pipeline has drained and committed its final checkpoints.

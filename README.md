@@ -355,11 +355,10 @@ PII redaction & sampling, and cost controls (rate caps + the daily byte budget).
 
 ### Multi-org ingestion
 
-One sf2loki process can ingest several Salesforce orgs into one shared sink — MSPs, ISV partners, and
-anyone running prod + sandboxes no longer need N containers, N configs, and N state volumes for what is
-logically one job. Replace the top-level `salesforce:`/`sources:` with an `orgs:` list; the sink, state
-store, coordinator, and service settings stay shared (one pipeline, shared streaming/bulk lanes,
-one Loki tenant):
+One sf2loki process can ingest several Salesforce orgs through a shared pipeline. Replace the
+top-level `salesforce:`/`sources:` with an `orgs:` list. The state store, coordinator and service
+settings are shared. Each org uses the deployment's Loki destination unless it needs its own
+[Loki route](docs/configuration/index.md#per-org-loki-routes):
 
 ```yaml
 orgs:
@@ -369,7 +368,8 @@ orgs:
   - name: emea
     salesforce: { ... }
     sources: { ... }
-sink: { ... }                     # shared
+    sink: { tenant_id: emea-logs } # optional route override
+sink: { ... }                     # default destination and shared delivery settings
 state: { ... }                    # shared store; keys are namespaced org=<name>:
 service: { ... }                  # shared
 ```
@@ -395,15 +395,15 @@ Operational notes:
 - **Per-org API limits/allocations apply automatically** — each org has its own `TokenProvider` and
   Salesforce clients, so the existing rate/throttle guardrails and (optional) org-limit metrics apply
   per org. Set `salesforce.limits.enabled: true` under an org to poll that org's limits.
-- **One org's outage doesn't stop the others.** Startup fails fast only if *every* org's auth fails;
+- **One org's Salesforce auth outage doesn't stop the others.** Startup fails fast only if *every* org's auth fails;
   if some fail, the healthy orgs stream while each failing org is logged at ERROR, surfaces a
   `degraded: org <name> auth failing` readiness reason, and retries auth reactively — recovering on its
   own without a restart.
 - **Checkpoint migration is transparent.** Keys are namespaced `org=<name>:`; the **first** configured
   org also falls back to the old unprefixed keys on load, so a deployment upgraded from single-org to
   multi-org resumes from its existing state file and migrates forward with no manual step.
-- **`doctor` and `backfill` operate on one org** — they default to the first configured org; pass
-  `--org <name>` to pick another (they print a note when multiple orgs are configured).
+- **`doctor` and `backfill` default to the first org.** Pass `--org <name>` to pick another.
+  Use [`doctor --all-orgs`](docs/reference/cli.md#sf2loki-doctor) to check the whole deployment.
 
 See [`examples/presets/multi-org.yaml`](examples/presets/multi-org.yaml) for a full two-org example.
 
@@ -414,7 +414,7 @@ the relevant keys into your `config.yaml` alongside sink/state/service — see
 [`config.example.yaml`](config.example.yaml) for the full schema):
 
 - [`multi-org.yaml`](examples/presets/multi-org.yaml) — ingest two Salesforce orgs (prod + emea) from
-  one process into one shared sink via the `orgs:` list.
+  one process, with an optional separate Loki route for emea.
 - [`custom-object-polling.yaml`](examples/presets/custom-object-polling.yaml) — SOQL-poll an
   arbitrary custom object (e.g. `MyAudit__c`), its field history (`MyAudit__History`) and a standard
   history object via `sources.eventlog_objects`. Each object needs its own entry, and Salesforce only
