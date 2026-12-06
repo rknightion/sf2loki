@@ -24,7 +24,6 @@ spec:
     description: Salesforce ApexCallout error rate is {{ $values.A.Value }}% over twelve hours, with at least 20 callouts.
   expressions:
     A:
-      source: true
       datasourceUID: grafanacloud-logs
       queryType: instant
       relativeTimeRange:
@@ -38,6 +37,7 @@ spec:
           type: loki
           uid: grafanacloud-logs
     C:
+      source: true
       datasourceUID: __expr__
       model:
         refId: C
