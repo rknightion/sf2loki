@@ -25,7 +25,7 @@ from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.state.file_store import FileCheckpointStore
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator
     from pathlib import Path
 
     from sf2loki.sinks.base import Sink
@@ -52,7 +52,7 @@ class _Bucket:
         self.lock: dict[str, Any] | Exception = {}
 
     @asynccontextmanager
-    async def open(self) -> AsyncIterator[_Bucket]:
+    async def open(self) -> AsyncGenerator[_Bucket]:
         self.opens += 1
         yield self
 
@@ -129,7 +129,7 @@ class _LokiEdge:
 
 
 @contextmanager
-def _state(path: Path) -> Iterator[FileCheckpointStore]:
+def _state(path: Path) -> Generator[FileCheckpointStore]:
     state = FileCheckpointStore(path)
     try:
         yield state
