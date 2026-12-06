@@ -27,9 +27,8 @@ Discovery failure is non-fatal and falls back to the explicit entries.
 (`owned_categories` on Pub/Sub, `exclude_categories` on EventLogFile), and discovered channels in
 those categories are dropped at discovery time. Explicit entries are never filtered this way, since
 the startup guard already validated them and the operator was explicit. `sources.allow_overlap:
-true` empties both sets as well as bypassing the guard. Pub/Sub logs each skip at INFO with the
-owning reason; the EventLogFile filter is silent, so a missing discovered type there is only
-visible by working the category out by hand.
+true` empties both sets as well as bypassing the guard. Both log each skip at INFO with the
+category that another source owns; EventLogFile logs once per type per process (not per poll).
 
 ## Multi-org wrapping (`org_adapter.py`)
 

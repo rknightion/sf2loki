@@ -1353,6 +1353,35 @@ async def test_wildcard_exclude_drops_types(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_wildcard_category_exclusion_logs_once_per_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = FakeEventLogFileClient(
+        files=[], rows_by_id={}, discovered_types=["API", "Login", "Report"]
+    )
+    source = EventLogFileSource(
+        _wildcard_cfg(),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        poll_once=True,
+        exclude_categories=frozenset({"login"}),
+    )
+    caplog.set_level("INFO", logger="sf2loki.sources.eventlogfile_source")
+    # Resolve twice: the second poll must not repeat the log.
+    await source._resolve_event_types()
+    resolved = await source._resolve_event_types()
+    assert sorted(t.name for t in resolved) == ["API", "Report"]
+    skips = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "INFO" and "Login" in r.getMessage()
+    ]
+    assert len(skips) == 1
+    assert "login" in skips[0]
+    assert "another" in skips[0]
+
+
+@pytest.mark.asyncio
 async def test_wildcard_includes_explicit_not_discovered(tmp_path) -> None:
     store = FileCheckpointStore(tmp_path / "s.json")  # type: ignore[arg-type]
     client = FakeEventLogFileClient(files=[], rows_by_id={}, discovered_types=["API"])
