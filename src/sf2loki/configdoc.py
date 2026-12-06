@@ -211,6 +211,19 @@ def _is_doc_commented(field: FieldInfo) -> bool:
     return isinstance(extra, dict) and bool(extra.get("doc_commented"))
 
 
+def _is_list_example_commented(field: FieldInfo) -> bool:
+    """True for a list field flagged ``json_schema_extra={"doc_list_example_commented": True}``.
+
+    Such a list is opt-in and its item names something that must already exist
+    elsewhere (a managed subscription's topic must also be in ``topics``), so an
+    active example item would make the generated default refuse to load. The
+    generated docs render the list as its empty default and show the example
+    item commented out underneath.
+    """
+    extra = field.json_schema_extra
+    return isinstance(extra, dict) and bool(extra.get("doc_list_example_commented"))
+
+
 def _render_field(name: str, field: FieldInfo, indent: str, lines: list[str]) -> None:
     if _is_doc_commented(field):
         block: list[str] = []
@@ -259,12 +272,21 @@ def _render_field_block(
     if item_model is not None:
         if with_narrative:
             _render_narrative_comment(item_model, indent, lines)
+        item_lines: list[str] = []
+        _render_model(item_model, "", item_lines)
+        if _is_list_example_commented(field):
+            suffix = f"  # {comment}" if comment else ""
+            lines.append(f"{indent}{name}: []{suffix}")
+            if item_lines:
+                lines.append(f"{indent}  # Example item (uncomment and adapt):")
+                lines.append(f"{indent}  # - {item_lines[0]}")
+                for extra in item_lines[1:]:
+                    lines.append(f"{indent}  #   {extra}")
+            return
         if comment:
             lines.append(f"{indent}{name}:  # {comment}")
         else:
             lines.append(f"{indent}{name}:")
-        item_lines: list[str] = []
-        _render_model(item_model, "", item_lines)
         if item_lines:
             lines.append(f"{indent}  - {item_lines[0]}")
             for extra in item_lines[1:]:

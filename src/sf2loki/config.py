@@ -485,6 +485,11 @@ class PubSubConfig(StrictModel):
             "creates the subscription. Empty (the default) keeps every topic unmanaged."
         ),
         examples=[[{"topic": "/event/Order_Shipped__e", "developer_name": "sf2loki_orders"}]],
+        # Generated docs (config.example.yaml / Helm values) render this as [] with
+        # the example item commented: an active example names a topic that is not
+        # in the default pubsub.topics, so the default config would refuse to
+        # load. See configdoc._is_list_example_commented.
+        json_schema_extra={"doc_list_example_commented": True},
     )
 
     @model_validator(mode="after")
