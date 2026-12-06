@@ -161,6 +161,13 @@ in that batch. Checkpoints are written **after** the sink has the data, which is
 delivery at-least-once rather than at-most-once: a crash between push and commit re-sends already
 delivered rows, it never loses them.
 
+A Pub/Sub topic read through a [managed subscription](sources/pubsub.md#managed-subscriptions-beta)
+is the one exception to the store: its cursor lives in Salesforce. The pipeline hands those
+tokens to a commit router instead of the `CheckpointStore`, without changing either protocol.
+The router commits on the subscription's own stream, only for delivered (or archived) records
+and never past an earlier undelivered one. A deliberate drop, which advances an ordinary
+checkpoint, holds a managed cursor.
+
 ### Backpressure is structural, not a queue you can silently overflow
 
 There is no drop-oldest / drop-newest queue policy. When a lane's bounded queue fills — by entry

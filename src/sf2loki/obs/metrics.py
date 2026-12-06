@@ -510,6 +510,26 @@ class Metrics:
                 ),
             )
         )
+        self.pubsub_managed_commits = _Counter(
+            meter.create_counter(
+                "sf2loki_pubsub_managed_commits",
+                description=(
+                    "Managed-subscription replay commits, per topic and outcome: sent "
+                    "(written to the stream), confirmed or failed (Salesforce's commit "
+                    "response)"
+                ),
+            )
+        )
+        self.pubsub_managed_held = _Counter(
+            meter.create_counter(
+                "sf2loki_pubsub_managed_held",
+                description=(
+                    "Records on a managed subscription that were not delivered (dropped, "
+                    "undecodable or filtered) and so hold its server-side cursor until the "
+                    "next reconnect, per topic and reason"
+                ),
+            )
+        )
         self.pubsub_decode_stalls = _Counter(
             meter.create_counter(
                 "sf2loki_pubsub_decode_stalls",

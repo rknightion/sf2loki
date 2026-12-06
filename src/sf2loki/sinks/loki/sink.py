@@ -29,6 +29,7 @@ from sf2loki.shaping import cap_line
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.labels import guard_static_labels
 from sf2loki.sinks.loki.push import encode_json, encode_protobuf
+from sf2loki.sinks.outcome import note_dropped
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -407,6 +408,9 @@ class LokiSink:
         self, dropped: dict[str, list[LogEntry]], *, truncated: set[int] | None = None
     ) -> None:
         for reason, entries in dropped.items():
+            # The push still returns normally; let a caller that commits per
+            # record (managed Pub/Sub cursors) see which entries never landed.
+            note_dropped(entries)
             await self.capture_drop(entries, reason, truncated=truncated)
             record_entries_dropped(self._metrics, entries, reason)
             self._log.warning(

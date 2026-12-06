@@ -2201,3 +2201,101 @@ async def test_traceflags_pass_when_active(
     assert "traceflags" in out
     assert "1 active" in out
     assert rc == 0
+
+
+# ---------------------------------------------------------------------------
+# Managed Pub/Sub subscriptions (#309)
+# ---------------------------------------------------------------------------
+
+_MANAGED_TOPIC = "/event/ApexCalloutEventStream"
+
+
+def _managed_config(base_config: Callable[..., Config]) -> Config:
+    return base_config(
+        sources={
+            "pubsub": {
+                "enabled": True,
+                "topics": [_MANAGED_TOPIC],
+                "managed_subscriptions": [
+                    {"topic": _MANAGED_TOPIC, "developer_name": "sf2loki_callouts"}
+                ],
+            },
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "status", "detail"),
+    [
+        (
+            httpx.Response(
+                200,
+                json={
+                    "records": [
+                        {"Metadata": {"topicName": _MANAGED_TOPIC, "state": "RUN"}},
+                    ],
+                    "done": True,
+                },
+            ),
+            "PASS",
+            "is running",
+        ),
+        (httpx.Response(200, json={"records": [], "done": True}), "FAIL", "not found"),
+        (
+            httpx.Response(
+                200,
+                json={
+                    "records": [{"Metadata": {"topicName": _MANAGED_TOPIC, "state": "STOP"}}],
+                    "done": True,
+                },
+            ),
+            "FAIL",
+            "state STOP",
+        ),
+        (
+            httpx.Response(
+                200,
+                json={
+                    "records": [{"Metadata": {"topicName": "/event/Other__e", "state": "RUN"}}],
+                    "done": True,
+                },
+            ),
+            "FAIL",
+            "/event/Other__e",
+        ),
+        (
+            httpx.Response(400, json=[{"errorCode": "INVALID_TYPE", "message": "no access"}]),
+            "WARN",
+            "View Setup and Configuration",
+        ),
+    ],
+    ids=["running", "missing", "stopped", "wrong-topic", "unreadable"],
+)
+@respx.mock
+async def test_pubsub_managed_subscription_is_checked(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    response: httpx.Response,
+    status: str,
+    detail: str,
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    tooling = respx.get(TOOLING_QUERY_URL).mock(return_value=response)
+
+    rc = await run_doctor(_write_yaml(_managed_config(base_config)), json_output=True)
+    payload = json.loads(capsys.readouterr().out)
+    (row,) = [r for r in payload["checks"] if r["name"] == f"pubsub-managed:{_MANAGED_TOPIC}"]
+
+    assert row["status"] == status
+    assert detail in row["detail"]
+    assert rc == (1 if status == "FAIL" else 0)
+    soql = tooling.calls.last.request.url.params["q"]
+    assert soql.endswith(
+        "FROM ManagedEventSubscription WHERE DeveloperName = 'sf2loki_callouts' LIMIT 1"
+    )

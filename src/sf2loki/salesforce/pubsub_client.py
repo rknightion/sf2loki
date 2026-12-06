@@ -9,9 +9,12 @@ Wraps the generated PubSubStub to provide:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import time
+import uuid
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import grpc
 import grpc.aio
@@ -151,6 +154,26 @@ class KeepaliveEvent:
 
     topic: str
     latest_replay_id: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class UndecodableEvent:
+    """A managed-subscription event whose payload failed to decode.
+
+    Only :meth:`PubSubClient.managed_subscribe` yields it: the event was not
+    delivered, so it must hold the managed cursor rather than be skipped.
+    """
+
+    topic: str
+    replay_id: bytes
+
+
+class ManagedCommits(Protocol):
+    """Supplies the replay ids a managed stream should commit, in order."""
+
+    async def next_commit(self) -> bytes | None:
+        """The next replay id to commit, or None when there will be no more."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,36 +376,10 @@ class PubSubClient:
                         "stream presumed dead"
                     ) from None
 
-                batch_total = 0
-                batch_decode_failures = 0
-                for ce in response.events:
-                    batch_total += 1
-                    schema_id: str = ce.event.schema_id
-                    try:
-                        decoded_payload = await self._codec.decode(schema_id, ce.event.payload)
-                    except SchemaFetchError:
-                        # Schema fetch/parse failed (e.g. GetSchema RPC error).
-                        # NOT a poison payload: skipping would advance the
-                        # checkpoint past the event (silent loss). Propagate so
-                        # the source reconnects and replays from the checkpoint.
-                        self._note_schema_fetch_failure(topic)
-                        raise
-                    # Schema failures were re-raised above; a bad event must not kill the topic.
-                    except Exception as exc:  # noqa: BLE001
-                        batch_decode_failures += 1
-                        self._metrics.decode_errors.labels(
-                            reason=type(exc).__name__, topic=topic
-                        ).inc()
-                        continue
-                    self._note_schema_fetch_success(topic)
-                    self._metrics.schema_cache_size.set(self._codec.cache_size())
-                    yield DecodedEvent(
-                        topic=topic,
-                        replay_id=ce.replay_id,
-                        schema_id=schema_id,
-                        payload=decoded_payload,
-                    )
-                self._note_decode_batch(topic, batch_total, batch_decode_failures)
+                async with aclosing(self._decode_batch(topic, response.events)) as decoded:
+                    async for item in decoded:
+                        if isinstance(item, DecodedEvent):
+                            yield item
 
                 if not response.events and response.latest_replay_id:
                     # Keepalive: empty batch whose latest_replay_id is a valid
@@ -429,6 +426,197 @@ class PubSubClient:
             # the watchdog. A no-op on an already-finished call.
             if call is not None:
                 call.cancel()
+
+    async def managed_subscribe(
+        self,
+        topic: str,
+        *,
+        developer_name: str | None = None,
+        subscription_id: str | None = None,
+        commits: ManagedCommits,
+        num_requested: int | None = None,
+    ) -> AsyncIterator[DecodedEvent | KeepaliveEvent | UndecodableEvent]:
+        """Read *topic* through an existing managed subscription (Salesforce Beta).
+
+        The first ManagedFetchRequest names the subscription by developer name
+        or record id; Salesforce owns the start position. Each replay id that
+        *commits* returns is written as a CommitReplayRequest on this stream.
+        Flow control, the stall watchdog and token handling match
+        :meth:`subscribe`. An undecodable event is yielded as
+        :class:`UndecodableEvent` (not skipped) so the caller can hold the
+        cursor at it, and a response that carries a commit result is never
+        reported as a keepalive.
+
+        Raises
+        ------
+        StreamStalledError
+            When no response of any kind arrives within *stall_timeout* seconds.
+        """
+        n = num_requested if num_requested is not None else self._cfg.default_num_requested
+        low_watermark = n // 2
+
+        tok, metadata = await self._metadata()
+        call: grpc.aio.StreamStreamCall[Any, Any] | None = None
+        writer: asyncio.Task[None] | None = None
+        write_lock = asyncio.Lock()
+        try:
+            call = self._stub().ManagedSubscribe(metadata=metadata)
+            assert call is not None  # narrow for the type checker
+            await call.write(
+                pb.ManagedFetchRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
+                    developer_name=developer_name or "",
+                    subscription_id=subscription_id or "",
+                    num_requested=n,
+                )
+            )
+            writer = asyncio.create_task(self._write_commits(call, topic, commits, write_lock))
+
+            responses = call.__aiter__()
+            while True:
+                if writer.done():
+                    # A commit could not be written: end this stream so the
+                    # caller reconnects and Salesforce replays from its commit.
+                    failure = None if writer.cancelled() else writer.exception()
+                    if failure is not None:
+                        raise failure
+                    break
+                try:
+                    response = await asyncio.wait_for(
+                        responses.__anext__(), timeout=self._stall_timeout
+                    )
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    self._metrics.pubsub_stream_stalls.labels(topic=topic).inc()
+                    raise StreamStalledError(
+                        f"no ManagedFetchResponse on {topic} for {self._stall_timeout}s; "
+                        "stream presumed dead"
+                    ) from None
+
+                has_commit_response = response.HasField("commit_response")
+                if has_commit_response:
+                    self._note_commit_response(topic, response.commit_response)
+
+                async with aclosing(
+                    self._decode_batch(topic, response.events, yield_failures=True)
+                ) as decoded:
+                    async for item in decoded:
+                        yield item
+
+                if not response.events and response.latest_replay_id and not has_commit_response:
+                    yield KeepaliveEvent(topic=topic, latest_replay_id=response.latest_replay_id)
+
+                self._metrics.pubsub_pending_credits.labels(topic=topic).set(
+                    response.pending_num_requested
+                )
+
+                # Same low-watermark top-up rule as subscribe().
+                if response.pending_num_requested <= low_watermark:
+                    try:
+                        async with write_lock:
+                            await call.write(
+                                pb.ManagedFetchRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
+                                    num_requested=n
+                                )
+                            )
+                    except asyncio.InvalidStateError:
+                        break
+                    except grpc.aio.AioRpcError as exc:
+                        self._handle_rpc_error(exc, tok)
+                        break
+        except grpc.aio.AioRpcError as exc:
+            self._handle_rpc_error(exc, tok)
+            raise
+        finally:
+            if writer is not None:
+                writer.cancel()
+                await asyncio.gather(writer, return_exceptions=True)
+            if call is not None:
+                call.cancel()
+
+    async def _write_commits(
+        self,
+        call: grpc.aio.StreamStreamCall[Any, Any],
+        topic: str,
+        commits: ManagedCommits,
+        write_lock: asyncio.Lock,
+    ) -> None:
+        """Write each ready commit position to the managed stream until it closes."""
+        while True:
+            replay_id = await commits.next_commit()
+            if replay_id is None:
+                return
+            request = pb.ManagedFetchRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
+                commit_replay_id_request=pb.CommitReplayRequest(  # ty: ignore[missing-attribute]  # Dynamic protobuf class.
+                    commit_request_id=uuid.uuid4().hex, replay_id=replay_id
+                )
+            )
+            try:
+                async with write_lock:
+                    await call.write(request)
+            except (asyncio.InvalidStateError, grpc.aio.AioRpcError) as exc:
+                log.warning(
+                    "pubsub managed commit could not be written; reconnecting",
+                    topic=topic,
+                    error=repr(exc),
+                )
+                return
+            self._metrics.pubsub_managed_commits.labels(topic=topic, outcome="sent").inc()
+
+    def _note_commit_response(self, topic: str, response: Any) -> None:
+        """Count Salesforce's commit result; a failed commit leaves the cursor behind."""
+        if response.HasField("error"):
+            self._metrics.pubsub_managed_commits.labels(topic=topic, outcome="failed").inc()
+            log.error(
+                "pubsub managed commit failed: Salesforce did not store the replay id, so "
+                "a reconnect replays from an earlier commit",
+                topic=topic,
+                code=response.error.code,
+                error=response.error.msg,
+            )
+            return
+        self._metrics.pubsub_managed_commits.labels(topic=topic, outcome="confirmed").inc()
+        self._metrics.last_replay_commit_ts.labels(topic=topic).set(time.time())
+
+    async def _decode_batch(
+        self, topic: str, events: Sequence[Any], *, yield_failures: bool = False
+    ) -> AsyncGenerator[DecodedEvent | UndecodableEvent]:
+        """Decode one response's events in order, tracking the topic's decode health.
+
+        A payload that fails to decode is counted and skipped, or yielded as
+        :class:`UndecodableEvent` when *yield_failures* is set. A schema fetch
+        failure is not a bad payload and propagates so the stream reconnects.
+        """
+        batch_total = 0
+        batch_decode_failures = 0
+        for ce in events:
+            batch_total += 1
+            schema_id: str = ce.event.schema_id
+            try:
+                decoded_payload = await self._codec.decode(schema_id, ce.event.payload)
+            except SchemaFetchError:
+                # Schema fetch/parse failed (e.g. GetSchema RPC error).
+                # NOT a poison payload: skipping would advance the
+                # checkpoint past the event (silent loss). Propagate so
+                # the source reconnects and replays from the checkpoint.
+                self._note_schema_fetch_failure(topic)
+                raise
+            # Schema failures were re-raised above; a bad event must not kill the topic.
+            except Exception as exc:  # noqa: BLE001
+                batch_decode_failures += 1
+                self._metrics.decode_errors.labels(reason=type(exc).__name__, topic=topic).inc()
+                if yield_failures:
+                    yield UndecodableEvent(topic=topic, replay_id=ce.replay_id)
+                continue
+            self._note_schema_fetch_success(topic)
+            self._metrics.schema_cache_size.set(self._codec.cache_size())
+            yield DecodedEvent(
+                topic=topic,
+                replay_id=ce.replay_id,
+                schema_id=schema_id,
+                payload=decoded_payload,
+            )
+        self._note_decode_batch(topic, batch_total, batch_decode_failures)
 
     async def aclose(self) -> None:
         """Close the underlying gRPC channel (only if owned + actually created)."""

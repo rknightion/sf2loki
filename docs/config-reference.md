@@ -74,6 +74,7 @@
 | `sample` | `dict[str, typing.Annotated[float, FieldInfo(annotation=NoneType, required=True, metadata=[Gt(gt=0.0), Le(le=1.0)])]]` | {/event/ApiEventStream: 0.25} | no | Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints. |
 | `transforms` | `list[TransformRule]` |  | no | Redaction/filter rules applied to each decoded event payload before shaping (see TransformRule). |
 | `bridge_max_bytes` | `int` | 134217728 | no | Approximate byte budget for the Pub/Sub source's internal topic->events bridge queue, which sits UPSTREAM of the pipeline's sink.loki.batch.queue_max_bytes. Topic tasks block (structural backpressure, propagated to flow-control credits) once the bridged-but-undrained bytes exceed this, so a sink outage can't balloon per-org buffering past the count bound. Default 128 MiB; 0 disables byte accounting on the bridge. |
+| `managed_subscriptions` | `list[PubSubManagedSubscription]` |  | no | Opt-in, Salesforce Beta: topics read through an existing managed event subscription (ManagedSubscribe) instead of Subscribe. Salesforce keeps the replay cursor; sf2loki commits it only after a record is delivered to Loki or the archive, and keeps no local checkpoint for these topics. sf2loki never creates the subscription. Empty (the default) keeps every topic unmanaged. |
 
 ## TransformRule
 
@@ -85,6 +86,14 @@
 | `pattern` | `str` | null | no | regex_replace only: the regular expression to replace (must compile). |
 | `replacement` | `str` | "" | no | regex_replace only: the replacement text (backrefs allowed). |
 | `name` | `str` | "" | no | Optional stable rule name used as the `rule` metric label for drop_row counts; defaults to "<action>-<index>". |
+
+## PubSubManagedSubscription
+
+| Field | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `topic` | `str` | /event/Order_Shipped__e | yes | The topic the subscription delivers (its topicName). Must also be listed in pubsub.topics; it names the stream for labels, filters and doctor. |
+| `developer_name` | `str` | sf2loki_orders | no | The subscription's DeveloperName. Set this or subscription_id, not both. |
+| `subscription_id` | `str` | null | no | The subscription's record Id. Set this or developer_name, not both. |
 
 ## EventLogObjectsConfig
 

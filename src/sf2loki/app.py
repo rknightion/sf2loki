@@ -59,10 +59,12 @@ from sf2loki.sinks.archive.s3_archive import ArchiveWriteError
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.fanout import FanOutSink, route_key
 from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
+from sf2loki.sinks.outcome import collect_dropped
 from sf2loki.sources._lifecycle import closing_events
 from sf2loki.sources.apexlog_source import ApexLogSource
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
 from sf2loki.sources.eventlogfile_source import EventLogFileSource
+from sf2loki.sources.managed_cursor import ManagedCommitRouter
 from sf2loki.sources.org_adapter import OrgIdentity, OrgSource
 from sf2loki.sources.overlap import (
     OverlapError,
@@ -210,8 +212,12 @@ class Pipeline:
         capture_budget_drops: bool = False,
         archive: Sink | None = None,
         archive_on_error: Literal["retry", "drop"] = "retry",
+        managed_commits: ManagedCommitRouter | None = None,
     ) -> None:
         self._tracing = tracing if tracing is not None else Tracing()
+        # Managed Pub/Sub tokens commit on their subscription stream, and only
+        # once delivered (#309); None keeps every commit on the state store.
+        self._managed_commits = managed_commits
         self._sources = list(sources)
         self._sink = sink
         self._state = state
@@ -511,23 +517,31 @@ class Pipeline:
             admitted = await self._governor.admit(lines, bytes_, stop)
             if not admitted:
                 # Deliberate drop: advance only keys without an earlier gap.
+                # Managed cursors hold instead: the batch was not delivered.
                 record_entries_dropped(self._metrics, real, "budget")
                 log.warning("dropping over-budget batch", entries=len(real), bytes=bytes_)
                 if self._capture_budget_drops:
                     await self._capture_drop(real, "budget")
-                await self._commit(lane, all_entries)
+                await self._commit(lane, all_entries, delivered=False)
                 return
         # Archive the full admitted payload before Loki can truncate it. Keep
         # this outside the Loki loop: each extra PUT risks a retained duplicate.
         archive = self._archive
-        if archive is not None and not await self._archive_admitted(archive, lane, batch, stop):
-            self._abandon_flush(lane, all_entries, lines)
-            return
+        archived = False
+        if archive is not None:
+            outcome = await self._archive_admitted(archive, lane, batch, stop)
+            if outcome == "abandoned":
+                self._abandon_flush(lane, all_entries, lines)
+                return
+            archived = outcome == "confirmed"
         backoff = _RETRY_BACKOFF_BASE
         while True:
             t0 = asyncio.get_running_loop().time()
             try:
-                await self._sink.push(batch)
+                # A push can drop a few entries and still return normally (the
+                # Loki sink splits a rejected batch); managed cursors need them.
+                with collect_dropped() as dropped:
+                    await self._sink.push(batch)
             except RetryableSinkError:
                 self._metrics.loki_push.labels(outcome="retried").inc()
                 if lane.failing_since is None:
@@ -556,7 +570,8 @@ class Pipeline:
                     await self._capture_drop([exc.entry], exc.reason, truncated={id(exc.entry)})
                 else:
                     await self._capture_drop(batch.entries, exc.reason)
-                await self._commit(lane, all_entries)
+                # A confirmed archive write still counts as delivery for managed cursors.
+                await self._commit(lane, all_entries, delivered=archived)
                 return
             else:
                 lane.failing_since = None
@@ -566,13 +581,21 @@ class Pipeline:
                 log.debug("pushed batch to loki", entries=len(batch.entries))
                 if self._governor is not None:
                     await self._governor.record(lines, bytes_)
-                await self._commit(lane, all_entries)
+                # Entries the sink dropped inside the push hold their managed
+                # cursor unless the archive confirmed them; plain checkpoints
+                # advance exactly as before.
+                await self._commit(lane, all_entries, undelivered=() if archived else dropped)
                 return
 
     async def _archive_admitted(
         self, archive: Sink, lane: _LaneState, batch: Batch, stop: asyncio.Event
-    ) -> bool:
-        """Return false on shutdown with an unconfirmed strict archive write."""
+    ) -> Literal["confirmed", "unconfirmed", "abandoned"]:
+        """Write *batch* to the archive.
+
+        Returns "confirmed" once the write is confirmed, "unconfirmed" when
+        on_error is drop and the write failed (Loki still gets the batch), and
+        "abandoned" on shutdown with an unconfirmed strict write.
+        """
         metrics = self._metrics.archive
         backoff = _RETRY_BACKOFF_BASE
         while True:
@@ -596,18 +619,18 @@ class Pipeline:
                         else len(batch.entries)
                     )
                     metrics.entries_dropped.labels(reason="write_failed").inc(count)
-                    return True
+                    return "unconfirmed"
                 if not stop.is_set():
                     try:
                         await asyncio.wait_for(stop.wait(), timeout=backoff)
                     except TimeoutError:
                         backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
                         continue
-                return False
+                return "abandoned"
             else:
                 lane.archive_failing = False
                 metrics.failing.labels(lane=lane.name).set(0)
-                return True
+                return "confirmed"
 
     def _abandon_flush(self, lane: _LaneState, batch: Batch, lines: int) -> None:
         # Leave every token in this flush uncommitted, including checkpoint-only
@@ -634,13 +657,26 @@ class Pipeline:
                 truncated=truncated,
             )
 
-    async def _commit(self, lane: _LaneState, batch: Batch) -> None:
+    async def _commit(
+        self,
+        lane: _LaneState,
+        batch: Batch,
+        *,
+        delivered: bool = True,
+        undelivered: Sequence[LogEntry] = (),
+    ) -> None:
         # The last token per key wins, unless doing so would skip an abandoned batch.
+        entries = [e for e in batch.entries if e.checkpoint.key not in lane.abandoned_keys]
+        if self._managed_commits is not None:
+            # Managed tokens go to their subscription stream, never the store:
+            # acknowledged when *delivered* (pushed, or archived), else held.
+            # *undelivered* names entries the sink dropped inside a push that
+            # otherwise succeeded; their copies keep the original token value.
+            held = {entry.checkpoint.value for entry in undelivered}
+            entries = self._managed_commits.settle(entries, delivered=delivered, held=held)
         last: dict[str, str] = {}
-        for entry in batch.entries:
-            key = entry.checkpoint.key
-            if key not in lane.abandoned_keys:
-                last[key] = entry.checkpoint.value
+        for entry in entries:
+            last[entry.checkpoint.key] = entry.checkpoint.value
         if not last:
             return
         # One multi-key write per flush (one serialize + one fsync / one object
@@ -895,6 +931,7 @@ def _build_org_sources(
     sf_http: httpx.AsyncClient,
     sm_fields: Sequence[str],
     tracing: Tracing,
+    managed_commits: ManagedCommitRouter | None = None,
 ) -> _OrgSources:
     """Construct one org's enabled sources (raw, pre-OrgSource wrapping).
 
@@ -963,6 +1000,7 @@ def _build_org_sources(
             topic_discoverer=MetadataClient(sf_cfg, tokens, sf_http),
             owned_categories=pubsub_owned,
             transform_salt=transform_salt,
+            managed_commits=managed_commits,
         )
         sources.append(pubsub_src)
         pubsub_topics = pubsub_src.resolve_topics()
@@ -1294,6 +1332,16 @@ class App:
         agg_topics: list[str] = []
         agg_objects: list[str] = []
         agg_elf: list[str] = []
+        # Shared by every Pub/Sub source and the pipeline, only when some org
+        # opted in, so the unmanaged path stays as it was (#309).
+        managed_commits = (
+            ManagedCommitRouter()
+            if any(
+                org.sources.pubsub.enabled and org.sources.pubsub.managed_subscriptions
+                for org in resolved
+            )
+            else None
+        )
 
         for index, org in enumerate(resolved):
             org_metrics = metrics.for_org(org.name)
@@ -1311,6 +1359,7 @@ class App:
                 sf_http=sf_http,
                 sm_fields=sm_fields,
                 tracing=tracing,
+                managed_commits=managed_commits,
             )
             closers.extend(built.closers)
             agg_topics.extend(built.pubsub_topics)
@@ -1375,6 +1424,7 @@ class App:
             capture_budget_drops=cfg.sink.loki.dead_letter.include_budget_drops,
             archive=archive,
             archive_on_error=archive_cfg.on_error if archive_cfg is not None else "retry",
+            managed_commits=managed_commits,
         )
 
         # Readiness degradation: a composite of independent predicates, first

@@ -8,6 +8,7 @@ YAML file > model defaults. A nonblank inline secret takes precedence over its
 from __future__ import annotations
 
 import base64
+import fnmatch
 import os
 import re
 from datetime import timedelta
@@ -351,6 +352,55 @@ class TransformRule(StrictModel):
 # Sampling rates are a keep-fraction in (0, 1]; 1.0 = keep everything (default).
 SampleRate = Annotated[float, Field(gt=0.0, le=1.0)]
 
+# Shape of a 15- or 18-character Salesforce record Id (a managed subscription id).
+_SALESFORCE_ID_PATTERN = r"^[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?$"
+# A DeveloperName is a bare identifier; doctor also interpolates it into SOQL.
+_DEVELOPER_NAME_PATTERN = r"^[A-Za-z0-9_]+$"
+
+
+class PubSubManagedSubscription(StrictModel):
+    """One operator-provisioned Pub/Sub managed event subscription (Salesforce Beta).
+
+    The record itself (a ManagedEventSubscription in the org) is created by the
+    operator; sf2loki never provisions it. Salesforce stores the replay cursor
+    server-side and sf2loki commits to it only after a record has been delivered.
+    """
+
+    topic: str = Field(
+        min_length=1,
+        description=(
+            "The topic the subscription delivers (its topicName). Must also be listed "
+            "in pubsub.topics; it names the stream for labels, filters and doctor."
+        ),
+        examples=["/event/Order_Shipped__e"],
+    )
+    developer_name: str | None = Field(
+        default=None,
+        min_length=1,
+        pattern=_DEVELOPER_NAME_PATTERN,
+        description="The subscription's DeveloperName. Set this or subscription_id, not both.",
+        examples=["sf2loki_orders"],
+    )
+    subscription_id: str | None = Field(
+        default=None,
+        pattern=_SALESFORCE_ID_PATTERN,
+        description="The subscription's record Id. Set this or developer_name, not both.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_identity(self) -> PubSubManagedSubscription:
+        if (self.developer_name is None) == (self.subscription_id is None):
+            raise ValueError(
+                f"managed subscription for {self.topic!r} needs exactly one of "
+                "developer_name or subscription_id"
+            )
+        return self
+
+    @property
+    def name(self) -> str:
+        """The configured identity, for logs and doctor output."""
+        return self.developer_name or self.subscription_id or ""
+
 
 class PubSubConfig(StrictModel):
     """Salesforce Pub/Sub API (real-time event streaming) source."""
@@ -425,6 +475,65 @@ class PubSubConfig(StrictModel):
             "128 MiB; 0 disables byte accounting on the bridge."
         ),
     )
+    managed_subscriptions: list[PubSubManagedSubscription] = Field(
+        default_factory=list,
+        description=(
+            "Opt-in, Salesforce Beta: topics read through an existing managed event "
+            "subscription (ManagedSubscribe) instead of Subscribe. Salesforce keeps the "
+            "replay cursor; sf2loki commits it only after a record is delivered to Loki "
+            "or the archive, and keeps no local checkpoint for these topics. sf2loki never "
+            "creates the subscription. Empty (the default) keeps every topic unmanaged."
+        ),
+        examples=[[{"topic": "/event/Order_Shipped__e", "developer_name": "sf2loki_orders"}]],
+        # Generated docs (config.example.yaml / Helm values) render this as [] with
+        # the example item commented: an active example names a topic that is not
+        # in the default pubsub.topics, so the default config would refuse to
+        # load. See configdoc._is_list_example_commented.
+        json_schema_extra={"doc_list_example_commented": True},
+    )
+
+    @model_validator(mode="after")
+    def _validate_managed_subscriptions(self) -> PubSubConfig:
+        """Reject managed entries that could never subscribe or would freeze the cursor.
+
+        A drop holds a managed cursor (only delivered records advance it), so
+        sampling or drop_row on a managed topic would stop every later commit.
+        """
+        if not self.managed_subscriptions:
+            return self
+        topics: set[str] = set()
+        names: set[str] = set()
+        for sub in self.managed_subscriptions:
+            if sub.topic in topics:
+                raise ValueError(f"pubsub.managed_subscriptions lists {sub.topic!r} twice")
+            if sub.name in names:
+                raise ValueError(f"pubsub.managed_subscriptions repeats subscription {sub.name!r}")
+            topics.add(sub.topic)
+            names.add(sub.name)
+            if sub.topic == "*" or sub.topic not in self.topics:
+                raise ValueError(
+                    f"managed topic {sub.topic!r} must also be listed explicitly in pubsub.topics"
+                )
+            if not any(fnmatch.fnmatchcase(sub.topic, p) for p in self.include) or any(
+                fnmatch.fnmatchcase(sub.topic, p) for p in self.exclude
+            ):
+                raise ValueError(
+                    f"managed topic {sub.topic!r} is filtered out by pubsub.include/exclude"
+                )
+            rate = next(
+                (r for p, r in self.sample.items() if fnmatch.fnmatchcase(sub.topic, p)), 1.0
+            )
+            if rate < 1.0:
+                raise ValueError(
+                    f"managed topic {sub.topic!r} cannot be sampled: a sampled-out record "
+                    "holds the managed cursor, so no later record would commit"
+                )
+        if any(rule.action == "drop_row" for rule in self.transforms):
+            raise ValueError(
+                "pubsub.transforms drop_row cannot be combined with managed_subscriptions: "
+                "a dropped record holds the managed cursor, so no later record would commit"
+            )
+        return self
 
 
 # SOQL identifier safety: object/field/EventType names are interpolated into

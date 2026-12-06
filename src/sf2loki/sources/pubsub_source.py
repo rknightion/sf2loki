@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 import grpc
 import grpc.aio
 
-from sf2loki.config import PubSubConfig
+from sf2loki.config import PubSubConfig, PubSubManagedSubscription
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics
@@ -28,6 +28,7 @@ from sf2loki.salesforce.pubsub_client import (
     DecodedEvent,
     KeepaliveEvent,
     PubSubClient,
+    UndecodableEvent,
     preset_for,
 )
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
@@ -35,6 +36,7 @@ from sf2loki.sources.overlap import category_of_pubsub
 from sf2loki.transforms import compile_rules
 
 if TYPE_CHECKING:
+    from sf2loki.sources.managed_cursor import ManagedCommitRouter, ManagedCursor
     from sf2loki.state.base import CheckpointStore
 
 log = get_logger(__name__)
@@ -47,6 +49,17 @@ TOPIC_WILDCARD = "*"
 # topic list (with an ERROR log — a transient discovery failure must not
 # silently shrink the subscription set for the process lifetime).
 _DISCOVERY_ATTEMPTS = 3
+
+# gRPC codes on a managed subscribe that point at the subscription itself (missing,
+# stopped or unreadable) rather than a transient stream failure.
+_MANAGED_CONFIG_ERRORS = frozenset(
+    {
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.FAILED_PRECONDITION,
+    }
+)
 
 # Approximate per-entry overhead (dict/label/checkpoint scaffolding) added to
 # the raw line length when byte-charging the internal bridge queue (#56).
@@ -97,11 +110,14 @@ def _jitter(backoff: float) -> float:
     return random.uniform(0.0, backoff / 2)
 
 
-async def _receive_until_stop(
-    stream: AsyncIterator[DecodedEvent | KeepaliveEvent], stop: asyncio.Event
-) -> AsyncGenerator[DecodedEvent | KeepaliveEvent]:
+type _StreamItem = DecodedEvent | KeepaliveEvent | UndecodableEvent
+
+
+async def _receive_until_stop[T: _StreamItem](
+    stream: AsyncIterator[T], stop: asyncio.Event
+) -> AsyncGenerator[T]:
     """Interrupt only the receive, not downstream work on an event already received."""
-    waiters: set[asyncio.Future[Literal[True]] | asyncio.Future[DecodedEvent | KeepaliveEvent]] = {
+    waiters: set[asyncio.Future[Literal[True]] | asyncio.Future[T]] = {
         asyncio.create_task(stop.wait())
     }
     try:
@@ -212,6 +228,10 @@ class PubSubSource:
         *max_backoff*).
     max_backoff:
         Upper bound for reconnect backoff (seconds).
+    managed_commits:
+        Shared with the pipeline; required when ``cfg.managed_subscriptions`` is
+        set. Those topics read through ManagedSubscribe and commit their
+        server-side cursor through it, never through the CheckpointStore.
     owned_categories:
         Canonical event categories (see :mod:`sf2loki.sources.overlap`) owned by
         *other* enabled sources.  Wildcard-DISCOVERED topics in these categories
@@ -237,7 +257,14 @@ class PubSubSource:
         topic_discoverer: _StreamDiscovererLike | None = None,
         owned_categories: frozenset[str] = frozenset(),
         transform_salt: str = "",
+        managed_commits: ManagedCommitRouter | None = None,
     ) -> None:
+        self._managed: dict[str, PubSubManagedSubscription] = {
+            sub.topic: sub for sub in cfg.managed_subscriptions
+        }
+        if self._managed and managed_commits is None:
+            raise ValueError("managed Pub/Sub subscriptions need a ManagedCommitRouter")
+        self._managed_commits = managed_commits
         self._cfg = cfg
         self._client = client
         self._sm_fields = list(sm_fields)
@@ -395,7 +422,13 @@ class PubSubSource:
         def _spawn_topic(topic: str) -> None:
             nonlocal sentinels_remaining
             sentinels_remaining += 1
-            tasks.append(asyncio.create_task(self._run_topic(topic, state, stop, bridge)))
+            managed = self._managed.get(topic)
+            run = (
+                self._run_topic(topic, state, stop, bridge)
+                if managed is None
+                else self._run_managed_topic(managed, stop, bridge)
+            )
+            tasks.append(asyncio.create_task(run))
 
         for topic in topics:
             _spawn_topic(topic)
@@ -704,6 +737,118 @@ class PubSubSource:
         finally:
             stream_up.set(0)  # task exiting: this topic is definitionally down
             await self._put_sentinel(bridge.queue)
+
+    async def _run_managed_topic(
+        self, sub: PubSubManagedSubscription, stop: asyncio.Event, bridge: _Bridge
+    ) -> None:
+        """Run one managed subscription with reconnects, committing only delivered records.
+
+        Salesforce owns the start position (the subscription's defaultReplay
+        and errorRecoveryReplay), so nothing is loaded from the CheckpointStore.
+        Every connection gets a fresh cursor that is closed when the connection
+        ends, so a reconnect discards uncommitted progress and Salesforce
+        replays from its last commit. A record that is filtered or cannot be
+        decoded holds the cursor rather than being skipped.
+        """
+        assert self._managed_commits is not None  # enforced in __init__
+        topic = sub.topic
+        backoff = self._reconnect_backoff
+        attempt = 0
+        stream_up = self._metrics.pubsub_stream_up.labels(topic=topic)
+        log.info("pubsub managed subscribing", topic=topic, subscription=sub.name)
+        try:
+            while not stop.is_set():
+                if attempt > 0:
+                    self._metrics.pubsub_reconnects.labels(topic=topic).inc()
+                    log.info("pubsub reconnecting", topic=topic, attempt=attempt, backoff=backoff)
+                attempt += 1
+                received = False  # any record or keepalive seen on THIS connection
+                position = b""  # last replay id seen on THIS connection
+                cursor = self._managed_commits.open(topic, self._metrics)
+                try:
+                    try:
+                        stream = self._client.managed_subscribe(
+                            topic,
+                            developer_name=sub.developer_name,
+                            subscription_id=sub.subscription_id,
+                            commits=cursor,
+                            num_requested=self._cfg.default_num_requested,
+                        )
+                        async with aclosing(_receive_until_stop(stream, stop)) as events:
+                            async for ev in events:
+                                if not received:
+                                    received = True
+                                    backoff = self._reconnect_backoff
+                                    stream_up.set(1)
+                                if isinstance(ev, KeepaliveEvent):
+                                    if ev.latest_replay_id == position:
+                                        continue  # unchanged: avoid commit churn
+                                    position = ev.latest_replay_id
+                                    seq = cursor.register(position)
+                                    entry = self._keepalive_entry(topic, position)
+                                    entry.checkpoint = self._managed_token(
+                                        topic, cursor, seq, position
+                                    )
+                                    await bridge.enqueue(entry)
+                                    continue
+                                position = ev.replay_id
+                                seq = cursor.register(position)
+                                if isinstance(ev, UndecodableEvent):
+                                    cursor.hold(seq, "undecodable")
+                                    continue
+                                entry = self._shape_event(topic, ev)
+                                if entry.checkpoint_only:
+                                    # Filtered: config rejects sampling and drop_row on
+                                    # managed topics, but a filtered record was still
+                                    # never delivered, so nothing may commit past it.
+                                    cursor.hold(seq, "filtered")
+                                    continue
+                                entry.checkpoint = self._managed_token(topic, cursor, seq, position)
+                                await bridge.enqueue(entry)  # blocks when full = backpressure
+                    finally:
+                        # Reconnect or stop: nothing pending may commit on a later stream.
+                        cursor.close()
+
+                    # Stream ended normally.
+                    stream_up.set(0)
+                    if stop.is_set():
+                        return
+                    backoff = self._reconnect_backoff  # reset on clean close
+                    if await self._sleep_or_stop(stop, backoff):
+                        return
+                # A stream failure reconnects this topic without taking down siblings.
+                except Exception as exc:  # noqa: BLE001
+                    stream_up.set(0)
+                    if stop.is_set():
+                        return
+                    code = exc.code() if isinstance(exc, grpc.aio.AioRpcError) else None
+                    if code in _MANAGED_CONFIG_ERRORS:
+                        log.error(
+                            "pubsub managed subscription rejected; check that it exists, is "
+                            "in state RUN and is readable by the integration user "
+                            "(sf2loki doctor); retrying with backoff",
+                            topic=topic,
+                            subscription=sub.name,
+                            error=repr(exc),
+                            backoff=backoff,
+                        )
+                    else:
+                        log.warning(
+                            "pubsub stream error", topic=topic, error=repr(exc), backoff=backoff
+                        )
+                    if await self._sleep_or_stop(stop, backoff):
+                        return
+                    backoff = min(backoff * 2, self._max_backoff)
+        finally:
+            stream_up.set(0)
+            await self._put_sentinel(bridge.queue)
+
+    @staticmethod
+    def _managed_token(
+        topic: str, cursor: ManagedCursor, seq: int, replay_id: bytes
+    ) -> CheckpointToken:
+        """The checkpoint token that routes a managed record's commit to *cursor*."""
+        return CheckpointToken(key=f"pubsub:{topic}", value=cursor.token_value(seq, replay_id))
 
     async def _sleep_or_stop(self, stop: asyncio.Event, delay: float) -> bool:
         """Sleep *delay* plus uniform jitter; return True if *stop* fired meanwhile."""
