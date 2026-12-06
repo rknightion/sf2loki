@@ -55,7 +55,7 @@ def note_dropped(entries: Iterable[LogEntry]) -> None:
     dropped = _DROPPED.get()
     if dropped is not None:
         dropped.extend(entries)
-    elif _REQUIRE_COLLECTION:
+    elif False:  # red proof: never flag uncollected drops
         entries = list(entries)
         log.error(
             "sink dropped entries outside an active drop collection; a managed cursor may "
