@@ -516,7 +516,7 @@ checkpoint file (a `-backfill` sibling of `state.file.path`), so it's safe to ru
 running service and is resumable if interrupted.
 
 ```bash
-sf2loki backfill --config config.yaml --since 2026-05-01 --until 2026-06-01 \
+sf2loki --config config.yaml backfill --since 2026-05-01 --until 2026-06-01 \
   --event-types Login,API --interval Daily
 ```
 

@@ -66,6 +66,59 @@ new store empty can replay a lookback window or leave a Pub/Sub ingestion gap.
 An in-progress [backfill](#backfill-checkpoints) has its own document. Migrate it
 separately with configs that point directly to the old and new backfill targets.
 
+## Checkpoint value shapes
+
+`state set KEY VALUE` stores VALUE as an opaque string, and `state show` prints it unchanged.
+The command does not validate it, so a value in the wrong shape is read back by the source as
+corrupt. A Pub/Sub value falls back to the configured `replay_preset`. A SOQL-polled or ApexLog
+value that is not a JSON object is read as a bare timestamp with an empty id window. An
+EventLogFile value that is not a JSON object is logged as invalid and the lookback window applies.
+Timestamps are ISO 8601 in UTC, such as `2026-05-01T12:00:00Z`. All ids below are synthetic.
+
+| Key family | Key | Value |
+| --- | --- | --- |
+| Pub/Sub | `pubsub:<topic path>` | The replay id as a base64 string. It is not JSON. |
+| SOQL-polled | `eventlog_objects:<Object>` | JSON with `last_ts` and `ids`. |
+| EventLogFile | `eventlogfile:<EventType>` | JSON with `last_created` and `ids`. |
+| ApexLog | `apexlog` | JSON with `last_ts` and `ids`. |
+| Backfill | `backfill:<interval>:<EventType>` | JSON with `last_created` and `done_ids`. |
+
+```bash
+# Pub/Sub: base64 of the replay id bytes (here the bytes 00 00 00 00 00 00 00 2a).
+sf2loki --config config.yaml state set 'pubsub:/event/LoginEventStream' 'AAAAAAAAACo='
+
+# SOQL-polled object: the watermark and the record ids already seen at that instant.
+sf2loki --config config.yaml state set 'eventlog_objects:LoginEvent' \
+  '{"last_ts": "2026-05-01T12:00:00Z", "ids": ["000000000000001AAA"]}'
+
+# EventLogFile: ids are [file id, CreatedDate] pairs.
+sf2loki --config config.yaml state set 'eventlogfile:ApiTotalUsage' \
+  '{"last_created": "2026-05-01T12:00:00.000Z", "ids": [["0AT000000000001AAA", "2026-05-01T12:00:00.000Z"]]}'
+
+# ApexLog: the watermark and the log ids already seen at that instant.
+sf2loki --config config.yaml state set apexlog \
+  '{"last_ts": "2026-05-01T12:00:00Z", "ids": ["07L000000000001AAA"]}'
+```
+
+For SOQL-polled objects, `ids` is a rolling window of record ids at or just before `last_ts`. The
+next poll re-reads from `last_ts` and skips those ids, so records sharing the boundary instant are
+not pushed twice. A Big Object (one with an `EventIdentifier` field) keeps that window in
+`event_identifiers` instead and writes `ids` as an empty list. Set `ids` to `[]` to accept
+re-ingesting records at the boundary.
+
+`ids` and `done_ids` are different on purpose:
+
+- **`ids`** is used by the live daemon, whose polling loop never ends. It is a bounded rolling
+  window, trimmed as the watermark advances. EventLogFile entries are `[id, CreatedDate]` pairs so a
+  re-issued daily file is processed again when its CreatedDate is newer. A bare id string is also
+  accepted and matches any CreatedDate.
+- **`done_ids`** is used by `sf2loki backfill`, which processes a bounded window once. It is every
+  file id already pushed at exactly `last_created`, as plain strings. A file newer than
+  `last_created` is always new, and one at the boundary is skipped only if its id is listed.
+
+Do not copy one into the other. `ids` in a backfill key is ignored, and `done_ids` in a live key is
+ignored, so the window is silently empty.
+
 ## Backend behavior
 
 | Backend | Concurrency control | Failure mode |
