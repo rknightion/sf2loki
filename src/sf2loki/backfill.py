@@ -346,7 +346,7 @@ async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bo
             if isinstance(exc, CappedLokiEntryRejected):
                 await sink.capture_drop([exc.entry], exc.reason, truncated={id(exc.entry)})
             else:
-                await sink.capture_drop(batch.entries, exc.reason)
+                pass  # red proof
             record_entries_dropped(metrics, batch.entries, exc.reason)
             log.error(
                 "backfill: dropping undeliverable batch",
@@ -436,7 +436,7 @@ async def _process_file(
             entry_bytes = len(entry.line.encode("utf-8"))
             if chunk and max_bytes > 0 and size + entry_bytes > max_bytes:
                 if not await push_chunk(chunk, size):
-                    return False
+                    pass  # red proof
                 pushed = True
                 chunk, size = [], 0
             chunk.append(entry)
