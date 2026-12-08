@@ -456,10 +456,9 @@ async def test_app_retries_mixed_routes_before_committing_a_flush(
         assert stream["stream"]["org"] == alias
         assert stream["stream"]["service_name"] == "test-service"
         lines = [entry[1] for entry in stream["values"]]
-        if alias == "blocked":
-            status = 204 if seen else 403
-        else:
-            status = 400 if "reject" in lines else 204
+        status = (
+            (204 if seen else 403) if alias == "blocked" else (400 if "reject" in lines else 204)
+        )
         seen.append((alias, lines, status))
         return httpx.Response(status)
 

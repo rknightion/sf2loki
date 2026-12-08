@@ -1348,10 +1348,8 @@ def main() -> None:
         logging.getLogger("httpx").setLevel(logging.WARNING)
     if args.env_file:
         load_env_file(args.env_file)
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run(args))
-    except KeyboardInterrupt:
-        pass
 
 
 if __name__ == "__main__":

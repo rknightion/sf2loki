@@ -17,7 +17,7 @@ from sf2loki.sinks.loki.labels import (
 
 class TestGuardLabels:
     def test_passes_for_all_allowed_keys(self) -> None:
-        labels = {k: "v" for k in ALLOWED_LABELS}
+        labels = dict.fromkeys(ALLOWED_LABELS, "v")
         guard_labels(labels)  # must not raise
 
     def test_passes_for_subset_of_allowed_keys(self) -> None:
@@ -53,7 +53,7 @@ class TestGuardStaticLabels:
     """Operator static labels must not clobber per-entry identity labels."""
 
     def test_reserved_set_contains_identity_labels(self) -> None:
-        assert RESERVED_STATIC_LABELS == frozenset({"source", "event_type"})
+        assert frozenset({"source", "event_type"}) == RESERVED_STATIC_LABELS
 
     @pytest.mark.parametrize("key", ["source", "event_type"])
     def test_rejects_reserved_key(self, key: str) -> None:
