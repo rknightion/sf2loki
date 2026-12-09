@@ -382,12 +382,14 @@ class Pipeline:
                     if self._static_labels:
                         entry.labels = {**entry.labels, **self._static_labels}
                     event_type = entry.labels.get("event_type", "unknown")
+                    org = entry.labels.get("org", "")
+                    org_label = {"org": org} if org else {}
                     self._metrics.events_ingested.labels(
-                        source=source.name, event_type=event_type
+                        source=source.name, event_type=event_type, **org_label
                     ).inc()
                     lag = (datetime.now(UTC) - entry.timestamp).total_seconds()
                     self._metrics.ingest_lag.labels(
-                        source=source.name, event_type=event_type
+                        source=source.name, event_type=event_type, **org_label
                     ).observe(lag)
                 await self._charge(lane, entry)
                 await lane.queue.put(entry)

@@ -26,6 +26,7 @@ from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki._generated import loki_push_pb2
 from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.eventlog_objects_source import EventLogObjectsSource
+from sf2loki.sources.org_adapter import OrgSource
 from sf2loki.state.base import CheckpointStore
 from sf2loki.state.file_store import FileCheckpointStore
 
@@ -160,6 +161,73 @@ async def test_ingest_lag_identifies_source_and_event_type() -> None:
             "sf2loki_ingest_lag_seconds_count", {"source": "eventlogfile", "event_type": "Login"}
         )
         == 1.0
+    )
+
+
+async def test_pipeline_metrics_omit_org_in_single_org_mode() -> None:
+    row = _entry("pubsub:/event/LoginEventStream", "v1")
+    row.labels = {"source": "pubsub", "event_type": "Login"}
+    metrics = Metrics()
+    pipe = Pipeline(
+        sources=[FakeSource([row])],
+        sink=FakeSink(),
+        state=FakeState(),
+        batch=_batch_cfg(),
+        metrics=metrics,
+    )
+
+    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+
+    expected_labels = {"source": "test", "event_type": "Login"}
+    assert (
+        metrics.registry.get_sample_value("sf2loki_events_ingested_total", expected_labels) == 1.0
+    )
+    assert (
+        metrics.registry.get_sample_value("sf2loki_ingest_lag_seconds_count", expected_labels)
+        == 1.0
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_events_ingested_total", {**expected_labels, "org": ""}
+        )
+        is None
+    )
+
+
+async def test_pipeline_metrics_carry_org_in_multiorg_mode() -> None:
+    prod_row = _entry("pubsub:/event/LoginEventStream", "v1")
+    prod_row.labels = {"source": "pubsub", "event_type": "Login"}
+    sandbox_row = _entry("pubsub:/event/LoginEventStream", "v2")
+    sandbox_row.labels = {"source": "pubsub", "event_type": "Login"}
+    metrics = Metrics()
+    pipe = Pipeline(
+        sources=[
+            OrgSource(FakeSource([prod_row]), org="prod", environment="production"),
+            OrgSource(FakeSource([sandbox_row]), org="sandbox", environment="sandbox"),
+        ],
+        sink=FakeSink(),
+        state=FakeState(),
+        batch=_batch_cfg(),
+        metrics=metrics,
+    )
+
+    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+
+    for org in ("prod", "sandbox"):
+        labels = {"source": "test", "event_type": "Login", "org": org}
+        assert metrics.registry.get_sample_value("sf2loki_events_ingested_total", labels) == 1.0
+        assert metrics.registry.get_sample_value("sf2loki_ingest_lag_seconds_count", labels) == 1.0
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_events_ingested_total", {"source": "test", "event_type": "Login"}
+        )
+        is None
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_ingest_lag_seconds_count", {"source": "test", "event_type": "Login"}
+        )
+        is None
     )
 
 

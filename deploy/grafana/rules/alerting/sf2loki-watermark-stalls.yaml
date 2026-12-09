@@ -1,0 +1,53 @@
+# Managed by sf2loki. Apply the whole pack with:
+#   gcx resources push -p deploy/grafana/rules/
+# gcx reads ONE resource per file, so each rule is its own file.
+# Datasource UIDs (grafanacloud-logs / grafanacloud-prom) are the Grafana Cloud
+# defaults; on self-hosted Grafana, replace them with your Loki/Prometheus UIDs.
+apiVersion: rules.alerting.grafana.app/v0alpha1
+kind: AlertRule
+metadata:
+  name: sf2loki-watermark-stalls
+  annotations:
+    grafana.app/folder: sf2loki
+spec:
+  title: sf2loki polling watermark stalled
+  trigger:
+    interval: 60s
+  for: 5m
+  noDataState: Ok
+  execErrState: Error
+  labels:
+    severity: warning
+    service: sf2loki
+  annotations:
+    summary: Polling watermark stalled on {{ $labels.source }} / {{ $labels.object }}
+    description: sf2loki recorded {{ $values.A.Value }} watermark stall(s) in 15m for {{ $labels.source }}/{{ $labels.object }}{{ if $labels.org }} (org={{ $labels.org }}){{ end }}{{ if $labels.instance }} on {{ $labels.instance }}{{ end }}. A full page shared one timestamp boundary and made no progress.
+  expressions:
+    A:
+      datasourceUID: grafanacloud-prom
+      relativeTimeRange:
+        from: 15m
+        to: 0s
+      model:
+        refId: A
+        expr: sum by (job, instance, org, source, object, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (increase(sf2loki_watermark_stalls_total{job="sf2loki"}[15m]))
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: grafanacloud-prom
+    C:
+      source: true
+      datasourceUID: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0

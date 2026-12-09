@@ -54,8 +54,11 @@ Gauges are queried by their bare name (no suffix) in both cases.
 
 In OpenTelemetry-to-Prometheus translation, `service.name` (plus
 `service.namespace`) maps to `job` and `service.instance.id` maps to
-`instance`. Other resource attributes belong on an info metric (`target_info`
-or `sf2loki_build_info`), not as labels on ordinary metric series.
+`instance`. Grafana Cloud's OTLP gateway also promotes selected low-cardinality
+resource attributes (such as `deployment_environment_name`,
+`deployment_environment`, `k8s_cluster_name`, `k8s_namespace_name`, and
+`service_namespace`) onto series, while other resource attributes belong on an
+info metric (`target_info` or `sf2loki_build_info`).
 
 Because some OTLP receivers (including Grafana Cloud) promote `service.version`
 from the metrics resource onto every series as `service_version` - minting a
@@ -86,7 +89,7 @@ for how the health rules handle missing telemetry.
 
 | Metric name | Type | Labels | Meaning |
 |---|---|---|---|
-| `sf2loki_events_ingested` | Counter | `source`, `event_type` | Total events ingested from Salesforce sources (deployment-wide; omits `org`) |
+| `sf2loki_events_ingested` | Counter | `source`, `event_type`, `org` (multi-org only) | Total events ingested from Salesforce sources |
 | `sf2loki_decode_errors` | Counter | `reason`, `topic` | Total Avro/payload decode errors |
 | `sf2loki_loki_push` | Counter | `outcome` | Total Loki push attempts (`success` or `retried`) |
 | `sf2loki_loki_entries_dropped` | Counter | `reason`, `source`, `event_type`, `org` (when configured) | Entries discarded after permanent Loki rejection (`bad_request` or `oversized_413`) or when the egress budget is exhausted in drop mode (`budget`). The `org` label is the configured name, not the Salesforce org ID. |
@@ -102,7 +105,7 @@ for how the health rules handle missing telemetry.
 | `sf2loki_loki_push_duration_seconds` | Histogram | (none) | Duration of Loki push requests in seconds |
 | `sf2loki_loki_bytes_pushed` | Counter | (none) | Total bytes pushed to Loki |
 | `sf2loki_last_push_success_timestamp_seconds` | Gauge | (none) | Unix ts of the last successful Loki push |
-| `sf2loki_ingest_lag_seconds` | Histogram | `source`, `event_type` | `now - event timestamp` (the ingest-lag SLI; deployment-wide, omits `org`). Buckets reach 24h because EventLogFile can arrive hours late. Use the `source` label to keep scheduled delivery separate from realtime lag. |
+| `sf2loki_ingest_lag_seconds` | Histogram | `source`, `event_type`, `org` (multi-org only) | `now - event timestamp` (the ingest-lag SLI). Buckets reach 24h because EventLogFile can arrive hours late. Use the `source` label to keep scheduled delivery separate from realtime lag. |
 | `sf2loki_last_replay_commit_timestamp_seconds` | Gauge | `topic`, `org` (multi-org only) | Unix ts of the last committed replay_id |
 | `sf2loki_pubsub_pending_credits` | Gauge | per topic | Pending Pub/Sub flow-control credits |
 | `sf2loki_pubsub_reconnects` | Counter | per topic | Total Pub/Sub stream reconnects |

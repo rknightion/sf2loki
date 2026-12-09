@@ -21,7 +21,7 @@ spec:
     service: sf2loki
   annotations:
     summary: No successful Loki push in 10m
-    description: sf2loki last successful push was {{ $values.A.Value }}s ago (pipeline may be stalled).
+    description: sf2loki{{ if $labels.instance }} ({{ $labels.instance }}){{ end }}{{ if $labels.deployment_environment_name }} [{{ $labels.deployment_environment_name }}]{{ end }} last successful push was {{ $values.A.Value }}s ago (pipeline may be stalled).
   expressions:
     A:
       datasourceUID: grafanacloud-prom
@@ -30,7 +30,7 @@ spec:
         to: 0s
       model:
         refId: A
-        expr: time() - max(max_over_time(sf2loki_last_push_success_timestamp_seconds{job="sf2loki"}[30m]))
+        expr: time() - max by (job, instance, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (max_over_time(sf2loki_last_push_success_timestamp_seconds{job="sf2loki"}[30m]) and (last_over_time(sf2loki_leader{job="sf2loki"}[30m]) == 1))
         instant: true
         range: false
         datasource:

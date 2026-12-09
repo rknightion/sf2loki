@@ -45,8 +45,14 @@ datasources — they embed the Grafana Cloud UIDs `grafanacloud-logs` /
   `job`/`service_name`/`source`/`event_type`/`sf_org_id`/`environment`/`org`; everything
   else lives in the JSON line body and is pulled out with scoped `| json`.
 - **Connector-health panels query suffixed metric names** —
-  `sf2loki_events_ingested_total`, `sf2loki_ingest_lag_seconds_bucket`, etc.
+  `sf2loki_events_ingested_total`, `sf2loki_ingest_lag_seconds_bucket`,
+  `sf2loki_soql_poll_errors_total`, `sf2loki_watermark_stalls_total`,
+  `sf2loki_salesforce_limits_poll_errors_total`, etc.
   See [Metric-name suffixes](metrics.md#metric-name-suffixes).
+- **Multi-instance and multi-org health views** — `sf2loki-connector-health.json`
+  groups push staleness by instance and deployment labels, filters org limits to
+  `Max > 0` per `(limit_name, org)`, and graphs SOQL poll errors, watermark
+  stalls, and `/limits` poll errors by `(org, instance)`.
 
 ## Applying with gcx
 
