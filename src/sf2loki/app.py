@@ -733,7 +733,7 @@ class Pipeline:
             obj = key.removeprefix("eventlog_objects:")
             self._metrics.watermark_ts.labels(
                 source="eventlog_objects", object=obj, **org_label
-            ).set(_parse_watermark_seconds(value))
+            ).set(_parse_eventlog_objects_watermark(value))
         elif key.startswith("eventlogfile:"):
             event_type = key.removeprefix("eventlogfile:")
             self._metrics.watermark_ts.labels(
@@ -754,31 +754,39 @@ def _parse_watermark_seconds(value: str) -> float:
     try:
         # Do not widen parsing to accept Z as a date/time separator.
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()  # noqa: FURB162
-    except ValueError:
+    except ValueError, AttributeError, TypeError:
         return datetime.now(UTC).timestamp()
+
+
+def _parse_json_watermark(value: str, field: str, *, allow_bare: bool = False) -> float:
+    """Parse a JSON checkpoint *field* (or legacy bare ISO string) → Unix ts.
+
+    Falls back to "now" on any parse error — observability only, never raises.
+    """
+    try:
+        parsed = json.loads(value)
+    except ValueError, TypeError:
+        return _parse_watermark_seconds(value) if allow_bare else datetime.now(UTC).timestamp()
+    if isinstance(parsed, dict):
+        ts = parsed.get(field)
+        if isinstance(ts, str) and ts:
+            return _parse_watermark_seconds(ts)
+    return datetime.now(UTC).timestamp()
+
+
+def _parse_eventlog_objects_watermark(value: str) -> float:
+    """Parse an eventlog_objects checkpoint (JSON {"last_ts", ...} or bare ISO) → Unix ts."""
+    return _parse_json_watermark(value, "last_ts", allow_bare=True)
 
 
 def _parse_eventlogfile_watermark(value: str) -> float:
-    """Parse an eventlogfile checkpoint (JSON {"last_created", "ids"}) → Unix ts.
-
-    Falls back to "now" on any parse error — observability only, never raises.
-    """
-    try:
-        last_created = json.loads(value).get("last_created", "")
-        return _parse_watermark_seconds(str(last_created))
-    except ValueError, AttributeError, TypeError:
-        return datetime.now(UTC).timestamp()
+    """Parse an eventlogfile checkpoint (JSON {"last_created", "ids"}) → Unix ts."""
+    return _parse_json_watermark(value, "last_created")
 
 
 def _parse_apexlog_watermark(value: str) -> float:
-    """Parse an apexlog checkpoint (JSON {"last_ts", "ids"}) → Unix ts.
-
-    Falls back to "now" on any parse error — observability only, never raises.
-    """
-    try:
-        return _parse_watermark_seconds(str(json.loads(value).get("last_ts", "")))
-    except ValueError, AttributeError, TypeError:
-        return datetime.now(UTC).timestamp()
+    """Parse an apexlog checkpoint (JSON {"last_ts", "ids"}) → Unix ts."""
+    return _parse_json_watermark(value, "last_ts")
 
 
 async def _drain_with_grace(awaitable: Awaitable[None], stop: asyncio.Event, grace: float) -> None:
