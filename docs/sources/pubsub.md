@@ -55,7 +55,7 @@ explicitly configured topics.
 | `rediscovery_interval` | `1h` | How often wildcard discovery re-runs while the process is up; `0` discovers only at startup. |
 | `default_num_requested` | `100` | Flow-control credit batch size (1–100). |
 | `bridge_max_bytes` | `134217728` (128 MiB) | Byte budget for the internal topic→pipeline bridge queue; `0` disables. |
-| `sample` | `{}` | Topic glob → keep-fraction map, deterministic by `replay_id`. See [PII Redaction & Sampling](pii-and-sampling.md). |
+| `sample` | `{}` | Topic glob → keep-fraction map (most specific matching glob wins, unmatched defaults to `1.0`), deterministic by `replay_id`. See [PII Redaction & Sampling](pii-and-sampling.md). |
 | `transforms` | `[]` | Redaction/filter rules. See [PII Redaction & Sampling](pii-and-sampling.md). |
 | `managed_subscriptions` | `[]` | Opt-in: read listed topics through existing managed subscriptions. See [Managed subscriptions](#managed-subscriptions-beta). |
 

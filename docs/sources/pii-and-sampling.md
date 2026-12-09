@@ -62,7 +62,7 @@ intact. Sampling is applied *after* transforms. A sampled-out row is counted in
 |---|---|
 | `sources.eventlogfile.event_types[].sample` | Per ELF type; wildcard-discovered types inherit the `*` entry's `sample`. |
 | `sources.eventlog_objects.objects[].sample` | Per polled object. |
-| `sources.pubsub.sample` | `{topic-glob: rate}`, first matching glob wins. |
+| `sources.pubsub.sample` | `{topic-glob: rate}`, most specific matching glob wins (unmatched defaults to `1.0`). |
 | `sources.apexlog.sample` | Per-source keep-fraction, deterministic by log `Id`. |
 
 ```yaml
@@ -74,6 +74,12 @@ sources:
   pubsub:
     sample: {"/event/ApiEventStream": 0.25}
 ```
+
+For `sources.pubsub.sample`, precedence follows glob specificity rather than map key order: exact
+topic names beat wildcards, and among wildcards more literal characters beat broader globs such as
+`"*"` (with pattern length, then map order, breaking ties). That keeps specific topic rates intact
+even when Helm renders `values.yaml` via `toYaml` and sorts map keys alphabetically (placing `"*"`
+before `"/"`). Quote YAML keys starting with `*` so YAML does not parse `*` as an alias.
 
 **Caveats and invariants:**
 

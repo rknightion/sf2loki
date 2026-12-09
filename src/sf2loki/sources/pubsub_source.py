@@ -136,6 +136,21 @@ def _glob_specificity(pattern: str) -> tuple[bool, int, int]:
     return (not has_wildcard, literals, n)
 
 
+def _match_most_specific[T](rules: Mapping[str, T], topic: str, default: T) -> T:
+    """Return the value for the most specific matching ``fnmatch`` glob, else *default*.
+
+    Specificity is ranked by :func:`_glob_specificity`; ``max`` keeps the first
+    item on equal keys, so exact ties fall back to map insertion order.
+    """
+    matches = [
+        (pattern, value) for pattern, value in rules.items() if fnmatch.fnmatchcase(topic, pattern)
+    ]
+    if not matches:
+        return default
+    _, value = max(matches, key=lambda item: _glob_specificity(item[0]))
+    return value
+
+
 def filter_topics(cfg: PubSubConfig, topics: Sequence[str]) -> list[str]:
     """De-dupe topics and apply include/exclude globs in order; omit the wildcard marker."""
     seen: set[str] = set()
@@ -1162,23 +1177,12 @@ class PubSubSource:
         return topic.rstrip("/").rsplit("/", 1)[-1]
 
     def _sample_rate(self, topic: str) -> float:
-        """Keep rate for *topic*: the first ``cfg.sample`` glob that matches, else 1.0."""
-        for pattern, rate in self._cfg.sample.items():
-            if fnmatch.fnmatchcase(topic, pattern):
-                return rate
-        return 1.0
+        """Keep rate for *topic*: most specific matching ``cfg.sample`` glob wins, else 1.0."""
+        return _match_most_specific(self._cfg.sample, topic, 1.0)
 
     def _expired_replay_fallback(self, topic: str) -> Literal["EARLIEST", "LATEST"]:
         """Fallback preset for an expired replay_id: most specific glob wins, else EARLIEST."""
-        matches = [
-            (pattern, preset)
-            for pattern, preset in self._cfg.expired_replay_fallback.items()
-            if fnmatch.fnmatchcase(topic, pattern)
-        ]
-        if not matches:
-            return "EARLIEST"
-        _, preset = max(matches, key=lambda item: _glob_specificity(item[0]))
-        return preset
+        return _match_most_specific(self._cfg.expired_replay_fallback, topic, "EARLIEST")
 
     def _shape_event(self, topic: str, ev: DecodedEvent) -> LogEntry:
         """Apply transforms then sampling, returning a full or checkpoint-only entry.
