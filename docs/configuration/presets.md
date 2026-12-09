@@ -1,7 +1,7 @@
 # Presets
 
 [`examples/presets/`](https://github.com/rknightion/sf2loki/tree/main/examples/presets)
-ships six ready-to-merge config fragments for common setups. Each is **a
+ships seven ready-to-merge config fragments for common setups. Each is **a
 fragment, not a runnable standalone file** — merge the shown keys into your
 own `config.yaml` alongside the `sink`/`state`/`service` sections (see the
 [full reference](../config-reference.md) for the complete schema, and
@@ -15,6 +15,7 @@ own `config.yaml` alongside the `sink`/`state`/`service` sections (see the
 | [`login-history.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/login-history.yaml) | Ingest login activity via `LoginHistory` polling, with the streamed/polled/ELF alternatives shown as commented blocks. |
 | [`setup-audit-trail.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/setup-audit-trail.yaml) | Ingest admin/config change history via `SetupAuditTrail` polling. |
 | [`custom-platform-events.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/custom-platform-events.yaml) | Stream your own custom Platform Events and Change Data Capture channels via the Pub/Sub source. |
+| [`nebula-logger.yaml`](https://github.com/rknightion/sf2loki/blob/main/examples/presets/nebula-logger.yaml) | Ingest Nebula Logger `LogEntry__c` entries via SOQL polling with explicit `fields`, `omit_nulls`, and `level_field`, with a commented filtered Pub/Sub channel alternative. |
 
 ## multi-org
 
@@ -123,3 +124,15 @@ encoded strings, unexpanded. Custom Platform Events are orthogonal to RTEM/ELF
 categories, while an explicit single-object CDC topic (such as
 `/data/AccountChangeEvent` or `/data/MyAudit__ChangeEvent`) is checked against
 SOQL polling of the same object by the overlap guard. See [Pub/Sub](../sources/pubsub.md).
+
+## nebula-logger
+
+SOQL-polls Nebula Logger's `LogEntry__c` object on `CreatedDate` with `settle_window: 2m`,
+explicit `fields`, `omit_nulls: true`, and `level_field: LoggingLevel__c`, plus a commented
+filtered Custom Event Channel alternative over `sources.pubsub`.
+
+**How to use:** assign Nebula Logger's `LoggerLogViewer` permission set to the integration user
+(so field-level security covers custom fields), merge the fragment, and prefix object/field names
+with `Nebula__` if you run the managed package instead of the Core unlocked package. See
+[Nebula Logger](../sources/eventlog-objects.md#nebula-logger) for the SOQL vs filtered channel
+trade-offs.

@@ -1,0 +1,105 @@
+# Preset: ingest Nebula Logger entries into Loki.
+#
+# Recommended path: SOQL-poll `LogEntry__c` (active block below).
+# - Uses standard API calls only (0 platform event deliveries).
+# - Explicit `fields` + `omit_nulls: true` cuts each JSON line from ~9.3 KB
+#   (`FIELDS(ALL)`) or ~5.9 KB (`FIELDS(ALL)` + `omit_nulls`) down to ~720 B
+#   by dropping governor-limit snapshots, boolean flags, and HTML link formulas.
+# - `level_field: LoggingLevel__c` maps DEBUG/FINEST -> debug, INFO -> info,
+#   WARN -> warn, and ERROR -> error in Loki structured metadata.
+# - `timestamp_field: CreatedDate` + `settle_window: 2m` lets Nebula Logger's
+#   async EventBus trigger finish inserting `LogEntry__c` rows before the
+#   watermark passes them.
+#
+# Permissions and package notes (full detail: docs/sources/eventlog-objects.md,
+# section "Nebula Logger"):
+# - Assign Nebula Logger's `LoggerLogViewer` permission set to the integration
+#   user. `View All Data` alone grants object read without field-level security
+#   on custom fields.
+# - This preset targets the Core unlocked package (no namespace). For the
+#   managed package, prefix the object and custom field names with `Nebula__`.
+# - `CreatedById` on EventBus-persisted rows is Automated Process; add
+#   `LoggedByUsernameText__c` or `Log__r.LoggedBy__c` to `fields` if you need
+#   the originating user.
+#
+# This is a fragment, not a runnable standalone file - merge these keys into
+# your config.yaml (see config.example.yaml for the full schema, auth, sink,
+# state, and service sections).
+
+salesforce:
+  environment: production
+  auth_mode: jwt_bearer
+  client_id: ${SF_CLIENT_ID}
+  username: svc@example.com
+  private_key_file: /etc/sf2loki/secrets/server.key
+  api_version: "60.0"
+
+sources:
+  eventlog_objects:
+    enabled: true
+    objects:
+      - name: LogEntry__c
+        timestamp_field: CreatedDate
+        poll_interval: 1m
+        lookback: 1h
+        settle_window: 2m
+        omit_nulls: true
+        level_field: LoggingLevel__c
+        fields:
+          - Name
+          - Timestamp__c
+          - EpochTimestamp__c
+          - LoggingLevel__c
+          - Message__c
+          - OriginType__c
+          - OriginLocation__c
+          - ApexClassName__c
+          - ApexMethodName__c
+          - StackTrace__c
+          - ExceptionType__c
+          - ExceptionMessage__c
+          - ExceptionStackTrace__c
+          - Log__c
+          - LogTransactionId__c
+          - TransactionEntryNumber__c
+          - EntryScenarioText__c
+          - RecordId__c
+          - RecordSObjectType__c
+          - Tags__c
+
+  # Alternative: stream WARN/ERROR entries in near-real-time over a server-side
+  # filtered Custom Event Channel on `LogEntryEvent__e` instead of polling
+  # `LogEntry__c`. Create a PlatformEventChannel (`NebulaErrors__chn`,
+  # channelType: event) and PlatformEventChannelMember targeting
+  # `LogEntryEvent__e` with `filterExpression: "LoggingLevel__c = 'ERROR' OR
+  # LoggingLevel__c = 'WARN'"` via Tooling API first (see
+  # docs/sources/eventlog-objects.md#nebula-logger).
+  #
+  # Trade-offs vs SOQL polling: seconds latency, but matched events count
+  # against DailyDeliveredPlatformEvents, `sources.pubsub` has no `omit_nulls`
+  # or `level_field` (lines are ~6.5 KB and Loki `level` falls back to `info`),
+  # and `LogEntryEvent__e` names the correlation fields `TransactionId__c` and
+  # `EntryScenario__c` instead of `LogTransactionId__c` and
+  # `EntryScenarioText__c`.
+  #
+  # pubsub:
+  #   enabled: true
+  #   replay_preset: CUSTOM
+  #   topics:
+  #     - /event/NebulaErrors__chn
+
+sink:
+  loki:
+    url: https://logs-prod-xx.grafana.net/loki/api/v1/push
+    tenant_id: "123456"
+    auth_token_file: /etc/sf2loki/secrets/loki-token
+    # Exact Salesforce API names; Grafana Cloud Loki normalises consecutive
+    # underscores in structured metadata keys (query as e.g. `LoggingLevel_c`
+    # or filter on the derived `level` field).
+    structured_metadata_fields:
+      - LogTransactionId__c
+      - LoggingLevel__c
+      - OriginType__c
+      - OriginLocation__c
+      - ExceptionType__c
+      - EntryScenarioText__c
