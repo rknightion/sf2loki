@@ -130,15 +130,18 @@ class SalesforceLimitsConfig(StrictModel):
     """Org-limits metric poller.
 
     Polls ``/services/data/vXX.0/limits`` and emits a max/remaining gauge per
-    limit (DailyApiRequests, DataStorageMB, DailyStreamingApiEvents, ...). Cheap
-    (one REST call per interval) and useful product telemetry.
+    limit (DailyApiRequests, DataStorageMB, DailyDeliveredPlatformEvents, ...).
+    Cheap (one REST call per interval) and useful product telemetry.
     """
 
     enabled: bool = Field(
         default=False,
         description=(
-            "Poll /services/data/vXX.0/limits for org-limit gauges "
-            "(API usage, storage, streaming events, ...)."
+            "Poll /services/data/vXX.0/limits for org-limit gauges (API usage, "
+            "storage, platform-event delivery limits, ...). Left unset it defaults "
+            "to true when Pub/Sub is enabled with at least one topic configured "
+            '(including "*"), and false otherwise. Set explicitly to false or true '
+            "to override."
         ),
     )
     poll_interval: Duration = Field(
@@ -1769,6 +1772,23 @@ class ServiceConfig(StrictModel):
 _ORG_NAME_PATTERN = r"^[A-Za-z0-9_-]+$"
 
 
+def _default_limits_enabled(salesforce: SalesforceConfig, sources: SourcesConfig) -> None:
+    """Default ``salesforce.limits.enabled`` to True when Pub/Sub topics are configured.
+
+    Leaves an explicit operator setting (``enabled: false`` or ``enabled: true``)
+    untouched. Gives Pub/Sub deployments ``DailyDeliveredPlatformEvents`` headroom
+    visibility out of the box without polling ``/limits`` on deployments that do
+    not subscribe to any Pub/Sub topic (#692).
+    """
+    limits = salesforce.limits
+    if (
+        "enabled" not in limits.model_fields_set
+        and sources.pubsub.enabled
+        and bool(sources.pubsub.topics)
+    ):
+        limits.enabled = True
+
+
 class OrgConfig(StrictModel):
     """One Salesforce org in a multi-org deployment.
 
@@ -1799,6 +1819,11 @@ class OrgConfig(StrictModel):
         description="Optional Loki destination and auth override; omit for the deployment route.",
         json_schema_extra={"doc_optional_override": True},
     )
+
+    @model_validator(mode="after")
+    def _resolve_limits_default(self) -> OrgConfig:
+        _default_limits_enabled(self.salesforce, self.sources)
+        return self
 
 
 class Config(BaseSettings):
@@ -1963,6 +1988,12 @@ class Config(BaseSettings):
         # Backfill derives its own object from the configured checkpoint key.
         if lease == (checkpoint[0], f"{checkpoint[1]}-backfill"):
             raise ValueError("the lease must not use the backfill checkpoint object")
+        return self
+
+    @model_validator(mode="after")
+    def _resolve_limits_default(self) -> Config:
+        if self.salesforce is not None:
+            _default_limits_enabled(self.salesforce, self.sources)
         return self
 
     def resolved_orgs(self) -> list[OrgConfig]:

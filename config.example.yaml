@@ -24,10 +24,10 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
   org_id: null  # Set this to keep the app on the `api` scope alone; left null it is auto-resolved via /services/oauth2/userinfo (which then needs the `openid` scope).
   token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence. Minimum: 2m.
   # Polls ``/services/data/vXX.0/limits`` and emits a max/remaining gauge per
-  # limit (DailyApiRequests, DataStorageMB, DailyStreamingApiEvents, ...).
+  # limit (DailyApiRequests, DataStorageMB, DailyDeliveredPlatformEvents, ...).
   # Cheap (one REST call per interval) and useful product telemetry.
   limits:  # Org-limits metric poller settings.
-    enabled: false  # Poll /services/data/vXX.0/limits for org-limit gauges (API usage, storage, streaming events, ...).
+    enabled: false  # Poll /services/data/vXX.0/limits for org-limit gauges (API usage, storage, platform-event delivery limits, ...). Left unset it defaults to true when Pub/Sub is enabled with at least one topic configured (including "*"), and false otherwise. Set explicitly to false or true to override.
     poll_interval: 5m  # How often to poll the limits endpoint.
 # ── alternative to the block above (mutually exclusive — set exactly one); uncomment to use ──
 # orgs:  # Multi-org list: ingest several Salesforce orgs from one process. Set this OR top-level `salesforce` (exactly one). Each entry carries its own salesforce + sources and an optional sink destination; delivery, state, coordinate and service stay shared.
@@ -50,10 +50,10 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
 #       org_id: null  # Set this to keep the app on the `api` scope alone; left null it is auto-resolved via /services/oauth2/userinfo (which then needs the `openid` scope).
 #       token_ttl: 1h  # Assumed access-token lifetime (Salesforce returns no expires_in for these flows; the real lifetime is the org's session timeout, which can be as short as 15m). Refresh is also reactive on 401, so this only tunes proactive re-mint cadence. Minimum: 2m.
 #       # Polls ``/services/data/vXX.0/limits`` and emits a max/remaining gauge per
-#       # limit (DailyApiRequests, DataStorageMB, DailyStreamingApiEvents, ...).
+#       # limit (DailyApiRequests, DataStorageMB, DailyDeliveredPlatformEvents, ...).
 #       # Cheap (one REST call per interval) and useful product telemetry.
 #       limits:  # Org-limits metric poller settings.
-#         enabled: false  # Poll /services/data/vXX.0/limits for org-limit gauges (API usage, storage, streaming events, ...).
+#         enabled: false  # Poll /services/data/vXX.0/limits for org-limit gauges (API usage, storage, platform-event delivery limits, ...). Left unset it defaults to true when Pub/Sub is enabled with at least one topic configured (including "*"), and false otherwise. Set explicitly to false or true to override.
 #         poll_interval: 5m  # How often to poll the limits endpoint.
 #     # Either/or per event category: by default ingest each category (Login, API,
 #     # Report, ...) from exactly ONE source. Streaming ``/event/LoginEventStream``
