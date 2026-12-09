@@ -21,7 +21,7 @@ spec:
     service: sf2loki
   annotations:
     summary: Loki push failure rate above 5%
-    description: sf2loki Loki push failure rate is {{ $values.A.Value }}% over the last 5m.
+    description: sf2loki{{ if $labels.instance }} ({{ $labels.instance }}){{ end }}{{ if $labels.deployment_environment_name }} [{{ $labels.deployment_environment_name }}]{{ end }} Loki push failure rate is {{ $values.A.Value }}% over the last 5m.
   expressions:
     A:
       datasourceUID: grafanacloud-prom
@@ -30,7 +30,7 @@ spec:
         to: 0s
       model:
         refId: A
-        expr: sum(rate(sf2loki_loki_push_total{job="sf2loki", outcome!="success"}[5m])) / clamp_min(sum(rate(sf2loki_loki_push_total{job="sf2loki"}[5m])), 0.0001) * 100
+        expr: sum by (job, instance, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (rate(sf2loki_loki_push_total{job="sf2loki", outcome!="success"}[5m])) / clamp_min(sum by (job, instance, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (rate(sf2loki_loki_push_total{job="sf2loki"}[5m])), 0.0001) * 100
         instant: true
         range: false
         datasource:

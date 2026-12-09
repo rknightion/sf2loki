@@ -20,8 +20,8 @@ spec:
     severity: critical
     service: sf2loki
   annotations:
-    summary: Salesforce org API limit headroom low
-    description: Lowest Salesforce org-limit headroom is {{ $values.A.Value }}% (below 10%).
+    summary: Salesforce org API limit headroom low ({{ $labels.limit_name }})
+    description: Salesforce org limit {{ $labels.limit_name }}{{ if $labels.org }} (org={{ $labels.org }}){{ end }}{{ if $labels.instance }} on {{ $labels.instance }}{{ end }} headroom is {{ $values.A.Value }}% (below 10%).
   expressions:
     A:
       datasourceUID: grafanacloud-prom
@@ -30,7 +30,7 @@ spec:
         to: 0s
       model:
         refId: A
-        expr: min(sf2loki_salesforce_limit_remaining{job="sf2loki"} / sf2loki_salesforce_limit_max{job="sf2loki"}) * 100
+        expr: min by (job, instance, org, limit_name, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (sf2loki_salesforce_limit_remaining{job="sf2loki", limit_name=~"DailyApiRequests|DailyDeliveredPlatformEvents|MonthlyPlatformEventsUsageEntitlement|DailyStreamingApiEvents|DailyGenericStreamingApiEvents|DailyAsyncApexExecutions|DataStorageMB|FileStorageMB"} / (sf2loki_salesforce_limit_max{job="sf2loki", limit_name=~"DailyApiRequests|DailyDeliveredPlatformEvents|MonthlyPlatformEventsUsageEntitlement|DailyStreamingApiEvents|DailyGenericStreamingApiEvents|DailyAsyncApexExecutions|DataStorageMB|FileStorageMB"} > 0)) * 100
         instant: true
         range: false
         datasource:

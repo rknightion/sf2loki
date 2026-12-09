@@ -37,13 +37,16 @@ updated files replaces existing rules rather than installing duplicate evaluatio
 |---|---|---|---|
 | `sf2loki-login-failure-spike` | warning | More than 720 EventLogFile login failures over twelve hours | Loki (`grafanacloud-logs`) |
 | `sf2loki-apex-callout-error-rate` | warning | EventLogFile `ApexCallout` error rate above 10% over twelve hours, with at least 20 callouts | Loki (`grafanacloud-logs`) |
-| `sf2loki-api-limit-low` | critical | Lowest Salesforce org-limit headroom below 10% (`sf2loki_salesforce_limit_remaining` / `sf2loki_salesforce_limit_max`) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-ingest-lag-high` | warning | Per-source Pub/Sub or ApexLog p95 ingest lag above 15m, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-ingest-lag-high-bulk` | warning | Per-source EventLogFile or Event Log Objects p95 ingest lag above 12h, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-loki-push-failing` | critical | Loki push failure rate above 5% over 5m (`sf2loki_loki_push_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-managed-cursor-held` | warning | A managed subscription's cursor has been held with no confirmed commit for an hour (30m pending) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-no-recent-push` | critical | Last successful Loki push is more than 10m old, or no push gauge is available in the 30m lookback | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-leader-anomaly` | critical | Latest states in the last 5m show other than one active leader, or no leader gauge is available | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-api-limit-low` | critical | Operational Salesforce org-limit headroom below 10% per `(instance, org, limit_name)`, ignoring `Max == 0` (`sf2loki_salesforce_limit_remaining` / `sf2loki_salesforce_limit_max`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-ingest-lag-high` | warning | Per-deployment `(source, org)` Pub/Sub or ApexLog p95 ingest lag above 15m, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-ingest-lag-high-bulk` | warning | Per-deployment `(source, org)` EventLogFile or Event Log Objects p95 ingest lag above 12h, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-loki-push-failing` | critical | Per-instance Loki push failure rate above 5% over 5m (`sf2loki_loki_push_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-managed-cursor-held` | warning | A managed subscription's cursor (`topic`, `org`) has been held with no confirmed commit for an hour (30m pending) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-no-recent-push` | critical | Per-instance last successful Loki push is more than 10m old, or no push gauge is available in the 30m lookback | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-leader-anomaly` | critical | Latest states in the last 5m per deployment show other than one active leader, or no leader gauge is available | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-soql-poll-errors` | warning | SOQL poll errors in 15m per `(instance, org, source, object)` (`sf2loki_soql_poll_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-limits-poll-errors` | warning | Salesforce `/limits` poll errors in 15m per `(instance, org)` (`sf2loki_salesforce_limits_poll_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-watermark-stalls` | warning | Polling watermark stalled in 15m per `(instance, org, source, object)` (`sf2loki_watermark_stalls_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
 
 `sf2loki-login-failure-spike` and `sf2loki-apex-callout-error-rate` query
 Loki directly; the other connector-health alerts read the metrics
@@ -66,15 +69,43 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
 
 !!! warning "Counter and histogram alerts need suffixed names + `add_metric_suffixes`"
     Both ingest-lag alerts (`sf2loki-ingest-lag-high`, `sf2loki-ingest-lag-high-bulk`),
-    `sf2loki-loki-push-failing`, and `sf2loki-managed-cursor-held` query the
+    `sf2loki-loki-push-failing`, `sf2loki-managed-cursor-held`, `sf2loki-soql-poll-errors`,
+    `sf2loki-limits-poll-errors`, and `sf2loki-watermark-stalls` query the
     OpenTelemetry-to-Prometheus **suffixed** metric names (`sf2loki_loki_push_total`,
-    `sf2loki_ingest_lag_seconds_bucket`, `sf2loki_pubsub_managed_held_total`).
+    `sf2loki_ingest_lag_seconds_bucket`, `sf2loki_pubsub_managed_held_total`,
+    `sf2loki_soql_poll_errors_total`, `sf2loki_salesforce_limits_poll_errors_total`,
+    `sf2loki_watermark_stalls_total`).
     If you route metrics through your own Collector or Grafana Alloy instead of
     Grafana Cloud's OTLP endpoint, `add_metric_suffixes` must stay enabled or
     those queries have no matching series and remain quiet. Gauge-based alerts
     (`sf2loki-api-limit-low`, `sf2loki-no-recent-push`, `sf2loki-leader-anomaly`)
     query bare gauge names in both cases. See
     [Metric-name suffixes](metrics.md#metric-name-suffixes).
+
+## Grouping and limit scoping
+
+- **Multi-deployment and multi-org isolation**: connector-health alerts preserve `org`
+  (when configured) and OTel-promoted deployment labels (`job`, `instance`,
+  `deployment_environment_name`, `deployment_environment`, `k8s_cluster_name`,
+  `k8s_namespace_name`, `service_namespace`) so independent deployments do not mask
+  stalls or dilute failure rates. PromQL silently omits grouping labels that are not
+  present on a series, so single-deployment and single-org setups still match.
+- **HA leadership (`sf2loki-leader-anomaly`)**: groups by deployment labels
+  (`job`, `deployment_environment_name`, `deployment_environment`, `k8s_cluster_name`,
+  `k8s_namespace_name`, `service_namespace`) and intentionally omits `instance` so
+  an active-passive HA pair sums to `1` while separate deployments stay isolated. Set
+  `service.telemetry.resource_attributes` (for example `deployment.environment.name` or
+  `service.namespace`) if multiple independent deployments share one Grafana stack.
+- **Operational limits filter (`sf2loki-api-limit-low`)**: Salesforce `/limits` returns
+  40 to 60 quotas, many of which are unused or have `Max == 0`. The rule filters
+  `sf2loki_salesforce_limit_max > 0` and scopes `limit_name` to operational quotas
+  (`DailyApiRequests`, `DailyDeliveredPlatformEvents`,
+  `MonthlyPlatformEventsUsageEntitlement`, `DailyStreamingApiEvents`,
+  `DailyGenericStreamingApiEvents`, `DailyAsyncApexExecutions`, `DataStorageMB`,
+  `FileStorageMB`) while keeping `(instance, org, limit_name)` in the result so
+  notifications name the breaching org and limit. Pair this with
+  `sf2loki-limits-poll-errors`, because OTel keeps exporting the last cached limit
+  gauges if `/limits` polling starts failing.
 
 ## Managed subscription cursor held
 
@@ -85,9 +116,9 @@ reconnect and commits again, so it does not fire. With no managed subscription c
 returns nothing and the rule stays `Ok`.
 
 ```promql
-sum by (topic) (increase(sf2loki_pubsub_managed_held_total{job="sf2loki"}[1h])) > 0
-unless on (topic)
-  (time() - max by (topic) (sf2loki_last_replay_commit_timestamp_seconds{job="sf2loki"})) < 3600
+sum by (topic, org, job, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (increase(sf2loki_pubsub_managed_held_total{job="sf2loki"}[1h])) > 0
+unless on (topic, org, job, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace)
+  (time() - max by (topic, org, job, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (sf2loki_last_replay_commit_timestamp_seconds{job="sf2loki"})) < 3600
 ```
 
 The rule has a 30 minute pending period. The `reason` label on `sf2loki_pubsub_managed_held_total` says

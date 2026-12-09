@@ -21,7 +21,7 @@ spec:
     service: sf2loki
   annotations:
     summary: Managed Pub/Sub cursor held with no commit for an hour
-    description: Records keep holding the managed subscription cursor for {{ $labels.topic }} and no commit was confirmed in the last hour. Check sf2loki_pubsub_managed_held_total by reason and fix the cause before the last commit leaves the roughly 72-hour replay retention.
+    description: Records keep holding the managed subscription cursor for {{ $labels.topic }}{{ if $labels.org }} (org={{ $labels.org }}){{ end }} and no commit was confirmed in the last hour. Check sf2loki_pubsub_managed_held_total by reason and fix the cause before the last commit leaves the roughly 72-hour replay retention.
   expressions:
     A:
       datasourceUID: grafanacloud-prom
@@ -31,9 +31,9 @@ spec:
       model:
         refId: A
         expr: |-
-          sum by (topic) (increase(sf2loki_pubsub_managed_held_total{job="sf2loki"}[1h])) > 0
-          unless on (topic)
-            (time() - max by (topic) (sf2loki_last_replay_commit_timestamp_seconds{job="sf2loki"})) < 3600
+          sum by (topic, org, job, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (increase(sf2loki_pubsub_managed_held_total{job="sf2loki"}[1h])) > 0
+          unless on (topic, org, job, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace)
+            (time() - max by (topic, org, job, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (sf2loki_last_replay_commit_timestamp_seconds{job="sf2loki"})) < 3600
         instant: true
         range: false
         datasource:

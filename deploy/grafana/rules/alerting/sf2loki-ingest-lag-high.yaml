@@ -21,7 +21,7 @@ spec:
     service: sf2loki
   annotations:
     summary: Realtime ingest lag p95 above 15m
-    description: sf2loki {{ $labels.source }} p95 ingest lag is {{ $values.A.Value }}s (above 900s) for 10m.
+    description: sf2loki {{ $labels.source }}{{ if $labels.org }} (org={{ $labels.org }}){{ end }} p95 ingest lag is {{ $values.A.Value }}s (above 900s) for 10m.
   expressions:
     A:
       datasourceUID: grafanacloud-prom
@@ -30,7 +30,7 @@ spec:
         to: 0s
       model:
         refId: A
-        expr: histogram_quantile(0.95, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job="sf2loki",source=~"pubsub|apexlog"}[5m])))
+        expr: histogram_quantile(0.95, sum by (le, source, org, job, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace)(rate(sf2loki_ingest_lag_seconds_bucket{job="sf2loki",source=~"pubsub|apexlog"}[5m])))
         instant: true
         range: false
         datasource:
