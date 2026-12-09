@@ -76,15 +76,17 @@ sources:
   # docs/sources/eventlog-objects.md#nebula-logger).
   #
   # Trade-offs vs SOQL polling: seconds latency, but matched events count
-  # against DailyDeliveredPlatformEvents, `sources.pubsub` has no `omit_nulls`
-  # or `level_field` (lines are ~6.5 KB and Loki `level` falls back to `info`),
-  # and `LogEntryEvent__e` names the correlation fields `TransactionId__c` and
-  # `EntryScenario__c` instead of `LogTransactionId__c` and
-  # `EntryScenarioText__c`.
+  # against DailyDeliveredPlatformEvents, `LogEntryEvent__e` ships all
+  # non-null fields (no field allowlist, though `omit_nulls: true` strips the
+  # null keys), and `LogEntryEvent__e` names the correlation fields
+  # `TransactionId__c` and `EntryScenario__c` instead of
+  # `LogTransactionId__c` and `EntryScenarioText__c`.
   #
   # pubsub:
   #   enabled: true
   #   replay_preset: CUSTOM
+  #   omit_nulls: true
+  #   level_field: LoggingLevel__c
   #   topics:
   #     - /event/NebulaErrors__chn
 

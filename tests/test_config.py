@@ -873,6 +873,29 @@ def test_pubsub_default_num_requested_bounds() -> None:
     assert PubSubConfig(default_num_requested=1).default_num_requested == 1
 
 
+def test_pubsub_omit_nulls_and_level_field_defaults_and_valid() -> None:
+    from sf2loki.config import PubSubConfig
+
+    default = PubSubConfig()
+    assert default.omit_nulls is False
+    assert default.level_field is None
+
+    configured = PubSubConfig(omit_nulls=True, level_field="LoggingLevel__c")
+    assert configured.omit_nulls is True
+    assert configured.level_field == "LoggingLevel__c"
+
+
+@pytest.mark.parametrize(
+    "bad_level_field",
+    ["", "Level;DROP", "Level'", "Log__r.Level__c", "Level Name"],
+)
+def test_pubsub_rejects_invalid_level_field(bad_level_field: str) -> None:
+    from sf2loki.config import PubSubConfig
+
+    with pytest.raises(ValidationError):
+        PubSubConfig(level_field=bad_level_field)
+
+
 def test_log_level_rejects_typo() -> None:
     with pytest.raises(ValidationError):
         ServiceConfig(log_level="inof")  # used to silently fall back to INFO
@@ -1184,6 +1207,14 @@ def test_pubsub_managed_subscription_allows_specific_full_rate_under_helm_sorted
         sample={"*": 0.5, "/event/Managed__e": 1.0},
     )
     assert cfg.sample == {"*": 0.5, "/event/Managed__e": 1.0}
+
+
+def test_pubsub_managed_subscriptions_allow_omit_nulls_and_level_field() -> None:
+    from sf2loki.config import PubSubConfig
+
+    cfg = PubSubConfig(**_managed(omit_nulls=True, level_field="LoggingLevel__c"))  # type: ignore[arg-type]
+    assert cfg.omit_nulls is True
+    assert cfg.level_field == "LoggingLevel__c"
 
 
 # ---------------------------------------------------------------------------

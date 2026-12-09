@@ -57,6 +57,8 @@ explicitly configured topics.
 | `bridge_max_bytes` | `134217728` (128 MiB) | Byte budget for the internal topic→pipeline bridge queue; `0` disables. |
 | `sample` | `{}` | Topic glob → keep-fraction map (most specific matching glob wins, unmatched defaults to `1.0`), deterministic by `replay_id`. See [PII Redaction & Sampling](pii-and-sampling.md). |
 | `transforms` | `[]` | Redaction/filter rules. See [PII Redaction & Sampling](pii-and-sampling.md). |
+| `omit_nulls` | `false` | Strip top-level keys whose value is `null` from the emitted JSON log line before serialisation, without affecting `structured_metadata` or `level` derivation. |
+| `level_field` | `null` | Bare field name used to derive the Loki `level` structured metadata value (case-insensitive: `DEBUG`/`FINE`/`FINER`/`FINEST` -> `debug`, `INFO` -> `info`, `WARN`/`WARNING` -> `warn`, `ERROR`/`FATAL`/`CRITICAL`/`SEVERE` -> `error`). Falls back to standard status fields if missing, `null`, or unrecognised. |
 | `managed_subscriptions` | `[]` | Opt-in: read listed topics through existing managed subscriptions. See [Managed subscriptions](#managed-subscriptions-beta). |
 
 `replay_preset: EARLIEST` is a one-time catch-up tool (Salesforce retains roughly 72h of replay

@@ -1208,7 +1208,12 @@ class PubSubSource:
         """Convert a DecodedEvent to a LogEntry ready for the pipeline."""
         event_type = self._event_type(topic)
         labels: dict[str, str] = {"source": "pubsub", "event_type": event_type}
-        line, sm = route_fields(ev.payload, self._sm_fields)
+        line, sm = route_fields(
+            ev.payload,
+            self._sm_fields,
+            omit_nulls=self._cfg.omit_nulls,
+            level_field=self._cfg.level_field,
+        )
         timestamp = self._event_timestamp(topic, ev.payload)
         checkpoint = CheckpointToken(
             key=f"pubsub:{topic}",

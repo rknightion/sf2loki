@@ -3041,3 +3041,121 @@ async def test_startup_failing_topic_emits_down_and_zero_freshness_from_start(
     finally:
         stop.set()
         await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("omit_nulls", [False, True])
+async def test_pubsub_omit_nulls_controls_null_keys_without_affecting_metadata(
+    omit_nulls: bool,
+) -> None:
+    """omit_nulls=True strips None keys from JSON lines while keeping metadata and level intact."""
+    channel = "/event/NebulaErrors__chn"
+    ev = DecodedEvent(
+        topic=channel,
+        replay_id=REPLAY_ID_1,
+        schema_id="schema1",
+        payload={
+            "CreatedDate": EPOCH_MS,
+            "LoggingLevel__c": "ERROR",
+            "Message__c": "boom",
+            "TransactionId__c": "tx-1",
+            "StackTrace__c": None,
+            "UnusedField__c": None,
+        },
+    )
+    cfg = PubSubConfig(
+        replay_preset="LATEST",
+        topics=[channel],
+        omit_nulls=omit_nulls,
+        level_field="LoggingLevel__c",
+    )
+    stop = asyncio.Event()
+    src = PubSubSource(
+        cfg,
+        FakePubSubClient({channel: [ev]}, stop_after_first=stop),  # type: ignore[arg-type]
+        sm_fields=["TransactionId__c", "LoggingLevel__c", "StackTrace__c"],
+        reconnect_backoff=0.01,
+    )
+    entries = await collect_n(src, FakeCheckpointStore(), stop, 1)
+    assert len(entries) == 1
+    body = json.loads(entries[0].line)
+    assert body["Message__c"] == "boom"
+    assert ("UnusedField__c" in body) is (not omit_nulls)
+    assert ("StackTrace__c" in body) is (not omit_nulls)
+    assert entries[0].structured_metadata == {
+        "TransactionId__c": "tx-1",
+        "LoggingLevel__c": "ERROR",
+        "level": "error",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_level", "expected_level"),
+    [
+        ("DEBUG", "debug"),
+        ("INFO", "info"),
+        ("WARN", "warn"),
+        ("ERROR", "error"),
+        ("FATAL", "error"),
+    ],
+)
+async def test_pubsub_level_field_maps_custom_levels(raw_level: str, expected_level: str) -> None:
+    channel = "/event/NebulaErrors__chn"
+    ev = DecodedEvent(
+        topic=channel,
+        replay_id=REPLAY_ID_1,
+        schema_id="schema1",
+        payload={
+            "CreatedDate": EPOCH_MS,
+            "LoggingLevel__c": raw_level,
+            "Message__c": "msg",
+        },
+    )
+    cfg = PubSubConfig(
+        replay_preset="LATEST",
+        topics=[channel],
+        level_field="LoggingLevel__c",
+    )
+    stop = asyncio.Event()
+    src = PubSubSource(
+        cfg,
+        FakePubSubClient({channel: [ev]}, stop_after_first=stop),  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+    )
+    entries = await collect_n(src, FakeCheckpointStore(), stop, 1)
+    assert len(entries) == 1
+    assert entries[0].structured_metadata["level"] == expected_level
+
+
+@pytest.mark.asyncio
+async def test_pubsub_level_field_falls_back_on_rtem_events_lacking_field() -> None:
+    """When level_field is configured globally, RTEM topics without it fall back cleanly."""
+    rtem_topic = "/event/LoginEventStream"
+    ev_plain = DecodedEvent(
+        topic=rtem_topic,
+        replay_id=REPLAY_ID_1,
+        schema_id="schema1",
+        payload={"EventDate": EPOCH_MS, "UserId": "005000000000001"},
+    )
+    ev_failed = DecodedEvent(
+        topic=rtem_topic,
+        replay_id=REPLAY_ID_2,
+        schema_id="schema1",
+        payload={"EventDate": EPOCH_MS, "UserId": "005000000000001", "Status": "Failed"},
+    )
+    cfg = PubSubConfig(
+        replay_preset="LATEST",
+        topics=[rtem_topic],
+        level_field="LoggingLevel__c",
+    )
+    stop = asyncio.Event()
+    src = PubSubSource(
+        cfg,
+        FakePubSubClient({rtem_topic: [ev_plain, ev_failed]}, stop_after_first=stop),  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+    )
+    entries = await collect_n(src, FakeCheckpointStore(), stop, 2)
+    assert [e.structured_metadata["level"] for e in entries] == ["info", "warn"]
