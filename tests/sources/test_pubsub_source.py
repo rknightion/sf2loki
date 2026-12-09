@@ -1755,6 +1755,142 @@ async def test_kept_event_is_a_full_entry() -> None:
     assert entries[0].line != ""
 
 
+@pytest.mark.parametrize(
+    ("rules", "topic", "expected_rate"),
+    [
+        # Helm toYaml sorts map keys alphabetically, placing "*" before "/".
+        # Exact topic matches must still beat "*" regardless of map key order.
+        (
+            {"*": 0.1, "/event/LoginEventStream": 1.0},
+            "/event/LoginEventStream",
+            1.0,
+        ),
+        (
+            {"*": 0.1, "/event/LoginEventStream": 1.0},
+            "/event/Other__e",
+            0.1,
+        ),
+        # Specific wildcard glob beats catch-all "*" even when "*" comes first.
+        (
+            {"*": 0.1, "/event/*EventStream": 1.0},
+            "/event/LoginEventStream",
+            1.0,
+        ),
+        (
+            {"*": 0.1, "/event/*EventStream": 1.0},
+            "/event/Other__e",
+            0.1,
+        ),
+        # Exact match beats a wildcard with the same literal prefix, even when listed second.
+        (
+            {"/event/LoginEventStream*": 0.1, "/event/LoginEventStream": 1.0},
+            "/event/LoginEventStream",
+            1.0,
+        ),
+        # Three-tier specificity (Helm alphabetical order): exact > narrower glob > "*".
+        (
+            {"*": 0.1, "/event/*": 0.5, "/event/LoginEventStream": 1.0},
+            "/event/LoginEventStream",
+            1.0,
+        ),
+        (
+            {"*": 0.1, "/event/*": 0.5, "/event/LoginEventStream": 1.0},
+            "/event/ApiEventStream",
+            0.5,
+        ),
+        (
+            {"*": 0.1, "/event/*": 0.5, "/event/LoginEventStream": 1.0},
+            "/data/AccountChangeEvent",
+            0.1,
+        ),
+        # Three-tier specificity (reverse insertion order): exact > narrower glob > "*".
+        (
+            {"/event/LoginEventStream": 1.0, "/event/*": 0.5, "*": 0.1},
+            "/event/LoginEventStream",
+            1.0,
+        ),
+        (
+            {"/event/LoginEventStream": 1.0, "/event/*": 0.5, "*": 0.1},
+            "/event/ApiEventStream",
+            0.5,
+        ),
+        (
+            {"/event/LoginEventStream": 1.0, "/event/*": 0.5, "*": 0.1},
+            "/data/AccountChangeEvent",
+            0.1,
+        ),
+        # Character class [...] counts as a wildcard, not literal characters.
+        (
+            {"/event/[LA]*": 0.1, "/event/Login*": 1.0},
+            "/event/LoginEventStream",
+            1.0,
+        ),
+        # Equal specificity ties break by insertion order (first wins).
+        (
+            {"/event/A*": 0.25, "/event/*B": 0.75},
+            "/event/AB",
+            0.25,
+        ),
+        # Unmatched topics keep everything.
+        (
+            {"/event/ApiEventStream": 0.1},
+            "/event/LoginEventStream",
+            1.0,
+        ),
+    ],
+    ids=[
+        "helm-sorted-exact-beats-star",
+        "helm-sorted-star-catches-other",
+        "helm-sorted-eventstream-glob-beats-star",
+        "helm-sorted-star-catches-non-eventstream",
+        "exact-beats-prefix-wildcard",
+        "three-tier-helm-exact-wins",
+        "three-tier-helm-narrow-glob-wins",
+        "three-tier-helm-star-wins",
+        "three-tier-reverse-exact-wins",
+        "three-tier-reverse-narrow-glob-wins",
+        "three-tier-reverse-star-wins",
+        "literal-prefix-beats-char-class",
+        "tie-breaks-by-insertion-order",
+        "unmatched-defaults-to-1.0",
+    ],
+)
+def test_sample_rate_most_specific_glob_wins(
+    rules: dict[str, float], topic: str, expected_rate: float
+) -> None:
+    """Most specific matching glob wins regardless of map key order (survives Helm toYaml)."""
+    cfg = PubSubConfig(topics=[topic], replay_preset="LATEST", sample=rules)
+    src = make_source(cfg=cfg)
+    assert src._sample_rate(topic) == expected_rate
+
+
+@pytest.mark.asyncio
+async def test_sample_helm_sorted_keys_end_to_end() -> None:
+    """With Helm-sorted sample keys, specific topic rules keep events while '*' drops them."""
+    other_topic = "/event/Other__e"
+    rid = _dropped_replay_id(0.1)
+    stop = asyncio.Event()
+    client = FakePubSubClient(
+        {
+            TOPIC: [make_event(topic=TOPIC, replay_id=rid)],
+            other_topic: [make_event(topic=other_topic, replay_id=rid)],
+        }
+    )
+    cfg = PubSubConfig(
+        topics=[TOPIC, other_topic],
+        replay_preset="LATEST",
+        sample={"*": 0.1, TOPIC: 1.0},
+    )
+    src = PubSubSource(cfg, client, sm_fields=[], reconnect_backoff=0.01)
+    state = FakeCheckpointStore()
+
+    entries = await collect_n(src, state, stop, n=2)
+
+    by_topic = {e.checkpoint.key: e for e in entries}
+    assert by_topic[f"pubsub:{TOPIC}"].checkpoint_only is False
+    assert by_topic[f"pubsub:{other_topic}"].checkpoint_only is True
+
+
 @pytest.mark.asyncio
 async def test_drop_row_transform_commits_replay_id_via_checkpoint_only() -> None:
     """A drop_row transform match drops the event but still commits its replay id."""
