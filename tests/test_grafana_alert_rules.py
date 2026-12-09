@@ -67,3 +67,107 @@ def test_last_push_panel_uses_the_alerts_lookback() -> None:
     alert_expr = rule["spec"]["expressions"]["A"]["model"]["expr"]
     assert panel_expr.replace('job="$job"', 'job="sf2loki"') == alert_expr
     assert "max_over_time(" in panel_expr
+
+
+def _group_labels(expr: str, op: str) -> set[str]:
+    match = re.search(rf"\b{op}\s+by\s*\(([^)]+)\)", expr)
+    assert match is not None, f"expected '{op} by (...)' in: {expr}"
+    return {label.strip() for label in match.group(1).split(",")}
+
+
+def test_api_limit_low_preserves_labels_and_filters_zero_max() -> None:
+    rule = yaml.safe_load((_ALERTS / "sf2loki-api-limit-low.yaml").read_text())["spec"]
+    expr = rule["expressions"]["A"]["model"]["expr"]
+    grouped = _group_labels(expr, "min")
+    assert {"limit_name", "org", "instance"} <= grouped
+    assert re.search(r"sf2loki_salesforce_limit_max\{[^}]*\}\s*>\s*0", expr)
+    assert "limit_name=~" in expr
+    annotations_text = " ".join(rule["annotations"].values())
+    assert "$labels.limit_name" in annotations_text
+    assert "$labels.org" in annotations_text
+    assert "$labels.instance" in annotations_text
+
+
+@pytest.mark.parametrize(
+    ("rule_name", "op"),
+    [
+        ("sf2loki-no-recent-push", "max"),
+        ("sf2loki-loki-push-failing", "sum"),
+    ],
+)
+def test_push_alerts_group_by_instance_and_deployment(rule_name: str, op: str) -> None:
+    rule = yaml.safe_load((_ALERTS / f"{rule_name}.yaml").read_text())["spec"]
+    expr = rule["expressions"]["A"]["model"]["expr"]
+    grouped = _group_labels(expr, op)
+    assert {"job", "instance", "deployment_environment_name", "k8s_cluster_name"} <= grouped
+
+
+def test_leader_anomaly_groups_by_deployment_without_instance() -> None:
+    rule = yaml.safe_load((_ALERTS / "sf2loki-leader-anomaly.yaml").read_text())["spec"]
+    expr = rule["expressions"]["A"]["model"]["expr"]
+    grouped = _group_labels(expr, "sum")
+    assert {
+        "job",
+        "deployment_environment_name",
+        "k8s_cluster_name",
+        "service_namespace",
+    } <= grouped
+    # Grouping by instance would split an active-passive pair and false-alert on standby.
+    assert "instance" not in grouped
+
+
+@pytest.mark.parametrize(
+    ("rule_name", "metric", "required_labels"),
+    [
+        (
+            "sf2loki-soql-poll-errors",
+            "sf2loki_soql_poll_errors_total",
+            {"org", "source", "object", "instance"},
+        ),
+        (
+            "sf2loki-limits-poll-errors",
+            "sf2loki_salesforce_limits_poll_errors_total",
+            {"org", "instance"},
+        ),
+        (
+            "sf2loki-watermark-stalls",
+            "sf2loki_watermark_stalls_total",
+            {"org", "source", "object", "instance"},
+        ),
+    ],
+)
+def test_poller_and_watermark_stall_alerts_exist(
+    rule_name: str, metric: str, required_labels: set[str]
+) -> None:
+    path = _ALERTS / f"{rule_name}.yaml"
+    assert path.is_file(), f"missing alert rule {path.name}"
+    rule = yaml.safe_load(path.read_text())["spec"]
+    expr = rule["expressions"]["A"]["model"]["expr"]
+    assert metric in expr
+    grouped = _group_labels(expr, "sum")
+    assert required_labels <= grouped
+    description = rule["annotations"]["description"]
+    for label in required_labels:
+        assert f"$labels.{label}" in description
+
+
+@pytest.mark.parametrize("rule_name", ["sf2loki-ingest-lag-high", "sf2loki-ingest-lag-high-bulk"])
+def test_ingest_lag_alerts_preserve_org_and_deployment(rule_name: str) -> None:
+    rule = yaml.safe_load((_ALERTS / f"{rule_name}.yaml").read_text())["spec"]
+    expr = rule["expressions"]["A"]["model"]["expr"]
+    grouped = _group_labels(expr, "sum")
+    assert {"le", "source", "org", "deployment_environment_name", "k8s_cluster_name"} <= grouped
+
+
+def test_connector_health_dashboard_includes_poller_and_stall_panels() -> None:
+    dashboard = json.loads((_GRAFANA / "dashboards" / "sf2loki-connector-health.json").read_text())
+    elements = dashboard["spec"]["elements"]
+    exprs = [
+        query["spec"]["query"]["spec"]["expr"]
+        for element in elements.values()
+        for query in element["spec"]["data"]["spec"]["queries"]
+    ]
+    joined = "\n".join(exprs)
+    assert "sf2loki_soql_poll_errors_total" in joined
+    assert "sf2loki_watermark_stalls_total" in joined
+    assert "sf2loki_salesforce_limits_poll_errors_total" in joined
