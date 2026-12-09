@@ -343,11 +343,11 @@ config:
 #           default_num_requested: 100  # Flow-control batch size (1-100; Salesforce clamps at 100 and returns INVALID_ARGUMENT when over-asked).
 #           replay_preset: CUSTOM  # Replay position; falls back to LATEST when no stored replay_id.
 #           expired_replay_fallback: {}  # Fallback replay preset when Salesforce rejects a stored replay_id as expired or corrupt: topic glob -> EARLIEST | LATEST, most specific matching glob wins (exact matches beat wildcards, longer literal patterns beat '*'; safe under Helm toYaml key sorting). Unmatched topics default to EARLIEST (safe for RTEM streams, which do not consume DailyDeliveredPlatformEvents). Set LATEST for custom platform event or CDC topics (e.g. {"/data/*": LATEST, "/event/*__e": LATEST} or {"*": LATEST}) to skip past an aged-out cursor rather than replaying up to 72h of backlog. Ignored for managed_subscriptions (Salesforce uses errorRecoveryReplay).
-#           topics: [/event/LoginEventStream, /event/ApiAnomalyEvent]  # Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply.
+#           topics: []  # Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply.
 #           include: ["*"]  # Operator inclusion globs applied to discovered/explicit topics.
 #           exclude: []  # Operator exclusion globs applied to discovered/explicit topics.
 #           rediscovery_interval: 1h  # How often to re-run wildcard ("*") topic discovery while running, so channels enabled after startup are picked up without a restart. 0 disables (discovery then runs only at startup).
-#           sample: {/event/ApiEventStream: 0.25}  # Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints.
+#           sample: {}  # Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints.
 #           # Rules run on the decoded payload BEFORE field routing, label promotion,
 #           # and timestamp extraction — so redacting the timestamp column triggers the
 #           # timestamp-fallback path, and a ``drop_field`` of a label-promoted column
@@ -463,7 +463,7 @@ config:
 #           enabled: false  # Enable the ApexLog polling source.
 #           poll_interval: 1m  # How often to poll for new ApexLog rows.
 #           lookback: 1h  # Initial window to fetch on first run (no checkpoint).
-#           users: [integration@example.com]  # Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user.
+#           users: []  # Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user.
 #           max_body_bytes: 5242880  # Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped.
 #           download_max_age: 2h  # Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance.
 #           sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything.
@@ -509,11 +509,11 @@ config:
       default_num_requested: 100  # Flow-control batch size (1-100; Salesforce clamps at 100 and returns INVALID_ARGUMENT when over-asked).
       replay_preset: CUSTOM  # Replay position; falls back to LATEST when no stored replay_id.
       expired_replay_fallback: {}  # Fallback replay preset when Salesforce rejects a stored replay_id as expired or corrupt: topic glob -> EARLIEST | LATEST, most specific matching glob wins (exact matches beat wildcards, longer literal patterns beat '*'; safe under Helm toYaml key sorting). Unmatched topics default to EARLIEST (safe for RTEM streams, which do not consume DailyDeliveredPlatformEvents). Set LATEST for custom platform event or CDC topics (e.g. {"/data/*": LATEST, "/event/*__e": LATEST} or {"*": LATEST}) to skip past an aged-out cursor rather than replaying up to 72h of backlog. Ignored for managed_subscriptions (Salesforce uses errorRecoveryReplay).
-      topics: [/event/LoginEventStream, /event/ApiAnomalyEvent]  # Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply.
+      topics: []  # Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply.
       include: ["*"]  # Operator inclusion globs applied to discovered/explicit topics.
       exclude: []  # Operator exclusion globs applied to discovered/explicit topics.
       rediscovery_interval: 1h  # How often to re-run wildcard ("*") topic discovery while running, so channels enabled after startup are picked up without a restart. 0 disables (discovery then runs only at startup).
-      sample: {/event/ApiEventStream: 0.25}  # Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints.
+      sample: {}  # Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints.
       # Rules run on the decoded payload BEFORE field routing, label promotion,
       # and timestamp extraction — so redacting the timestamp column triggers
       # the timestamp-fallback path, and a ``drop_field`` of a label-promoted
@@ -630,7 +630,7 @@ config:
       enabled: false  # Enable the ApexLog polling source.
       poll_interval: 1m  # How often to poll for new ApexLog rows.
       lookback: 1h  # Initial window to fetch on first run (no checkpoint).
-      users: [integration@example.com]  # Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user.
+      users: []  # Salesforce usernames whose logs to ingest (matched via LogUser.Username). Empty = every ApexLog visible to the integration user.
       max_body_bytes: 5242880  # Skip the body download for logs whose LogLength exceeds this (the metadata line is still shipped, flagged body_skipped); the per-line cap (sink.loki.batch.max_line_bytes) truncates whatever is shipped.
       download_max_age: 2h  # Defer a failed body download until the next poll while the log is at most this old. Older logs ship metadata only and let the checkpoint advance.
       sample: 1.0  # Opt-in lossy volume control: keep fraction (0-1] of logs, deterministic by log Id hash (replay-stable). 1.0 keeps everything.
@@ -657,7 +657,7 @@ config:
     # http://alloy:3100/loki/api/v1/push (no auth).
     loki:  # Loki sink settings.
       url: ${GC_LOKI}  # Loki push API URL. (required)
-      tenant_id: ${GC_TENANT_ID}  # Loki tenant (X-Scope-OrgID); required for Grafana Cloud and multi-tenant Loki.
+      tenant_id: null  # Loki tenant (X-Scope-OrgID); required for Grafana Cloud and multi-tenant Loki.
       auth_token_file: /etc/sf2loki/secrets/loki-token  # File path to the Loki auth token.
       # auth_token: /etc/sf2loki/secrets/auth-token  # Loki auth token, inline (alternative to auth_token_file).
       encoding: protobuf  # Wire encoding for the push request.
@@ -687,8 +687,8 @@ config:
         max_file_bytes: 8388608  # Rotate at this byte limit.
         retention: 1w  # Prune older segments on capture.
         include_budget_drops: false  # Also capture entries discarded by the egress budget.
-      labels: {service_name: salesforce}  # Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged.
-      structured_metadata_fields: [replay_id, UserId, Username, SourceIp, SessionKey]  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
+      labels: {}  # Static stream labels merged onto every push. With `orgs`, only `job` and `service_name` may be set here; `org`, `environment` and `sf_org_id` belong to each org. Single-org overrides are unchanged.
+      structured_metadata_fields: []  # Exact, case-sensitive payload field names to copy to Loki structured metadata (not stream labels). For Pub/Sub, selecting replay_id copies the base64 replay cursor instead of any payload field of the same name.
     # Set bucket to enable. Use the s3 extra and configure Object Lock on the
     # bucket separately. Leave object_lock_mode at none to inherit a bucket
     # rule.
@@ -715,7 +715,7 @@ config:
       bucket: ""  # Bucket name (required when state.store is s3).
       key: sf2loki/state.json  # Object key holding the checkpoint document.
       region: null  # AWS region; omit to use the default-chain region.
-      endpoint_url: http://minio:9000  # Custom S3 endpoint for MinIO/R2/Ceph; omit for AWS S3.
+      endpoint_url: null  # Custom S3 endpoint for MinIO/R2/Ceph; omit for AWS S3.
     # The whole checkpoint document lives at one object; commits use GCS
     # generation preconditions (ifGenerationMatch) so two instances against the
     # same object fail fast instead of clobbering each other. Requires the
@@ -781,7 +781,7 @@ config:
     # no Prometheus scrape endpoint; sf2loki is OTLP-push-native.
     telemetry:  # OTLP metrics and optional stage traces.
       enabled: false  # Push all metrics via OTLP/HTTP.
-      endpoint: https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics  # Full OTLP/HTTP metrics URL. For Grafana Cloud this is the stack OTLP gateway, e.g. https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics; for a local Alloy otelcol.receiver.otlp, e.g. http://alloy:4318/v1/metrics.
+      endpoint: ""  # Full OTLP/HTTP metrics URL. For Grafana Cloud this is the stack OTLP gateway, e.g. https://otlp-gateway-<zone>.grafana.net/otlp/v1/metrics; for a local Alloy otelcol.receiver.otlp, e.g. http://alloy:4318/v1/metrics.
       traces_enabled: false  # Export stage traces via OTLP/HTTP; requires enabled.
       traces_endpoint: ""  # Full OTLP/HTTP traces URL. If blank, derive it by replacing the terminal /v1/metrics path with /v1/traces (no query on the metrics URL).
       trace_sample_ratio: 1.0  # Fraction of root stage traces to sample when enabled (0 to 1 inclusive).
