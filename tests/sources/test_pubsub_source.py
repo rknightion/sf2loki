@@ -2145,18 +2145,76 @@ async def test_expired_replay_fallback_unmatched_topic_keeps_earliest_default() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("topic", "expected_preset"),
+    ("rules", "topic", "expected_preset"),
     [
-        ("/event/LoginEventStream", "EARLIEST"),
-        ("/event/Order_Shipped__e", "LATEST"),
-        ("/data/AccountChangeEvent", "LATEST"),
+        # Helm toYaml sorts map keys alphabetically, placing "*" before "/".
+        # Exact topic matches must still beat "*" regardless of map key order.
+        (
+            {"*": "LATEST", "/event/LoginEventStream": "EARLIEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+        (
+            {"*": "LATEST", "/event/LoginEventStream": "EARLIEST"},
+            "/event/Custom__e",
+            "LATEST",
+        ),
+        # Specific wildcard glob beats catch-all "*" even when "*" comes first.
+        (
+            {"*": "LATEST", "/event/*EventStream": "EARLIEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+        (
+            {"*": "LATEST", "/event/*EventStream": "EARLIEST"},
+            "/event/Custom__e",
+            "LATEST",
+        ),
+        # Exact match beats a wildcard with the same literal prefix, even when listed second.
+        (
+            {"/event/LoginEventStream*": "LATEST", "/event/LoginEventStream": "EARLIEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+        # Multi-tier specificity: exact > narrower wildcard > catch-all "*".
+        (
+            {"*": "LATEST", "/event/*": "EARLIEST", "/event/Order_Shipped__e": "LATEST"},
+            "/event/Order_Shipped__e",
+            "LATEST",
+        ),
+        (
+            {"*": "LATEST", "/event/*": "EARLIEST", "/event/Order_Shipped__e": "LATEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+        (
+            {"*": "LATEST", "/event/*": "EARLIEST", "/event/Order_Shipped__e": "LATEST"},
+            "/data/AccountChangeEvent",
+            "LATEST",
+        ),
+        # Character class [...] counts as a wildcard, not literal characters.
+        (
+            {"/event/[LA]*": "LATEST", "/event/Login*": "EARLIEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
     ],
-    ids=["specific-rtem-earliest-wins", "catchall-custom-pe-latest", "catchall-cdc-latest"],
+    ids=[
+        "helm-sorted-exact-rtem-beats-star",
+        "helm-sorted-star-catches-custom-pe",
+        "helm-sorted-eventstream-glob-beats-star",
+        "helm-sorted-star-catches-non-eventstream",
+        "exact-beats-prefix-wildcard",
+        "three-tier-exact-wins",
+        "three-tier-narrow-glob-wins",
+        "three-tier-star-wins",
+        "literal-prefix-beats-char-class",
+    ],
 )
-async def test_expired_replay_fallback_first_matching_glob_wins(
-    topic: str, expected_preset: str
+async def test_expired_replay_fallback_most_specific_glob_wins(
+    rules: dict[str, str], topic: str, expected_preset: str
 ) -> None:
-    """Glob rules are evaluated in insertion order and the first matching glob wins."""
+    """Most specific matching glob wins regardless of map key order (survives Helm toYaml)."""
     stored_b64 = base64.b64encode(STORED_REPLAY_ID).decode("ascii")
     state = FakeCheckpointStore({f"pubsub:{topic}": stored_b64})
     stop = asyncio.Event()
@@ -2170,13 +2228,7 @@ async def test_expired_replay_fallback_first_matching_glob_wins(
         ]
     )
     src = PubSubSource(
-        make_cfg(
-            topics=[topic],
-            expired_replay_fallback={
-                "/event/Login*": "EARLIEST",
-                "*": "LATEST",
-            },
-        ),
+        make_cfg(topics=[topic], expired_replay_fallback=rules),
         client,  # type: ignore[arg-type]
         sm_fields=[],
         reconnect_backoff=0.01,

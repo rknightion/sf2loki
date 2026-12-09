@@ -51,7 +51,7 @@ explicitly configured topics.
 | `topics` | `[]` | Explicit topics, or `["*"]` for [wildcard discovery](#wildcard-discovery). |
 | `include` / `exclude` | `["*"]` / `[]` | Operator glob filters applied to discovered/explicit topics. |
 | `replay_preset` | `CUSTOM` | `LATEST` \| `EARLIEST` \| `CUSTOM`; falls back to `LATEST` when no stored `replay_id` exists. |
-| `expired_replay_fallback` | `{}` | Topic glob -> `EARLIEST` \| `LATEST` (first matching glob wins, unmatched defaults to `EARLIEST`) when Salesforce rejects a stored `replay_id` as expired or corrupt. See [Expired replay id fallback](#expired-replay-id-fallback). |
+| `expired_replay_fallback` | `{}` | Topic glob -> `EARLIEST` \| `LATEST` (most specific matching glob wins, unmatched defaults to `EARLIEST`) when Salesforce rejects a stored `replay_id` as expired or corrupt. See [Expired replay id fallback](#expired-replay-id-fallback). |
 | `rediscovery_interval` | `1h` | How often wildcard discovery re-runs while the process is up; `0` discovers only at startup. |
 | `default_num_requested` | `100` | Flow-control credit batch size (1–100). |
 | `bridge_max_bytes` | `134217728` (128 MiB) | Byte budget for the internal topic→pipeline bridge queue; `0` disables. |
@@ -75,9 +75,12 @@ deduplication collapses re-delivered events. For custom platform events and Chan
 topics subject to a tight rolling 24-hour delivery allocation, falling back to `EARLIEST` after a
 long outage requests up to 72 hours of backlog at once and can immediately re-exhaust the quota.
 
-Configure `expired_replay_fallback` as a topic-glob map (`fnmatch` case-sensitive, first matching
-glob wins, unmatched topics stay on `EARLIEST`) to opt quota-constrained topics into `LATEST`. Put
-more specific globs before broader ones, and quote YAML keys starting with `*` so YAML does not
+Configure `expired_replay_fallback` as a topic-glob map (`fnmatch` case-sensitive, unmatched topics
+stay on `EARLIEST`) to opt quota-constrained topics into `LATEST`. Precedence is by specificity
+rather than key order: exact topic matches beat wildcards, and among wildcards more literal
+characters beat broader globs such as `*` (with pattern length, then map order, breaking ties).
+That keeps specific rules intact even when Helm renders `values.yaml` via `toYaml` and sorts map
+keys alphabetically (putting `*` before `/`). Quote YAML keys starting with `*` so YAML does not
 parse `*` as an alias:
 
 ```yaml

@@ -100,6 +100,42 @@ _DELIVERY_LIMIT_ERROR_CODE = "sfdc.platform.eventbus.grpc.subscription.limit.exc
 _BRIDGE_ENTRY_OVERHEAD = 64
 
 
+def _glob_specificity(pattern: str) -> tuple[bool, int, int]:
+    """Rank matching fnmatch globs by specificity, independent of dict key order.
+
+    Returns ``(is_exact, literal_chars, pattern_len)``: exact topic strings
+    beat any wildcard, and among wildcards more literal characters beat fewer
+    (with pattern length, then map order via ``max``, breaking ties). Keeps
+    specific rules ahead of ``"*"`` even after Helm's ``toYaml`` sorts keys.
+    """
+    literals = 0
+    has_wildcard = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch in ("*", "?"):
+            has_wildcard = True
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "!":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            close = pattern.find("]", j)
+            if close == -1:
+                literals += 1
+                i += 1
+            else:
+                has_wildcard = True
+                i = close + 1
+        else:
+            literals += 1
+            i += 1
+    return (not has_wildcard, literals, n)
+
+
 def filter_topics(cfg: PubSubConfig, topics: Sequence[str]) -> list[str]:
     """De-dupe topics and apply include/exclude globs in order; omit the wildcard marker."""
     seen: set[str] = set()
@@ -1133,11 +1169,16 @@ class PubSubSource:
         return 1.0
 
     def _expired_replay_fallback(self, topic: str) -> Literal["EARLIEST", "LATEST"]:
-        """Fallback preset for an expired/corrupt replay_id: first matching glob, else EARLIEST."""
-        for pattern, preset in self._cfg.expired_replay_fallback.items():
-            if fnmatch.fnmatchcase(topic, pattern):
-                return preset
-        return "EARLIEST"
+        """Fallback preset for an expired replay_id: most specific glob wins, else EARLIEST."""
+        matches = [
+            (pattern, preset)
+            for pattern, preset in self._cfg.expired_replay_fallback.items()
+            if fnmatch.fnmatchcase(topic, pattern)
+        ]
+        if not matches:
+            return "EARLIEST"
+        _, preset = max(matches, key=lambda item: _glob_specificity(item[0]))
+        return preset
 
     def _shape_event(self, topic: str, ev: DecodedEvent) -> LogEntry:
         """Apply transforms then sampling, returning a full or checkpoint-only entry.

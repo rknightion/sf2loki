@@ -429,12 +429,14 @@ class PubSubConfig(StrictModel):
         default_factory=dict,
         description=(
             "Fallback replay preset when Salesforce rejects a stored replay_id as expired "
-            "or corrupt: topic glob -> EARLIEST | LATEST, first matching glob wins. "
-            "Unmatched topics default to EARLIEST (safe for RTEM streams, which do not "
-            "consume DailyDeliveredPlatformEvents). Set LATEST for custom platform event "
-            'or CDC topics (e.g. {"/data/*": LATEST, "/event/*__e": LATEST} or {"*": LATEST}) '
-            "to skip past an aged-out cursor rather than replaying up to 72h of backlog. "
-            "Ignored for managed_subscriptions (Salesforce uses errorRecoveryReplay)."
+            "or corrupt: topic glob -> EARLIEST | LATEST, most specific matching glob wins "
+            "(exact matches beat wildcards, longer literal patterns beat '*'; safe under "
+            "Helm toYaml key sorting). Unmatched topics default to EARLIEST (safe for RTEM "
+            "streams, which do not consume DailyDeliveredPlatformEvents). Set LATEST for "
+            'custom platform event or CDC topics (e.g. {"/data/*": LATEST, "/event/*__e": '
+            'LATEST} or {"*": LATEST}) to skip past an aged-out cursor rather than replaying '
+            "up to 72h of backlog. Ignored for managed_subscriptions (Salesforce uses "
+            "errorRecoveryReplay)."
         ),
     )
     topics: list[str] = Field(
