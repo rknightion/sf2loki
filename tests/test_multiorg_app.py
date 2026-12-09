@@ -199,6 +199,8 @@ async def test_app_pushes_labels_for_configured_topology(
         if request.url.path == "/services/oauth2/userinfo":
             assert request.url.host == "sandbox.example.invalid"
             return httpx.Response(200, json={"organization_id": "test-sandbox-id"})
+        if request.url.path.endswith("/limits"):
+            return httpx.Response(200, json={})
         assert request.url.host == "loki.example.invalid"
         assert request.url.path == "/loki/api/v1/push"
         streams.extend(stream["stream"] for stream in json.loads(request.content)["streams"])

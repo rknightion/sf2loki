@@ -47,6 +47,9 @@ updated files replaces existing rules rather than installing duplicate evaluatio
 | `sf2loki-soql-poll-errors` | warning | SOQL poll errors in 15m per `(instance, org, source, object)` (`sf2loki_soql_poll_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-limits-poll-errors` | warning | Salesforce `/limits` poll errors in 15m per `(instance, org)` (`sf2loki_salesforce_limits_poll_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-watermark-stalls` | warning | Polling watermark stalled in 15m per `(instance, org, source, object)` (`sf2loki_watermark_stalls_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-pubsub-topic-stale` | warning | No Pub/Sub event or keepalive on `(org, source, topic)` for over 10m, sustained 10m (`sf2loki_source_last_healthy_timestamp_seconds`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-pubsub-stream-down` | critical | Pub/Sub stream down (`sf2loki_pubsub_stream_up < 1`) per `(org, topic)` for 10m | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-pubsub-delivery-limit` | critical | Salesforce rejected Pub/Sub delivery with `delivery_limit_exceeded` in 1h while the stream stays down (`sf2loki_pubsub_stream_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
 
 `sf2loki-login-failure-spike` and `sf2loki-apex-callout-error-rate` query
 Loki directly; the other connector-health alerts read the metrics
@@ -70,15 +73,16 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
 !!! warning "Counter and histogram alerts need suffixed names + `add_metric_suffixes`"
     Both ingest-lag alerts (`sf2loki-ingest-lag-high`, `sf2loki-ingest-lag-high-bulk`),
     `sf2loki-loki-push-failing`, `sf2loki-managed-cursor-held`, `sf2loki-soql-poll-errors`,
-    `sf2loki-limits-poll-errors`, and `sf2loki-watermark-stalls` query the
-    OpenTelemetry-to-Prometheus **suffixed** metric names (`sf2loki_loki_push_total`,
+    `sf2loki-limits-poll-errors`, `sf2loki-watermark-stalls`, and `sf2loki-pubsub-delivery-limit`
+    query the OpenTelemetry-to-Prometheus **suffixed** metric names (`sf2loki_loki_push_total`,
     `sf2loki_ingest_lag_seconds_bucket`, `sf2loki_pubsub_managed_held_total`,
     `sf2loki_soql_poll_errors_total`, `sf2loki_salesforce_limits_poll_errors_total`,
-    `sf2loki_watermark_stalls_total`).
+    `sf2loki_watermark_stalls_total`, `sf2loki_pubsub_stream_errors_total`).
     If you route metrics through your own Collector or Grafana Alloy instead of
     Grafana Cloud's OTLP endpoint, `add_metric_suffixes` must stay enabled or
     those queries have no matching series and remain quiet. Gauge-based alerts
-    (`sf2loki-api-limit-low`, `sf2loki-no-recent-push`, `sf2loki-leader-anomaly`)
+    (`sf2loki-api-limit-low`, `sf2loki-no-recent-push`, `sf2loki-leader-anomaly`,
+    `sf2loki-pubsub-topic-stale`, `sf2loki-pubsub-stream-down`)
     query bare gauge names in both cases. See
     [Metric-name suffixes](metrics.md#metric-name-suffixes).
 
@@ -100,6 +104,15 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
   `sf2loki-no-recent-push` restricts evaluation to active leaders
   (`last_over_time(sf2loki_leader[30m]) == 1`) so a demoted HA standby whose push
   gauge stays static after failover does not false-alert.
+- **Pub/Sub topic health (`sf2loki-pubsub-topic-stale`, `sf2loki-pubsub-stream-down`, and
+  `sf2loki-pubsub-delivery-limit`)**: these rules group by deployment labels plus `org` and
+  `topic` (and `source` on `sf2loki-pubsub-topic-stale`) and intentionally omit `instance`.
+  Because OpenTelemetry synchronous gauges keep exporting their last written value on a demoted HA
+  standby, taking `max by (...)` across replicas lets the active leader's healthy stream override
+  a standby's frozen `0` or old timestamp after failover. Both `sf2loki-pubsub-topic-stale` and
+  `sf2loki-pubsub-stream-down` use `for: 10m`, clearing Salesforce's 270s keepalive interval
+  during startup and routine session refreshes while still firing on topics that fail from startup
+  (both gauges initialize to `0` at task start).
 - **Operational limits filter (`sf2loki-api-limit-low`)**: Salesforce `/limits` returns
   40 to 60 quotas, many of which are unused or have `Max == 0`. The rule filters
   `sf2loki_salesforce_limit_max > 0` and scopes `limit_name` to operational quotas
@@ -167,3 +180,8 @@ it with `sf2loki state`. For active-passive deployments, `sf2loki_leader`
 (see [Metrics](metrics.md)) shows which instance currently holds the lease —
 check [High availability](../deployment/high-availability.md) if pushes stop
 after a failover.
+
+For `sf2loki-pubsub-delivery-limit`, `sf2loki-pubsub-topic-stale`, or `sf2loki-pubsub-stream-down`,
+check `sf2loki_pubsub_stream_errors_total` by `reason` and see
+[Pub/Sub delivery limit exceeded](../troubleshooting.md#pubsub-stops-delivering-with-resource_exhausted-delivery-limit-exceeded)
+for headroom checks and mitigations.

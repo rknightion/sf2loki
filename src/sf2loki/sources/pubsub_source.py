@@ -12,6 +12,7 @@ import asyncio
 import base64
 import fnmatch
 import random
+import time
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -35,6 +36,7 @@ from sf2loki.salesforce.pubsub_client import (
     DecodedEvent,
     KeepaliveEvent,
     PubSubClient,
+    StreamStalledError,
     UndecodableEvent,
     preset_for,
 )
@@ -75,6 +77,19 @@ _MANAGED_CONFIG_ERRORS = frozenset(
 # up to the cap, which stays far inside the replay retention window.
 _HOLD_RECONNECT_DELAY = 60.0
 _HOLD_RECONNECT_MAX = 1800.0
+
+# Backoff for Salesforce org event delivery-limit exhaustion (gRPC
+# RESOURCE_EXHAUSTED with trailer
+# sfdc.platform.eventbus.grpc.subscription.limit.exceeded). The org's
+# DailyDeliveredPlatformEvents quota is a rolling 24h window, so retrying every
+# 30s wastes Subscribe RPCs for hours; 5m..15m (up to 22.5m with jitter) cuts
+# retry churn >25x while staying under half a 1h alert window and recovering
+# promptly once quota returns (#692).
+_DELIVERY_LIMIT_BACKOFF = 300.0
+_DELIVERY_LIMIT_MAX_BACKOFF = 900.0
+
+# Salesforce error-info trailer identifying org event delivery-limit exhaustion.
+_DELIVERY_LIMIT_ERROR_CODE = "sfdc.platform.eventbus.grpc.subscription.limit.exceeded"
 
 # Approximate per-entry overhead (dict/label/checkpoint scaffolding) added to
 # the raw line length when byte-charging the internal bridge queue (#56).
@@ -248,6 +263,12 @@ class PubSubSource:
         *max_backoff*).
     max_backoff:
         Upper bound for reconnect backoff (seconds).
+    delivery_limit_backoff:
+        Initial backoff in seconds when Salesforce rejects Subscribe with
+        delivery-limit exhaustion (doubles up to *delivery_limit_max_backoff*
+        and resets once a connection receives an event or keepalive).
+    delivery_limit_max_backoff:
+        Upper bound for *delivery_limit_backoff* (seconds).
     managed_commits:
         Shared with the pipeline; required when ``cfg.managed_subscriptions`` is
         set. Those topics read through ManagedSubscribe and commit their
@@ -284,6 +305,8 @@ class PubSubSource:
         bridge_max_bytes: int = 0,
         reconnect_backoff: float = 1.0,
         max_backoff: float = 30.0,
+        delivery_limit_backoff: float = _DELIVERY_LIMIT_BACKOFF,
+        delivery_limit_max_backoff: float = _DELIVERY_LIMIT_MAX_BACKOFF,
         metrics: Metrics | None = None,
         topic_discoverer: _StreamDiscovererLike | None = None,
         owned_categories: frozenset[str] = frozenset(),
@@ -309,6 +332,8 @@ class PubSubSource:
         self._bridge_max_bytes = bridge_max_bytes
         self._reconnect_backoff = reconnect_backoff
         self._max_backoff = max_backoff
+        self._delivery_limit_backoff = delivery_limit_backoff
+        self._delivery_limit_max_backoff = max(delivery_limit_max_backoff, delivery_limit_backoff)
         self._metrics = metrics if metrics is not None else Metrics()
         self._topic_discoverer = topic_discoverer
         self._owned_categories = owned_categories
@@ -598,8 +623,15 @@ class PubSubSource:
         with an ERROR log and the ``checkpoint_load_errors`` metric.
         """
         backoff = self._reconnect_backoff
+        limit_backoff = self._delivery_limit_backoff
         attempt = 0
         stream_up = self._metrics.pubsub_stream_up.labels(topic=topic)
+        last_healthy_ts = self._metrics.source_last_healthy_ts.labels(source=self.name, topic=topic)
+        # Emit both gauges on task start so a topic failing from startup (before
+        # any event or keepalive arrives) still exports series for alerts rather
+        # than staying absent in OTel's synchronous gauge state (#692).
+        stream_up.set(0)
+        last_healthy_ts.set(0)
         replay_id = b""
         preset: int = preset_for("LATEST")
         position_loaded = False
@@ -669,6 +701,7 @@ class PubSubSource:
                     )
                     async with aclosing(_receive_until_stop(stream, stop)) as events:
                         async for ev in events:
+                            last_healthy_ts.set(time.time())
                             if not received:
                                 received = True
                                 # Connection proved healthy: reset the backoff so
@@ -676,6 +709,7 @@ class PubSubSource:
                                 # session-expiry churn every few minutes) don't
                                 # ratchet every topic to max_backoff permanently.
                                 backoff = self._reconnect_backoff
+                                limit_backoff = self._delivery_limit_backoff
                                 stream_up.set(1)
                             if isinstance(ev, KeepaliveEvent):
                                 if ev.latest_replay_id == replay_id:
@@ -698,6 +732,7 @@ class PubSubSource:
                     if stop.is_set():
                         return
                     backoff = self._reconnect_backoff  # reset on clean close
+                    limit_backoff = self._delivery_limit_backoff
                     # Brief pause before reconnecting.
                     if await self._sleep_or_stop(stop, backoff):
                         return
@@ -706,6 +741,14 @@ class PubSubSource:
                     stream_up.set(0)
                     if stop.is_set():
                         return
+                    if self._is_delivery_limit_exceeded(exc):
+                        next_backoff = await self._handle_delivery_limit(
+                            topic, exc, limit_backoff, stop
+                        )
+                        if next_backoff is None:
+                            return
+                        limit_backoff = next_backoff
+                        continue
                     if self._is_invalid_argument(exc) and preset == preset_for("CUSTOM"):
                         # narrowed by _is_invalid_argument's isinstance check
                         assert isinstance(exc, grpc.aio.AioRpcError)
@@ -718,6 +761,9 @@ class PubSubSource:
                             # change). Re-draining from EARLIEST here would be
                             # a large, silent, misattributed re-ingest.
                             # Retry normally, keeping the replay position.
+                            self._metrics.pubsub_stream_errors.labels(
+                                topic=topic, reason="invalid_argument"
+                            ).inc()
                             log.error(
                                 "pubsub subscribe rejected with INVALID_ARGUMENT while "
                                 "resuming, but the error trailer does not confirm replay-id "
@@ -738,6 +784,9 @@ class PubSubSource:
                             # and restart from EARLIEST: bounded (≤72h)
                             # duplicates that Loki's byte-identical dedup
                             # collapses. Never LATEST — that guarantees loss.
+                            self._metrics.pubsub_stream_errors.labels(
+                                topic=topic, reason="invalid_replay_id"
+                            ).inc()
                             log.error(
                                 "pubsub replay id rejected (expired or corrupt); falling back "
                                 "to EARLIEST — possible data gap if the id aged out of "
@@ -755,6 +804,9 @@ class PubSubSource:
                         # Keep retrying with backoff, but loudly: a
                         # permanently-red ERROR loop beats a crash and
                         # beats silent WARN-level retries.
+                        self._metrics.pubsub_stream_errors.labels(
+                            topic=topic, reason="invalid_argument"
+                        ).inc()
                         log.error(
                             "pubsub subscribe rejected with INVALID_ARGUMENT while not "
                             "resuming from a replay id — likely a configuration error; "
@@ -764,6 +816,9 @@ class PubSubSource:
                             backoff=backoff,
                         )
                     else:
+                        self._metrics.pubsub_stream_errors.labels(
+                            topic=topic, reason=self._generic_error_reason(exc)
+                        ).inc()
                         log.warning(
                             "pubsub stream error", topic=topic, error=repr(exc), backoff=backoff
                         )
@@ -791,9 +846,13 @@ class PubSubSource:
         assert self._managed_commits is not None  # enforced in __init__
         topic = sub.topic
         backoff = self._reconnect_backoff
+        limit_backoff = self._delivery_limit_backoff
         hold_delay = self._hold_reconnect_delay
         attempt = 0
         stream_up = self._metrics.pubsub_stream_up.labels(topic=topic)
+        last_healthy_ts = self._metrics.source_last_healthy_ts.labels(source=self.name, topic=topic)
+        stream_up.set(0)
+        last_healthy_ts.set(0)
         log.info("pubsub managed subscribing", topic=topic, subscription=sub.name)
         try:
             while not stop.is_set():
@@ -817,9 +876,11 @@ class PubSubSource:
                         )
                         async with aclosing(_receive_until_stop(stream, stop, held_end)) as events:
                             async for ev in events:
+                                last_healthy_ts.set(time.time())
                                 if not received:
                                     received = True
                                     backoff = self._reconnect_backoff
+                                    limit_backoff = self._delivery_limit_backoff
                                     stream_up.set(1)
                                 if isinstance(ev, KeepaliveEvent):
                                     if ev.latest_replay_id == position:
@@ -873,6 +934,7 @@ class PubSubSource:
                             next_hold_wait=hold_delay,
                         )
                     backoff = self._reconnect_backoff  # reset on clean close
+                    limit_backoff = self._delivery_limit_backoff
                     if await self._sleep_or_stop(stop, backoff):
                         return
                 # A stream failure reconnects this topic without taking down siblings.
@@ -880,8 +942,19 @@ class PubSubSource:
                     stream_up.set(0)
                     if stop.is_set():
                         return
+                    if self._is_delivery_limit_exceeded(exc):
+                        next_backoff = await self._handle_delivery_limit(
+                            topic, exc, limit_backoff, stop, subscription=sub.name
+                        )
+                        if next_backoff is None:
+                            return
+                        limit_backoff = next_backoff
+                        continue
                     code = exc.code() if isinstance(exc, grpc.aio.AioRpcError) else None
                     if code in _MANAGED_CONFIG_ERRORS:
+                        self._metrics.pubsub_stream_errors.labels(
+                            topic=topic, reason="managed_config_error"
+                        ).inc()
                         log.error(
                             "pubsub managed subscription rejected; check that it exists, is "
                             "in state RUN and is readable by the integration user "
@@ -892,6 +965,9 @@ class PubSubSource:
                             backoff=backoff,
                         )
                     else:
+                        self._metrics.pubsub_stream_errors.labels(
+                            topic=topic, reason=self._generic_error_reason(exc)
+                        ).inc()
                         log.warning(
                             "pubsub stream error", topic=topic, error=repr(exc), backoff=backoff
                         )
@@ -924,6 +1000,74 @@ class PubSubSource:
             return True
         except TimeoutError:
             return False
+
+    async def _handle_delivery_limit(
+        self,
+        topic: str,
+        exc: BaseException,
+        limit_backoff: float,
+        stop: asyncio.Event,
+        *,
+        subscription: str | None = None,
+    ) -> float | None:
+        """Record a delivery-limit error and sleep with delivery-limit backoff.
+
+        Returns the next backoff duration, or ``None`` if *stop* fired meanwhile.
+        """
+        self._metrics.pubsub_stream_errors.labels(
+            topic=topic, reason="delivery_limit_exceeded"
+        ).inc()
+        fields: dict[str, object] = {
+            "topic": topic,
+            "reason": "delivery_limit_exceeded",
+            "error": repr(exc),
+            "backoff": limit_backoff,
+        }
+        if subscription is not None:
+            fields["subscription"] = subscription
+        log.error(
+            "pubsub event delivery limit exceeded "
+            "(DailyDeliveredPlatformEvents / MonthlyPlatformEventsUsageEntitlement); "
+            "backing off before retrying",
+            **fields,
+        )
+        if await self._sleep_or_stop(stop, limit_backoff):
+            return None
+        return min(limit_backoff * 2, self._delivery_limit_max_backoff)
+
+    @staticmethod
+    def _is_delivery_limit_exceeded(exc: BaseException) -> bool:
+        """True when *exc* is Salesforce's org event delivery-limit rejection.
+
+        Requires gRPC ``RESOURCE_EXHAUSTED`` with Salesforce's
+        ``sfdc.platform.eventbus.grpc.subscription.limit.exceeded`` trailer
+        code, so unrelated ``RESOURCE_EXHAUSTED`` errors (for example gRPC
+        message-size caps) are not misclassified as delivery-limit exhaustion.
+        """
+        if not (
+            isinstance(exc, grpc.aio.AioRpcError)
+            and exc.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+        ):
+            return False
+        trailer = exc.trailing_metadata()
+        if not trailer:
+            return False
+        for _key, value in trailer:
+            text = value if isinstance(value, str) else value.decode("utf-8", "replace")
+            if _DELIVERY_LIMIT_ERROR_CODE in text.lower():
+                return True
+        return False
+
+    @staticmethod
+    def _generic_error_reason(exc: BaseException) -> str:
+        """Bounded metric reason label for stream errors without a specialised branch."""
+        if isinstance(exc, StreamStalledError):
+            return "stream_stalled"
+        if isinstance(exc, grpc.aio.AioRpcError):
+            if exc.code() == grpc.StatusCode.UNAUTHENTICATED:
+                return "unauthenticated"
+            return "grpc_error"
+        return "stream_error"
 
     @staticmethod
     def _is_invalid_argument(exc: BaseException) -> bool:

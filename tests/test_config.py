@@ -10,6 +10,7 @@ from pydantic import SecretStr, ValidationError
 
 from sf2loki import config as cfg_mod
 from sf2loki.config import (
+    Config,
     ConfigError,
     EventLogFileConfig,
     EventLogFileTypeConfig,
@@ -1159,3 +1160,106 @@ def test_pubsub_managed_subscription_accepts_full_sampling_rate() -> None:
 
     cfg = PubSubConfig(**_managed(sample={"/event/*": 1.0}))  # type: ignore[arg-type]
     assert cfg.sample == {"/event/*": 1.0}
+
+
+# ---------------------------------------------------------------------------
+# salesforce.limits.enabled conditional default when Pub/Sub is configured (#692)
+# ---------------------------------------------------------------------------
+
+
+def _limits_sf(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "client_id": "cid",
+        "username": "svc@example.com",
+        "private_key": "PK",
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize(
+    ("pubsub", "limits", "expected"),
+    [
+        ({"enabled": True, "topics": ["/event/LoginEventStream"]}, None, True),
+        ({"enabled": True, "topics": ["*"]}, None, True),
+        ({"enabled": True, "topics": ["/event/LoginEventStream"]}, {"poll_interval": "10m"}, True),
+        ({"enabled": True, "topics": ["/event/LoginEventStream"]}, {"enabled": False}, False),
+        ({"enabled": True, "topics": []}, None, False),
+        ({"enabled": False, "topics": ["/event/LoginEventStream"]}, None, False),
+        ({"enabled": False, "topics": []}, {"enabled": True}, True),
+    ],
+    ids=[
+        "pubsub-explicit-topic-defaults-true",
+        "pubsub-wildcard-topic-defaults-true",
+        "pubsub-with-limits-interval-only-defaults-true",
+        "pubsub-explicit-false-overrides-default",
+        "pubsub-empty-topics-defaults-false",
+        "pubsub-disabled-with-topics-defaults-false",
+        "pubsub-disabled-explicit-true-honoured",
+    ],
+)
+def test_salesforce_limits_enabled_default_single_org(
+    pubsub: dict[str, object], limits: dict[str, object] | None, expected: bool
+) -> None:
+    sf = _limits_sf(**({"limits": limits} if limits is not None else {}))
+    cfg = Config(
+        salesforce=sf,  # type: ignore[arg-type]
+        sources={"pubsub": pubsub},  # type: ignore[arg-type]
+        sink={"loki": {"url": "http://loki:3100/loki/api/v1/push"}},  # type: ignore[arg-type]
+    )
+    assert cfg.salesforce is not None
+    assert cfg.salesforce.limits.enabled is expected
+
+
+def test_salesforce_limits_enabled_env_false_overrides_pubsub_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SF2LOKI_SALESFORCE__LIMITS__ENABLED", "false")
+    cfg = Config(
+        salesforce=_limits_sf(),  # type: ignore[arg-type]
+        sources={"pubsub": {"enabled": True, "topics": ["/event/LoginEventStream"]}},  # type: ignore[arg-type]
+        sink={"loki": {"url": "http://loki:3100/loki/api/v1/push"}},  # type: ignore[arg-type]
+    )
+    assert cfg.salesforce is not None
+    assert cfg.salesforce.limits.enabled is False
+
+
+def test_salesforce_limits_enabled_default_per_org_in_multi_org() -> None:
+    cfg = Config(
+        orgs=[
+            {
+                "name": "pubsub-default",
+                "salesforce": _limits_sf(),
+                "sources": {"pubsub": {"enabled": True, "topics": ["/event/LoginEventStream"]}},
+            },
+            {
+                "name": "pubsub-wildcard",
+                "salesforce": _limits_sf(),
+                "sources": {"pubsub": {"enabled": True, "topics": ["*"]}},
+            },
+            {
+                "name": "pubsub-opt-out",
+                "salesforce": _limits_sf(limits={"enabled": False}),
+                "sources": {"pubsub": {"enabled": True, "topics": ["/event/LoginEventStream"]}},
+            },
+            {
+                "name": "pubsub-disabled",
+                "salesforce": _limits_sf(),
+                "sources": {"pubsub": {"enabled": False, "topics": ["/event/LoginEventStream"]}},
+            },
+            {
+                "name": "pubsub-empty",
+                "salesforce": _limits_sf(),
+                "sources": {"pubsub": {"enabled": True, "topics": []}},
+            },
+        ],  # type: ignore[arg-type]
+        sink={"loki": {"url": "http://loki:3100/loki/api/v1/push"}},  # type: ignore[arg-type]
+    )
+    resolved = {org.name: org.salesforce.limits.enabled for org in cfg.resolved_orgs()}
+    assert resolved == {
+        "pubsub-default": True,
+        "pubsub-wildcard": True,
+        "pubsub-opt-out": False,
+        "pubsub-disabled": False,
+        "pubsub-empty": False,
+    }

@@ -1,0 +1,53 @@
+# Managed by sf2loki. Apply the whole pack with:
+#   gcx resources push -p deploy/grafana/rules/
+# gcx reads ONE resource per file, so each rule is its own file.
+# Datasource UIDs (grafanacloud-logs / grafanacloud-prom) are the Grafana Cloud
+# defaults; on self-hosted Grafana, replace them with your Loki/Prometheus UIDs.
+apiVersion: rules.alerting.grafana.app/v0alpha1
+kind: AlertRule
+metadata:
+  name: sf2loki-pubsub-stream-down
+  annotations:
+    grafana.app/folder: sf2loki
+spec:
+  title: sf2loki Pub/Sub stream down
+  trigger:
+    interval: 60s
+  for: 10m
+  noDataState: Ok
+  execErrState: Error
+  labels:
+    severity: critical
+    service: sf2loki
+  annotations:
+    summary: Pub/Sub topic stream down for 10m
+    description: Pub/Sub subscribe stream for {{ $labels.topic }}{{ if $labels.org }} (org={{ $labels.org }}){{ end }} has been down (sf2loki_pubsub_stream_up == 0) for over 10m. Check sf2loki_pubsub_stream_errors_total and connector logs.
+  expressions:
+    A:
+      datasourceUID: grafanacloud-prom
+      relativeTimeRange:
+        from: 5m
+        to: 0s
+      model:
+        refId: A
+        expr: max by (job, org, topic, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (last_over_time(sf2loki_pubsub_stream_up{job="sf2loki"}[5m]))
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: grafanacloud-prom
+    C:
+      source: true
+      datasourceUID: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: lt
+            params:
+            - 1

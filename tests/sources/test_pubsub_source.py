@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
@@ -2380,3 +2381,288 @@ async def test_repeated_schema_fetch_failures_across_reconnects_flag_stall() -> 
     finally:
         await server.stop(None)
         await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Delivery-limit error handling and per-topic freshness signal (#692)
+# ---------------------------------------------------------------------------
+
+
+def _delivery_limit_error() -> grpc.aio.AioRpcError:
+    """Build Salesforce's RESOURCE_EXHAUSTED event delivery-limit AioRpcError."""
+    return grpc.aio.AioRpcError(
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        grpc.aio.Metadata(),
+        grpc.aio.Metadata(
+            ("error-code", "sfdc.platform.eventbus.grpc.subscription.limit.exceeded")
+        ),
+        "You have exceeded the event delivery limit for your org",
+        "",
+    )
+
+
+@pytest.mark.asyncio
+async def test_delivery_limit_error_logs_error_counts_metric_and_backs_off_in_minutes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delivery-limit RESOURCE_EXHAUSTED logs ERROR, counts the bounded reason,
+    backs off in minutes (not 30s), and resets after a healthy connection."""
+    stop = asyncio.Event()
+    sleeps: list[float] = []
+    client = ScriptedClient(
+        [
+            _delivery_limit_error(),
+            _delivery_limit_error(),
+            [make_event(replay_id=REPLAY_ID_1), _delivery_limit_error()],
+        ]
+    )
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(topics=[TOPIC]),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+        max_backoff=30.0,
+        metrics=metrics.for_org("prod"),
+    )
+
+    async def fake_sleep(stop_ev: asyncio.Event, delay: float) -> bool:
+        sleeps.append(delay)
+        if len(sleeps) >= 3:
+            stop_ev.set()
+            return True
+        return False
+
+    monkeypatch.setattr(src, "_sleep_or_stop", fake_sleep)
+    state = FakeCheckpointStore()
+    entries: list[LogEntry] = []
+
+    async def consume() -> None:
+        async for entry in src.events(state, stop):
+            entries.append(entry)
+
+    with structlog.testing.capture_logs() as captured:
+        await asyncio.wait_for(consume(), timeout=5.0)
+
+    assert len(entries) == 1
+    assert len(sleeps) == 3
+    assert sleeps[0] >= 300.0, f"delivery-limit backoff must be minutes, got {sleeps[0]}s"
+    assert sleeps[1] > sleeps[0], "consecutive delivery-limit errors must increase backoff"
+    assert sleeps[2] == pytest.approx(sleeps[0]), (
+        "delivery-limit backoff must reset after a healthy event"
+    )
+
+    errors = [e for e in captured if e["log_level"] == "error" and "delivery limit" in e["event"]]
+    assert len(errors) == 3
+    assert all(e["topic"] == TOPIC and e["backoff"] >= 300.0 for e in errors)
+
+    val = metrics.registry.get_sample_value(
+        "sf2loki_pubsub_stream_errors_total",
+        {"topic": TOPIC, "reason": "delivery_limit_exceeded", "org": "prod"},
+    )
+    assert val == 3.0
+
+
+@pytest.mark.asyncio
+async def test_delivery_limit_backoff_wakes_immediately_on_stop(wait_until: WaitUntil) -> None:
+    """A 5-minute delivery-limit backoff still wakes promptly when stop fires."""
+    stop = asyncio.Event()
+    client = ScriptedClient([_delivery_limit_error()])
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(topics=[TOPIC]),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+        metrics=metrics,
+    )
+    state = FakeCheckpointStore()
+
+    async def consume() -> None:
+        async for _ in src.events(state, stop):
+            pass
+
+    task = asyncio.create_task(consume())
+    await wait_until(
+        lambda: (
+            metrics.registry.get_sample_value(
+                "sf2loki_pubsub_stream_errors_total",
+                {"topic": TOPIC, "reason": "delivery_limit_exceeded"},
+            )
+            == 1.0
+        )
+    )
+    stop.set()
+    await asyncio.wait_for(task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_other_resource_exhausted_without_delivery_limit_trailer_uses_normal_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrelated RESOURCE_EXHAUSTED errors do not trigger delivery-limit classification."""
+    stop = asyncio.Event()
+    sleeps: list[float] = []
+    other_err = _rpc_error_with_trailer(
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        [("error-code", "other.grpc.limit")],
+    )
+    client = ScriptedClient([other_err])
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(topics=[TOPIC]),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+        metrics=metrics,
+    )
+
+    async def fake_sleep(stop_ev: asyncio.Event, delay: float) -> bool:
+        sleeps.append(delay)
+        stop_ev.set()
+        return True
+
+    monkeypatch.setattr(src, "_sleep_or_stop", fake_sleep)
+    state = FakeCheckpointStore()
+
+    with structlog.testing.capture_logs() as captured:
+        async for _ in src.events(state, stop):
+            pass
+
+    assert sleeps == [pytest.approx(0.01)]
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_pubsub_stream_errors_total",
+            {"topic": TOPIC, "reason": "delivery_limit_exceeded"},
+        )
+        is None
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_pubsub_stream_errors_total",
+            {"topic": TOPIC, "reason": "grpc_error"},
+        )
+        == 1.0
+    )
+    assert any(
+        e["log_level"] == "warning" and e["event"] == "pubsub stream error" for e in captured
+    )
+
+
+@pytest.mark.asyncio
+async def test_unchanged_keepalive_advances_freshness_without_enqueuing_checkpoint(
+    wait_until: WaitUntil,
+) -> None:
+    """Keepalives with an unchanged replay_id still advance the freshness timestamp
+    for a quiet healthy topic, without enqueuing duplicate checkpoints."""
+    stop = asyncio.Event()
+    send_second_keepalive = asyncio.Event()
+    keepalive_id = b"\x00\x05"
+
+    class QuietKeepaliveClient:
+        async def subscribe(
+            self,
+            topic: str,
+            *,
+            replay_preset: int,
+            replay_id: bytes = b"",
+            num_requested: int | None = None,
+        ) -> AsyncIterator[DecodedEvent | KeepaliveEvent]:
+            yield KeepaliveEvent(topic=topic, latest_replay_id=keepalive_id)
+            await send_second_keepalive.wait()
+            yield KeepaliveEvent(topic=topic, latest_replay_id=keepalive_id)
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            pass
+
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(topics=[TOPIC]),
+        QuietKeepaliveClient(),  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+        metrics=metrics,
+    )
+    state = FakeCheckpointStore()
+    entries: list[LogEntry] = []
+    before = time.time()
+
+    def freshness() -> float | None:
+        return metrics.registry.get_sample_value(
+            "sf2loki_source_last_healthy_timestamp_seconds",
+            {"source": "pubsub", "topic": TOPIC},
+        )
+
+    async def consume() -> None:
+        async for entry in src.events(state, stop):
+            entries.append(entry)
+
+    task = asyncio.create_task(consume())
+    try:
+        await wait_until(lambda: len(entries) == 1)
+        first_ts = freshness()
+        assert first_ts is not None and first_ts >= before
+        assert (
+            metrics.registry.get_sample_value("sf2loki_pubsub_stream_up", {"topic": TOPIC}) == 1.0
+        )
+
+        await asyncio.sleep(0.02)
+        send_second_keepalive.set()
+        await wait_until(lambda: (ts := freshness()) is not None and ts > first_ts)
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+    assert len(entries) == 1, "unchanged keepalive must not emit a duplicate checkpoint entry"
+
+
+@pytest.mark.asyncio
+async def test_startup_failing_topic_emits_down_and_zero_freshness_from_start(
+    wait_until: WaitUntil,
+) -> None:
+    """A topic that fails from its very first Subscribe emits stream_up=0 and
+    freshness=0 immediately so alerts see the dead topic instead of NoData."""
+    stop = asyncio.Event()
+    client = ScriptedClient([_delivery_limit_error()])
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(topics=[TOPIC]),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+        metrics=metrics.for_org("emea"),
+    )
+    state = FakeCheckpointStore()
+
+    async def consume() -> None:
+        async for _ in src.events(state, stop):
+            pass
+
+    task = asyncio.create_task(consume())
+    try:
+        await wait_until(
+            lambda: (
+                metrics.registry.get_sample_value(
+                    "sf2loki_pubsub_stream_errors_total",
+                    {"topic": TOPIC, "reason": "delivery_limit_exceeded", "org": "emea"},
+                )
+                == 1.0
+            )
+        )
+        assert (
+            metrics.registry.get_sample_value(
+                "sf2loki_pubsub_stream_up", {"topic": TOPIC, "org": "emea"}
+            )
+            == 0.0
+        )
+        assert (
+            metrics.registry.get_sample_value(
+                "sf2loki_source_last_healthy_timestamp_seconds",
+                {"source": "pubsub", "topic": TOPIC, "org": "emea"},
+            )
+            == 0.0
+        )
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=5.0)

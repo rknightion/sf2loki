@@ -1,0 +1,56 @@
+# Managed by sf2loki. Apply the whole pack with:
+#   gcx resources push -p deploy/grafana/rules/
+# gcx reads ONE resource per file, so each rule is its own file.
+# Datasource UIDs (grafanacloud-logs / grafanacloud-prom) are the Grafana Cloud
+# defaults; on self-hosted Grafana, replace them with your Loki/Prometheus UIDs.
+apiVersion: rules.alerting.grafana.app/v0alpha1
+kind: AlertRule
+metadata:
+  name: sf2loki-pubsub-delivery-limit
+  annotations:
+    grafana.app/folder: sf2loki
+spec:
+  title: sf2loki Pub/Sub delivery limit exceeded
+  trigger:
+    interval: 60s
+  for: 5m
+  noDataState: Ok
+  execErrState: Error
+  labels:
+    severity: critical
+    service: sf2loki
+  annotations:
+    summary: Salesforce Pub/Sub event delivery limit exceeded
+    description: Salesforce rejected Pub/Sub delivery for {{ $labels.topic }}{{ if $labels.org }} (org={{ $labels.org }}){{ end }} with RESOURCE_EXHAUSTED (delivery_limit_exceeded) and the stream is still down. Check DailyDeliveredPlatformEvents and MonthlyPlatformEventsUsageEntitlement headroom with sf2loki doctor or org-limit metrics.
+  expressions:
+    A:
+      datasourceUID: grafanacloud-prom
+      relativeTimeRange:
+        from: 1h
+        to: 0s
+      model:
+        refId: A
+        expr: |-
+          sum by (job, org, topic, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (increase(sf2loki_pubsub_stream_errors_total{job="sf2loki", reason="delivery_limit_exceeded"}[1h])) > 0
+          unless on (job, org, topic, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace)
+            (max by (job, org, topic, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (last_over_time(sf2loki_pubsub_stream_up{job="sf2loki"}[5m])) == 1)
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: grafanacloud-prom
+    C:
+      source: true
+      datasourceUID: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0

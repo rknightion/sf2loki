@@ -112,7 +112,9 @@ for how the health rules handle missing telemetry.
 | `sf2loki_pubsub_replay_fallbacks` | Counter | per topic | Subscriptions restarted with a fallback replay preset after an invalid/expired replay id |
 | `sf2loki_pubsub_stream_stalls` | Counter | per topic | Pub/Sub streams force-reconnected by the keepalive watchdog |
 | `sf2loki_salesforce_api_throttled` | Counter | per api | Salesforce REST calls rejected with `REQUEST_LIMIT_EXCEEDED` |
-| `sf2loki_pubsub_stream_up` | Gauge | per topic | 1 while a topic's subscribe stream is connected and healthy, 0 while erroring/reconnecting |
+| `sf2loki_pubsub_stream_up` | Gauge | per topic | 1 while a topic's subscribe stream is connected and healthy, 0 while erroring/reconnecting (initialized to 0 on topic start) |
+| `sf2loki_pubsub_stream_errors` | Counter | `topic`, `reason`, `org` (multi-org only) | Pub/Sub subscribe stream errors by bounded reason (`delivery_limit_exceeded`, `invalid_replay_id`, `invalid_argument`, `managed_config_error`, `unauthenticated`, `stream_stalled`, `grpc_error`, `stream_error`). Exported with `_total` suffix. |
+| `sf2loki_source_last_healthy_timestamp_seconds` | Gauge | `source`, `topic`, `org` (multi-org only) | Unix ts of the last healthy event or keepalive received on a topic. Initialized to `0` on topic start so startup failures emit a series, and updated on every event or keepalive (including unchanged keepalives) without advancing checkpoints. Because OTel synchronous gauges keep exporting their last written value, freshness alerts compare `time() - value` rather than checking series presence. |
 | `sf2loki_watermark_timestamp_seconds` | Gauge | `source`, `object`, `org` (multi-org only) | Unix ts of the current polling watermark |
 | `sf2loki_watermark_stalls` | Counter | per source/object | Poll cycles that made no progress because a full page shared one timestamp boundary (a compound-cursor stall would silently drop newer data) |
 | `sf2loki_pubsub_managed_commits` | Counter | `topic`, `outcome` | Managed-subscription replay commits: `sent` (written to the stream), `confirmed` or `failed` (Salesforce's commit response) |

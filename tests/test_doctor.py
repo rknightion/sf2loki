@@ -1963,6 +1963,130 @@ async def test_limits_pass_when_remaining_healthy(
     assert "PASS" in line
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_limits_reports_pubsub_delivery_limits_when_pubsub_enabled(
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_loki_ok()
+    respx.get(LIMITS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "DailyApiRequests": {"Max": 15000, "Remaining": 14000},
+                "DailyDeliveredPlatformEvents": {"Max": 50000, "Remaining": 45000},
+                "MonthlyPlatformEventsUsageEntitlement": {"Max": 1000000, "Remaining": 900000},
+            },
+        )
+    )
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": True, "topics": ["/event/ApexCalloutEventStream"]},
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg))
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if ln.startswith("limits"))
+
+    assert rc == 0
+    assert "PASS" in line
+    assert "DailyApiRequests 14000/15000 remaining" in line
+    assert "DailyDeliveredPlatformEvents 45000/50000 remaining" in line
+    assert "MonthlyPlatformEventsUsageEntitlement 900000/1000000 remaining" in line
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    ("limits_payload", "expected_limit"),
+    [
+        (
+            {
+                "DailyApiRequests": {"Max": 15000, "Remaining": 14000},
+                "DailyDeliveredPlatformEvents": {"Max": 50000, "Remaining": 5000},
+            },
+            "DailyDeliveredPlatformEvents 5000/50000 remaining (< 20% remaining)",
+        ),
+        (
+            {
+                "DailyApiRequests": {"Max": 15000, "Remaining": 14000},
+                "DailyDeliveredPlatformEvents": {"Max": 50000, "Remaining": 0},
+            },
+            "DailyDeliveredPlatformEvents 0/50000 remaining (< 20% remaining)",
+        ),
+        (
+            {
+                "DailyApiRequests": {"Max": 15000, "Remaining": 14000},
+                "DailyDeliveredPlatformEvents": {"Max": 50000, "Remaining": 45000},
+                "MonthlyPlatformEventsUsageEntitlement": {"Max": 1000000, "Remaining": 100000},
+            },
+            "MonthlyPlatformEventsUsageEntitlement 100000/1000000 remaining (< 20% remaining)",
+        ),
+    ],
+    ids=["daily-low", "daily-exhausted", "monthly-entitlement-low"],
+)
+async def test_limits_warns_when_pubsub_delivery_limit_low(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    limits_payload: dict[str, dict[str, int]],
+    expected_limit: str,
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_loki_ok()
+    respx.get(LIMITS_URL).mock(return_value=httpx.Response(200, json=limits_payload))
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": True, "topics": ["/event/ApexCalloutEventStream"]},
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg))
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if ln.startswith("limits"))
+
+    assert rc == 0  # WARN, not FAIL
+    assert "WARN" in line
+    assert expected_limit in line
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_limits_ignores_pubsub_delivery_limits_when_pubsub_disabled(
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_loki_ok()
+    respx.get(LIMITS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "DailyApiRequests": {"Max": 15000, "Remaining": 14000},
+                "DailyDeliveredPlatformEvents": {"Max": 50000, "Remaining": 0},
+                "MonthlyPlatformEventsUsageEntitlement": {"Max": 1000000, "Remaining": 0},
+            },
+        )
+    )
+    cfg = base_config()  # pubsub disabled by default
+
+    rc = await run_doctor(_write_yaml(cfg))
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if ln.startswith("limits"))
+
+    assert rc == 0
+    assert "PASS" in line
+    assert "DailyDeliveredPlatformEvents" not in line
+    assert "MonthlyPlatformEventsUsageEntitlement" not in line
+
+
 # ---------------------------------------------------------------------------
 # --json output
 # ---------------------------------------------------------------------------

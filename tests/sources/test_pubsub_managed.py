@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,7 @@ import grpc
 import grpc.aio
 import httpx
 import pytest
+import structlog.testing
 
 from sf2loki.app import Pipeline
 from sf2loki.config import EgressConfig, LokiBatchConfig, LokiConfig, PubSubConfig
@@ -647,3 +649,131 @@ async def test_record_rejected_inside_a_split_batch_holds_the_cursor(
         finally:
             stop.set()
             await asyncio.wait_for(task, timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Delivery-limit error handling and freshness on managed subscriptions (#692)
+# ---------------------------------------------------------------------------
+
+
+def _delivery_limit_error() -> grpc.aio.AioRpcError:
+    return grpc.aio.AioRpcError(
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        grpc.aio.Metadata(),
+        grpc.aio.Metadata(
+            ("error-code", "sfdc.platform.eventbus.grpc.subscription.limit.exceeded")
+        ),
+        "You have exceeded the event delivery limit for your org",
+        "",
+    )
+
+
+@pytest.mark.asyncio
+async def test_managed_delivery_limit_logs_error_counts_reason_and_backs_off_in_minutes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ManagedSubscribe delivery-limit errors log ERROR, count the bounded reason,
+    back off in minutes, and reset after a healthy event."""
+    sleeps: list[float] = []
+    three_sleeps = asyncio.Event()
+
+    async def fake_sleep(_self: PubSubSource, stop_ev: asyncio.Event, delay: float) -> bool:
+        sleeps.append(delay)
+        if len(sleeps) >= 3:
+            three_sleeps.set()
+            await stop_ev.wait()
+            return True
+        return False
+
+    monkeypatch.setattr(PubSubSource, "_sleep_or_stop", fake_sleep)
+    client = FakeManagedClient(
+        [
+            [_delivery_limit_error()],
+            [_delivery_limit_error()],
+            [event(A), _delivery_limit_error()],
+        ]
+    )
+    sink = GatedSink()
+
+    with structlog.testing.capture_logs() as captured:
+        async with Harness(client, sink) as harness:
+            await asyncio.wait_for(three_sleeps.wait(), timeout=5.0)
+
+    assert len(sleeps) == 3
+    assert sleeps[0] >= 300.0
+    assert sleeps[1] > sleeps[0]
+    assert sleeps[2] == pytest.approx(sleeps[0])
+
+    errors = [e for e in captured if e["log_level"] == "error" and "delivery limit" in e["event"]]
+    assert len(errors) == 3
+    assert all(
+        e["topic"] == MANAGED and e["subscription"] == "sf2loki_orders" and e["backoff"] >= 300.0
+        for e in errors
+    )
+    val = harness.metrics.registry.get_sample_value(
+        "sf2loki_pubsub_stream_errors_total",
+        {"topic": MANAGED, "reason": "delivery_limit_exceeded"},
+    )
+    assert val == 3.0
+
+
+@pytest.mark.asyncio
+async def test_managed_unchanged_keepalive_advances_freshness_without_committing(
+    wait_until: WaitUntil,
+) -> None:
+    """Unchanged keepalives on a managed subscription advance freshness without committing again."""
+    send_second = asyncio.Event()
+    client = FakeManagedClient(
+        [[KeepaliveEvent(MANAGED, K), send_second, KeepaliveEvent(MANAGED, K)]]
+    )
+    sink = GatedSink()
+    before = time.time()
+
+    async with Harness(client, sink) as harness:
+
+        def freshness() -> float | None:
+            return harness.metrics.registry.get_sample_value(
+                "sf2loki_source_last_healthy_timestamp_seconds",
+                {"source": "pubsub", "topic": MANAGED},
+            )
+
+        await wait_until(lambda: client.connections and client.connections[0].commits == [K])
+        first_ts = freshness()
+        assert first_ts is not None and first_ts >= before
+
+        await asyncio.sleep(0.02)
+        send_second.set()
+        await wait_until(lambda: (ts := freshness()) is not None and ts > first_ts)
+        assert client.connections[0].commits == [K]
+
+
+@pytest.mark.asyncio
+async def test_managed_startup_failure_emits_down_and_zero_freshness(
+    wait_until: WaitUntil,
+) -> None:
+    """A managed topic failing from startup emits stream_up=0 and freshness=0."""
+    client = FakeManagedClient([[_delivery_limit_error()]])
+    sink = GatedSink()
+    async with Harness(client, sink) as harness:
+        await wait_until(
+            lambda: (
+                harness.metrics.registry.get_sample_value(
+                    "sf2loki_pubsub_stream_errors_total",
+                    {"topic": MANAGED, "reason": "delivery_limit_exceeded"},
+                )
+                == 1.0
+            )
+        )
+        assert (
+            harness.metrics.registry.get_sample_value(
+                "sf2loki_pubsub_stream_up", {"topic": MANAGED}
+            )
+            == 0.0
+        )
+        assert (
+            harness.metrics.registry.get_sample_value(
+                "sf2loki_source_last_healthy_timestamp_seconds",
+                {"source": "pubsub", "topic": MANAGED},
+            )
+            == 0.0
+        )

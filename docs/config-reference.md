@@ -34,7 +34,7 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `enabled` | `bool` | false | no | Poll /services/data/vXX.0/limits for org-limit gauges (API usage, storage, streaming events, ...). |
+| `enabled` | `bool` | false | no | Poll /services/data/vXX.0/limits for org-limit gauges (API usage, storage, platform-event delivery limits, ...). Left unset it defaults to true when Pub/Sub is enabled with at least one topic configured (including "*"), and false otherwise. Set explicitly to false or true to override. |
 | `poll_interval` | `Duration` | 5m | no | How often to poll the limits endpoint. |
 
 ## OrgConfig
