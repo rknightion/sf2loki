@@ -75,7 +75,7 @@ salesforce:  # Single-org Salesforce connection and authentication. Set this OR 
 #         include: ["*"]  # Operator inclusion globs applied to discovered/explicit topics.
 #         exclude: []  # Operator exclusion globs applied to discovered/explicit topics.
 #         rediscovery_interval: 1h  # How often to re-run wildcard ("*") topic discovery while running, so channels enabled after startup are picked up without a restart. 0 disables (discovery then runs only at startup).
-#         sample: {/event/ApiEventStream: 0.25}  # Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints.
+#         sample: {/event/ApiEventStream: 0.25}  # Opt-in lossy volume control: topic glob -> keep fraction (0-1], most specific matching glob wins (exact matches beat wildcards, longer literal patterns beat '*'; safe under Helm toYaml key sorting). Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints.
 #         # Rules run on the decoded payload BEFORE field routing, label promotion,
 #         # and timestamp extraction — so redacting the timestamp column triggers the
 #         # timestamp-fallback path, and a ``drop_field`` of a label-promoted column
@@ -240,7 +240,7 @@ sources:  # Single-org event source selection and settings. Ignored (and rejecte
     include: ["*"]  # Operator inclusion globs applied to discovered/explicit topics.
     exclude: []  # Operator exclusion globs applied to discovered/explicit topics.
     rediscovery_interval: 1h  # How often to re-run wildcard ("*") topic discovery while running, so channels enabled after startup are picked up without a restart. 0 disables (discovery then runs only at startup).
-    sample: {/event/ApiEventStream: 0.25}  # Opt-in lossy volume control: topic glob -> keep fraction (0-1], first matching glob wins. Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints.
+    sample: {/event/ApiEventStream: 0.25}  # Opt-in lossy volume control: topic glob -> keep fraction (0-1], most specific matching glob wins (exact matches beat wildcards, longer literal patterns beat '*'; safe under Helm toYaml key sorting). Sampling is deterministic by replay_id hash, so a replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out events still advance checkpoints.
     # Rules run on the decoded payload BEFORE field routing, label promotion,
     # and timestamp extraction — so redacting the timestamp column triggers the
     # timestamp-fallback path, and a ``drop_field`` of a label-promoted column
