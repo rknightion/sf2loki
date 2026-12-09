@@ -75,6 +75,24 @@ _ERROR_LOG_THRESHOLD = 3
 _log = logging.getLogger(__name__)
 
 
+def select_clause(obj: EventLogObjectConfig) -> str:
+    """Return the SOQL SELECT list for *obj* (``FIELDS(ALL)`` when ``fields`` is empty)."""
+    if not obj.fields:
+        return "FIELDS(ALL)"
+    key_field = "EventIdentifier" if obj.big_object else "Id"
+    candidates = [*obj.fields, key_field, obj.timestamp_field]
+    if obj.level_field is not None:
+        candidates.append(obj.level_field)
+    selected: list[str] = []
+    seen: set[str] = set()
+    for field in candidates:
+        lowered = field.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            selected.append(field)
+    return ", ".join(selected)
+
+
 def _is_valid_watermark(value: str) -> bool:
     """True when *value* parses as an ISO-8601-ish datetime (SF ``+0000`` included)."""
     return _watermark_datetime(value) is not None
@@ -381,7 +399,7 @@ class EventLogObjectsSource:
             else:
                 where = f"{obj.timestamp_field} >= {ts_lit}"
             soql = (
-                f"SELECT FIELDS(ALL) FROM {obj.name} "
+                f"SELECT {select_clause(obj)} FROM {obj.name} "
                 f"WHERE {where}{settled_clause} "
                 f"ORDER BY {obj.timestamp_field} ASC, Id ASC "
                 f"LIMIT {_PAGE_LIMIT}"
@@ -555,7 +573,12 @@ class EventLogObjectsSource:
         )
         if used_fallback:
             self._metrics.timestamp_fallbacks.labels(source="eventlog_objects").inc()
-        line, sm = route_fields(record, self._sm_fields)
+        line, sm = route_fields(
+            record,
+            self._sm_fields,
+            omit_nulls=obj.omit_nulls,
+            level_field=obj.level_field,
+        )
 
         return LogEntry(
             timestamp=ts,
@@ -689,7 +712,7 @@ class EventLogObjectsSource:
         self, obj: EventLogObjectConfig, where: str
     ) -> list[_BigObjectRow]:
         soql = (
-            f"SELECT FIELDS(ALL) FROM {obj.name} "
+            f"SELECT {select_clause(obj)} FROM {obj.name} "
             f"WHERE {where} ORDER BY {obj.timestamp_field} DESC LIMIT {_PAGE_LIMIT}"
         )
         page: list[_BigObjectRow] = []

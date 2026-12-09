@@ -31,7 +31,10 @@ Once a prior `Id` is recorded, follow-up pages use the tiebreak predicate
 `(<timestamp_field> > <watermark> OR (<timestamp_field> = <watermark> AND Id > <last_id>))`.
 
 `FIELDS(ALL)` selects every field without hand-listing columns, but Salesforce requires
-`LIMIT <= 200` with it — hardcoded by the source, not configurable. Throughput isn't capped at
+`LIMIT <= 200` with it — hardcoded by the source, not configurable. When `fields` is
+non-empty, the query selects only those listed columns plus the object's dedup key (`Id` on the
+ASC path or `EventIdentifier` when `big_object: true`), `timestamp_field`, and `level_field`
+(if set), deduplicated case-insensitively. Throughput isn't capped at
 200/interval, though: a full page triggers follow-up queries within the same cycle
 (drain-until-short-page), so backlogs catch up in one poll.
 
@@ -76,6 +79,9 @@ checkpoint calculates a new starting point.
 | `big_object` | `false` | See [Big Objects](#big-objects-descending-drain) below. |
 | `max_catchup_records` | `200000` | Cap on records buffered per `big_object` DESC drain cycle; `0` = unbounded. Ignored on the `ASC` path. |
 | `sample` | `1.0` | Keep-fraction, deterministic by `Id` on the ASC path or `EventIdentifier` on the Big Object path. See [PII Redaction & Sampling](pii-and-sampling.md). |
+| `fields` | `[]` | Explicit SOQL field names (or dot-separated relationship paths such as `Log__r.Name`) to select instead of `FIELDS(ALL)`. `Id` (or `EventIdentifier` for `big_object: true`), `timestamp_field`, and `level_field` (if set) are added automatically without case-insensitive duplicates. |
+| `omit_nulls` | `false` | Strip top-level keys whose value is `null` from the emitted JSON log line before serialisation, without affecting `structured_metadata` or `level` derivation. |
+| `level_field` | `null` | Bare field name used to derive the Loki `level` structured metadata value (case-insensitive: `DEBUG`/`FINE`/`FINER`/`FINEST` -> `debug`, `INFO` -> `info`, `WARN`/`WARNING` -> `warn`, `ERROR`/`FATAL`/`CRITICAL`/`SEVERE` -> `error`). Falls back to standard status fields if missing, `null`, or unrecognised. |
 
 At the source level, `sources.eventlog_objects.transforms` (default `[]`) applies
 declarative redaction and filter rules across all polled objects - see

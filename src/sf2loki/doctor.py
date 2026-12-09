@@ -41,6 +41,7 @@ from sf2loki.config import (
     ArchiveConfig,
     Config,
     ConfigError,
+    EventLogObjectConfig,
     FileLeaseConfig,
     FileStateConfig,
     K8sLeaseConfig,
@@ -74,6 +75,7 @@ from sf2loki.salesforce.soql_client import SoqlClient, SoqlError, escape_soql_st
 from sf2loki.sinks.archive import build_archive
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.sink import LokiSink
+from sf2loki.sources.eventlog_objects_source import select_clause
 from sf2loki.sources.pubsub_source import TOPIC_WILDCARD, filter_topics
 from sf2loki.state import build_store
 from sf2loki.transforms import unsalted_hash_warnings
@@ -188,6 +190,21 @@ async def _check_auth(
 # ---------------------------------------------------------------------------
 
 
+def _eventlog_object_probe_query(obj: EventLogObjectConfig) -> str:
+    """Build a 1-row SOQL probe covering configured ``fields`` and ``level_field``."""
+    if obj.fields:
+        return f"SELECT {select_clause(obj)} FROM {obj.name} LIMIT 1"
+    if obj.level_field is not None:
+        key_field = "EventIdentifier" if obj.big_object else "Id"
+        fields = (
+            key_field
+            if obj.level_field.lower() == key_field.lower()
+            else f"{key_field}, {obj.level_field}"
+        )
+        return f"SELECT {fields} FROM {obj.name} LIMIT 1"
+    return f"SELECT Id FROM {obj.name} LIMIT 1"
+
+
 async def _check_permissions(
     cfg: Config,
     sf: SalesforceConfig,
@@ -220,14 +237,19 @@ async def _check_permissions(
     detail = "EventLogFile describe OK (View Event Log Files granted)"
     eventlog_objects = cfg.sources.eventlog_objects
     if eventlog_objects.enabled and eventlog_objects.objects:
-        obj_name = eventlog_objects.objects[0].name
+        probe_objects = [
+            eventlog_objects.objects[0],
+            *(o for o in eventlog_objects.objects[1:] if o.fields or o.level_field),
+        ]
         soql = SoqlClient(sf, tokens, http_client, metrics=metrics)
-        try:
-            async for _ in soql.query(f"SELECT Id FROM {obj_name} LIMIT 1"):
-                pass
-        except SoqlError as exc:
-            return CheckResult("permissions", "FAIL", f"SOQL probe of {obj_name} failed: {exc}")
-        detail += f"; SOQL probe of {obj_name} OK"
+        for obj in probe_objects:
+            try:
+                async for _ in soql.query(_eventlog_object_probe_query(obj)):
+                    pass
+            except SoqlError as exc:
+                return CheckResult("permissions", "FAIL", f"SOQL probe of {obj.name} failed: {exc}")
+        probed = ", ".join(obj.name for obj in probe_objects)
+        detail += f"; SOQL probe of {probed} OK"
     return CheckResult("permissions", "PASS", detail)
 
 

@@ -38,12 +38,17 @@ def should_keep(row_key: str, rate: float) -> bool:
 
 
 def route_fields(
-    payload: Mapping[str, object], sm_fields: Sequence[str]
+    payload: Mapping[str, object],
+    sm_fields: Sequence[str],
+    *,
+    omit_nulls: bool = False,
+    level_field: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Split a decoded event into a log line and structured metadata.
 
-    The full payload becomes a canonical (sorted-key) JSON line. Any
-    ``sm_fields`` that are present and non-null are promoted to structured
+    The full payload becomes a canonical (sorted-key) JSON line (optionally
+    omitting top-level keys whose value is ``None`` when *omit_nulls* is true).
+    Any ``sm_fields`` that are present and non-null are promoted to structured
     metadata (stringified). High-cardinality fields therefore never become
     stream labels.
 
@@ -57,8 +62,9 @@ def route_fields(
     log line body.
     """
     sm = {k: str(payload[k]) for k in sm_fields if payload.get(k) is not None}
-    sm["level"] = derive_level(payload)
-    line = json.dumps(payload, sort_keys=True, default=str)
+    sm["level"] = derive_level(payload, level_field=level_field)
+    line_payload = {k: v for k, v in payload.items() if v is not None} if omit_nulls else payload
+    line = json.dumps(line_payload, sort_keys=True, default=str)
     return line, sm
 
 
@@ -69,6 +75,19 @@ def route_fields(
 # Fields are an explicit allowlist (checked in priority order) so lookalikes
 # such as SessionLevel/SESSION_LEVEL, LoginType, or UserType are never mistaken
 # for a severity.
+_CUSTOM_LEVEL_MAP: dict[str, str] = {
+    "DEBUG": "debug",
+    "FINE": "debug",
+    "FINER": "debug",
+    "FINEST": "debug",
+    "INFO": "info",
+    "WARN": "warn",
+    "WARNING": "warn",
+    "ERROR": "error",
+    "FATAL": "error",
+    "CRITICAL": "error",
+    "SEVERE": "error",
+}
 _SUCCESS_TOKENS: frozenset[str] = frozenset(
     {"s", "success", "successful", "ok", "complete", "completed", "true"}
 )
@@ -99,13 +118,22 @@ def _http_level(code_text: str) -> str | None:
     return None
 
 
-def derive_level(payload: Mapping[str, object]) -> str:
+def derive_level(payload: Mapping[str, object], *, level_field: str | None = None) -> str:
     """Best-effort severity for an event, as a Grafana-recognised level string.
 
-    Returns ``"error"``, ``"warn"``, or ``"info"``. Uses Salesforce's own status
-    fields where present (explicit exceptions/errors, HTTP status codes, and the
-    various per-type S/F status columns) and falls back to ``"info"`` otherwise.
+    Returns ``"error"``, ``"warn"``, ``"info"``, or ``"debug"``. When
+    *level_field* is given and holds a recognised severity token, that level is
+    returned; otherwise uses Salesforce's own status fields where present
+    (explicit exceptions/errors, HTTP status codes, and the various per-type
+    S/F status columns) and falls back to ``"info"`` otherwise.
     """
+    if level_field is not None:
+        raw_level = payload.get(level_field)
+        if raw_level is not None:
+            mapped = _CUSTOM_LEVEL_MAP.get(str(raw_level).strip().upper())
+            if mapped is not None:
+                return mapped
+
     # 1. An explicit exception or error field means it failed server-side.
     for key in ("EXCEPTION_MESSAGE", "EXCEPTION_TYPE", "ERROR_MESSAGE", "ERROR_CODE"):
         if _present(payload, key) is not None:

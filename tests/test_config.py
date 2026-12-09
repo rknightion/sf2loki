@@ -804,6 +804,54 @@ def test_eventlog_object_timestamp_field_must_be_soql_identifier() -> None:
         EventLogObjectConfig(name="LoginEvent", timestamp_field="EventDate;DROP")
 
 
+def test_eventlog_object_fields_omit_nulls_and_level_field_defaults() -> None:
+    obj = EventLogObjectConfig(name="LogEntry__c")
+    assert obj.fields == []
+    assert obj.omit_nulls is False
+    assert obj.level_field is None
+
+
+def test_eventlog_object_accepts_valid_fields_and_level_field() -> None:
+    obj = EventLogObjectConfig(
+        name="LogEntry__c",
+        timestamp_field="Timestamp__c",
+        fields=["Id", "Message__c", "LoggingLevel__c", "Log__r.Name"],
+        omit_nulls=True,
+        level_field="LoggingLevel__c",
+    )
+    assert obj.fields == ["Id", "Message__c", "LoggingLevel__c", "Log__r.Name"]
+    assert obj.omit_nulls is True
+    assert obj.level_field == "LoggingLevel__c"
+
+
+@pytest.mark.parametrize(
+    "bad_field",
+    [
+        "",
+        "Id'",
+        "Id, Name",
+        "FIELDS(ALL)",
+        "Id;DROP",
+        ".Name",
+        "Name.",
+        "Log__r..Name",
+        "Id\n",
+    ],
+)
+def test_eventlog_object_rejects_invalid_fields(bad_field: str) -> None:
+    with pytest.raises(ValidationError):
+        EventLogObjectConfig(name="LogEntry__c", fields=[bad_field])
+
+
+@pytest.mark.parametrize(
+    "bad_level_field",
+    ["", "Level;DROP", "Level'", "Log__r.Level__c", "Level Name"],
+)
+def test_eventlog_object_rejects_invalid_level_field(bad_level_field: str) -> None:
+    with pytest.raises(ValidationError):
+        EventLogObjectConfig(name="LogEntry__c", level_field=bad_level_field)
+
+
 def test_eventlogfile_event_type_must_be_soql_identifier_or_wildcard() -> None:
     with pytest.raises(ValidationError):
         EventLogFileTypeConfig(name="Login'")

@@ -382,6 +382,97 @@ async def test_permissions_probes_configured_eventlog_object(
     assert "LoginEvent" in line
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_permissions_probes_configured_fields_and_level_field(
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    seen_queries: list[str] = []
+
+    def _capture_soql(request: httpx.Request) -> httpx.Response:
+        seen_queries.append(request.url.params.get("q", ""))
+        return httpx.Response(200, json={"records": [], "done": True})
+
+    respx.get(QUERY_URL).mock(side_effect=_capture_soql)
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": False},
+            "eventlog_objects": {
+                "enabled": True,
+                "objects": [
+                    {"name": "LoginEvent"},
+                    {
+                        "name": "LogEntry__c",
+                        "timestamp_field": "Timestamp__c",
+                        "fields": ["Message__c", "Log__r.Name"],
+                        "level_field": "LoggingLevel__c",
+                    },
+                ],
+            },
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg))
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if ln.startswith("permissions"))
+
+    assert rc == 0
+    assert "PASS" in line
+    assert seen_queries == [
+        "SELECT Id FROM LoginEvent LIMIT 1",
+        (
+            "SELECT Message__c, Log__r.Name, Id, Timestamp__c, LoggingLevel__c "
+            "FROM LogEntry__c LIMIT 1"
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_permissions_fails_when_configured_field_probe_fails(
+    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    respx.get(QUERY_URL).mock(
+        return_value=httpx.Response(
+            400,
+            json=[{"message": "No such column 'Missing__c'", "errorCode": "INVALID_FIELD"}],
+        )
+    )
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": False},
+            "eventlog_objects": {
+                "enabled": True,
+                "objects": [
+                    {
+                        "name": "LogEntry__c",
+                        "timestamp_field": "Timestamp__c",
+                        "fields": ["Missing__c"],
+                    }
+                ],
+            },
+            "eventlogfile": {"enabled": False},
+        }
+    )
+
+    rc = await run_doctor(_write_yaml(cfg))
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if ln.startswith("permissions"))
+
+    assert rc == 1
+    assert "FAIL" in line
+    assert "LogEntry__c" in line
+
+
 # ---------------------------------------------------------------------------
 # Pubsub check
 # ---------------------------------------------------------------------------

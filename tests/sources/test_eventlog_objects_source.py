@@ -2022,3 +2022,168 @@ async def test_partially_filtered_cycle_does_not_emit_checkpoint_only(
 
     assert len(entries) == 1
     assert entries[0].checkpoint_only is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_explicit_fields_builds_soql_with_deduplicated_key_timestamp_and_level(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """Explicit fields replace FIELDS(ALL) and auto-include Id/timestamp_field/level_field."""
+    store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
+    captured_q: list[str] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        qs = parse_qs(urlparse(str(request.url)).query)
+        if "q" in qs:
+            captured_q.append(qs["q"][0])
+        return httpx.Response(200, json={"records": [], "done": True})
+
+    respx.get(_query_url()).mock(side_effect=capture)
+
+    cfg = EventLogObjectsConfig(
+        enabled=True,
+        objects=[
+            EventLogObjectConfig(
+                name="LogEntry__c",
+                timestamp_field="Timestamp__c",
+                fields=["id", "Message__c", "Timestamp__c", "Log__r.Name"],
+                level_field="LoggingLevel__c",
+                poll_interval=timedelta(seconds=0),
+            )
+        ],
+    )
+    async with httpx.AsyncClient() as client:
+        from sf2loki.salesforce.soql_client import SoqlClient
+
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        _ = [e async for e in source.events(store, asyncio.Event())]
+
+    assert len(captured_q) == 1
+    assert captured_q[0].startswith(
+        "SELECT id, Message__c, Timestamp__c, Log__r.Name, LoggingLevel__c FROM LogEntry__c "
+    )
+    assert "FIELDS(ALL)" not in captured_q[0]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_explicit_fields_big_object_includes_event_identifier_and_timestamp(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """Big Object explicit fields include EventIdentifier and timestamp_field without duplicates."""
+    store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
+    captured_q: list[str] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        qs = parse_qs(urlparse(str(request.url)).query)
+        if "q" in qs:
+            captured_q.append(qs["q"][0])
+        return httpx.Response(200, json={"records": [], "done": True})
+
+    respx.get(_query_url()).mock(side_effect=capture)
+
+    cfg = EventLogObjectsConfig(
+        enabled=True,
+        objects=[
+            EventLogObjectConfig(
+                name="LoginEvent",
+                timestamp_field="EventDate",
+                big_object=True,
+                fields=["UserId", "eventidentifier"],
+                poll_interval=timedelta(seconds=0),
+            )
+        ],
+    )
+    async with httpx.AsyncClient() as client:
+        from sf2loki.salesforce.soql_client import SoqlClient
+
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        _ = [e async for e in source.events(store, asyncio.Event())]
+
+    assert len(captured_q) == 1
+    assert captured_q[0].startswith("SELECT UserId, eventidentifier, EventDate FROM LoginEvent ")
+    assert "FIELDS(ALL)" not in captured_q[0]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_empty_fields_preserves_fields_all(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
+    captured_q: list[str] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        qs = parse_qs(urlparse(str(request.url)).query)
+        if "q" in qs:
+            captured_q.append(qs["q"][0])
+        return httpx.Response(200, json={"records": [], "done": True})
+
+    respx.get(_query_url()).mock(side_effect=capture)
+
+    cfg = make_elo_cfg(name="LoginHistory")
+    async with httpx.AsyncClient() as client:
+        from sf2loki.salesforce.soql_client import SoqlClient
+
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=[], poll_once=True)
+        _ = [e async for e in source.events(store, asyncio.Event())]
+
+    assert len(captured_q) == 1
+    assert captured_q[0].startswith("SELECT FIELDS(ALL) FROM LoginHistory ")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_omit_nulls_and_level_field_applied_per_object(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
+
+    respx.get(_query_url()).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "records": [
+                    {
+                        "Id": "a01xx",
+                        "Timestamp__c": "2026-06-30T10:00:00Z",
+                        "LoggingLevel__c": "ERROR",
+                        "Message__c": "boom",
+                        "UnusedField__c": None,
+                    }
+                ],
+                "done": True,
+            },
+        )
+    )
+
+    cfg = EventLogObjectsConfig(
+        enabled=True,
+        objects=[
+            EventLogObjectConfig(
+                name="LogEntry__c",
+                timestamp_field="Timestamp__c",
+                fields=["Message__c"],
+                omit_nulls=True,
+                level_field="LoggingLevel__c",
+                poll_interval=timedelta(seconds=0),
+            )
+        ],
+    )
+    async with httpx.AsyncClient() as client:
+        from sf2loki.salesforce.soql_client import SoqlClient
+
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(cfg, soql, sm_fields=["Message__c"], poll_once=True)
+        entries = [e async for e in source.events(store, asyncio.Event())]
+
+    assert len(entries) == 1
+    body = json.loads(entries[0].line)
+    assert "UnusedField__c" not in body
+    assert body["Message__c"] == "boom"
+    assert entries[0].structured_metadata["level"] == "error"
+    assert entries[0].structured_metadata["Message__c"] == "boom"
