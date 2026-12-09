@@ -41,6 +41,44 @@ almost always your org's **session timeout**, not a fault.
     `salesforce.token_ttl` to match, so sf2loki proactively re-mints before Salesforce kills the
     session.
 
+## Pub/Sub stops delivering with `RESOURCE_EXHAUSTED` (delivery limit exceeded)
+
+When Salesforce rejects a subscription with gRPC `RESOURCE_EXHAUSTED` and trailer
+`sfdc.platform.eventbus.grpc.subscription.limit.exceeded` (`You have exceeded the event delivery
+limit for your org`), sf2loki logs at `ERROR`, increments
+`sf2loki_pubsub_stream_errors{reason="delivery_limit_exceeded"}`, and backs off in minutes (5m up
+to 15m, plus jitter) until the rolling 24-hour quota clears.
+
+`DailyDeliveredPlatformEvents` counts **external API deliveries per subscriber** across Pub/Sub
+API, CometD and EmpApi clients - internal Apex triggers do not count against delivery limits. Each
+external subscriber listening to the same event counts separately against the rolling 24-hour
+allocation (or `MonthlyPlatformEventsUsageEntitlement` on orgs with the Platform Events add-on
+licence).
+
+Check current headroom with `sf2loki --config config.yaml doctor` (the `limits` row reports
+`DailyDeliveredPlatformEvents` and, when present, `MonthlyPlatformEventsUsageEntitlement` whenever
+Pub/Sub is enabled) or inspect `sf2loki_salesforce_limit_remaining` and
+`sf2loki_salesforce_limit_max` when `salesforce.limits.enabled: true`.
+
+Mitigations:
+
+- **Switch to SOQL polling for stored event objects:** high-volume Event Monitoring channels that
+  have a backing object can be polled via `sources.eventlog_objects` instead of Pub/Sub, moving
+  consumption from event delivery quota to standard REST API requests.
+- **Filter server-side with Salesforce Filtered Custom Event Channels:** Salesforce evaluates
+  channel filters before delivery, so filtered-out events do not count against
+  `DailyDeliveredPlatformEvents`.
+- **Reduce duplicate external subscribers:** each external subscriber on a topic multiplies
+  delivery consumption.
+- **Platform Events add-on licence:** increases delivery capacity and adds
+  `MonthlyPlatformEventsUsageEntitlement`.
+
+!!! note "Salesforce Known Issue `W-15085889`"
+    The Salesforce Pub/Sub API has a known issue (`W-15085889`) where
+    `DailyDeliveredPlatformEvents` can be over-counted relative to actual delivered events. If
+    `sf2loki doctor` or `/limits` shows consumption well above event volume multiplied by
+    subscriber count, check Salesforce's Known Issues portal for `W-15085889`.
+
 ## The container crash-loops with a permission error on startup
 
 This is almost always a secret file uid mismatch.

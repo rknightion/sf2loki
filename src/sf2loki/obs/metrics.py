@@ -498,6 +498,24 @@ class Metrics:
                 ),
             )
         )
+        self.pubsub_stream_errors = _Counter(
+            meter.create_counter(
+                "sf2loki_pubsub_stream_errors",
+                description=(
+                    "Pub/Sub subscribe stream errors, per topic and bounded reason "
+                    "(e.g. delivery_limit_exceeded)"
+                ),
+            )
+        )
+        self.source_last_healthy_ts = _Gauge(
+            meter.create_gauge(
+                "sf2loki_source_last_healthy_timestamp_seconds",
+                description=(
+                    "Unix ts of the last healthy event or keepalive received, "
+                    "per source and topic (0 until the first signal arrives)"
+                ),
+            )
+        )
         self.watermark_ts = _Gauge(
             meter.create_gauge(
                 "sf2loki_watermark_timestamp_seconds",

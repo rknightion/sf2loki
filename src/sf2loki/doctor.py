@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -1156,28 +1156,64 @@ async def _check_coordinator_k8s_lease(
 # ---------------------------------------------------------------------------
 
 
+_PUBSUB_LIMIT_NAMES: tuple[str, ...] = (
+    "DailyDeliveredPlatformEvents",
+    "MonthlyPlatformEventsUsageEntitlement",
+)
+
+
+def _format_limit_headroom(name: str, info: Mapping[str, int]) -> tuple[str, bool]:
+    """Format one org limit as ``<name> <rem>/<max> remaining`` and flag low headroom."""
+    max_val = info["Max"]
+    remaining = info["Remaining"]
+    ratio = remaining / max_val if max_val else 1.0
+    detail = f"{name} {remaining}/{max_val} remaining"
+    if ratio < _LOW_LIMIT_RATIO:
+        return f"{detail} (< {_LOW_LIMIT_RATIO:.0%} remaining)", True
+    return detail, False
+
+
 async def _check_limits(
-    sf: SalesforceConfig, tokens: TokenProvider, http_client: httpx.AsyncClient
+    sf: SalesforceConfig,
+    tokens: TokenProvider,
+    http_client: httpx.AsyncClient,
+    *,
+    pubsub_enabled: bool = False,
 ) -> CheckResult:
-    """Report DailyApiRequests remaining/max; WARN below 20% remaining."""
+    """Report org limit headroom; WARN below 20% remaining.
+
+    Always checks ``DailyApiRequests``. When Pub/Sub is enabled, also reports
+    ``DailyDeliveredPlatformEvents`` and (when present in the org's ``/limits``
+    response, for add-on licence orgs) ``MonthlyPlatformEventsUsageEntitlement``.
+    """
     client = LimitsClient(sf, tokens, http_client)
     try:
         limits = await client.fetch()
     except LimitsError as exc:
         return CheckResult("limits", "FAIL", f"org limits fetch failed: {exc}")
 
-    info = limits.get("DailyApiRequests")
-    if info is None:
-        return CheckResult(
-            "limits", "WARN", "DailyApiRequests not reported by the org limits endpoint"
-        )
-    max_requests = info["Max"]
-    remaining = info["Remaining"]
-    ratio = remaining / max_requests if max_requests else 1.0
-    detail = f"DailyApiRequests {remaining}/{max_requests} remaining"
-    if ratio < _LOW_LIMIT_RATIO:
-        return CheckResult("limits", "WARN", f"{detail} (< {_LOW_LIMIT_RATIO:.0%} remaining)")
-    return CheckResult("limits", "PASS", detail)
+    parts: list[str] = []
+    warn = False
+
+    api_info = limits.get("DailyApiRequests")
+    if api_info is None:
+        parts.append("DailyApiRequests not reported by the org limits endpoint")
+        warn = True
+    else:
+        detail, is_low = _format_limit_headroom("DailyApiRequests", api_info)
+        parts.append(detail)
+        warn = warn or is_low
+
+    if pubsub_enabled:
+        for name in _PUBSUB_LIMIT_NAMES:
+            info = limits.get(name)
+            if info is None:
+                continue
+            detail, is_low = _format_limit_headroom(name, info)
+            parts.append(detail)
+            warn = warn or is_low
+
+    return CheckResult("limits", "WARN" if warn else "PASS", "; ".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -1275,7 +1311,9 @@ async def _check_org(cfg: Config, org: OrgConfig) -> _OrgChecks:
             )
             salesforce.append(await _check_entitlement(view, sf, tokens, sf_http, metrics))
             salesforce.append(await _check_traceflags(view, sf, tokens, sf_http, metrics))
-            limits = await _check_limits(sf, tokens, sf_http)
+            limits = await _check_limits(
+                sf, tokens, sf_http, pubsub_enabled=view.sources.pubsub.enabled
+            )
     return _OrgChecks(org_id, salesforce, [_check_transforms(view), _check_labels(view)], limits)
 
 
