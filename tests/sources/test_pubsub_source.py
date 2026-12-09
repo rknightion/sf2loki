@@ -187,6 +187,7 @@ def make_cfg(
     include: list[str] | None = None,
     exclude: list[str] | None = None,
     replay_preset: str = "LATEST",
+    expired_replay_fallback: dict[str, str] | None = None,
 ) -> PubSubConfig:
     kwargs: dict[str, object] = {
         "replay_preset": replay_preset,
@@ -196,6 +197,8 @@ def make_cfg(
         kwargs["include"] = include
     if exclude is not None:
         kwargs["exclude"] = exclude
+    if expired_replay_fallback is not None:
+        kwargs["expired_replay_fallback"] = expired_replay_fallback
     return PubSubConfig(**kwargs)
 
 
@@ -2044,6 +2047,242 @@ async def test_trailer_not_confirming_corruption_keeps_replay_position() -> None
     )
     errors = [e for e in captured if e["log_level"] == "error"]
     assert errors, "the not-confirmed INVALID_ARGUMENT must still be logged at ERROR"
+    assert "does not confirm" in errors[0]["event"]
+
+
+@pytest.mark.asyncio
+async def test_expired_replay_fallback_latest_on_matching_topic() -> None:
+    """When expired_replay_fallback maps a topic glob to LATEST, an expired
+    replay_id resubscribes at LATEST, logs ERROR noting the gap, and increments
+    sf2loki_pubsub_replay_fallbacks."""
+    cdc_topic = "/data/AccountChangeEvent"
+    stored_b64 = base64.b64encode(STORED_REPLAY_ID).decode("ascii")
+    state = FakeCheckpointStore({f"pubsub:{cdc_topic}": stored_b64})
+    stop = asyncio.Event()
+    client = ScriptedClient(
+        [
+            _rpc_error_with_trailer(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                [("error-code", "sf.pubsub.fetch.replayid.corrupted")],
+            ),
+            [make_event(topic=cdc_topic, replay_id=REPLAY_ID_1)],
+        ]
+    )
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(topics=[cdc_topic], expired_replay_fallback={"/data/*": "LATEST"}),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+        metrics=metrics,
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        entries = await collect_n(src, state, stop, n=1)
+
+    assert len(entries) == 1
+    assert client.calls[0]["replay_preset"] == preset_for("CUSTOM")
+    assert client.calls[0]["replay_id"] == STORED_REPLAY_ID
+    assert client.calls[1]["replay_preset"] == preset_for("LATEST")
+    assert client.calls[1]["replay_id"] == b""
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_pubsub_replay_fallbacks_total", {"topic": cdc_topic}
+        )
+        == 1.0
+    )
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_pubsub_stream_errors_total",
+            {"topic": cdc_topic, "reason": "invalid_replay_id"},
+        )
+        == 1.0
+    )
+    errors = [e for e in captured if e["log_level"] == "error"]
+    assert errors, "LATEST replay fallback must be logged at ERROR"
+    assert errors[0]["fallback"] == "LATEST"
+    assert "data gap" in errors[0]["event"]
+
+
+@pytest.mark.asyncio
+async def test_expired_replay_fallback_unmatched_topic_keeps_earliest_default() -> None:
+    """Topics not matched by expired_replay_fallback stay on the EARLIEST default."""
+    stored_b64 = base64.b64encode(STORED_REPLAY_ID).decode("ascii")
+    state = FakeCheckpointStore({f"pubsub:{TOPIC}": stored_b64})
+    stop = asyncio.Event()
+    client = ScriptedClient(
+        [
+            _rpc_error_with_trailer(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                [("error-code", "sf.pubsub.fetch.replayid.corrupted")],
+            ),
+            [make_event(topic=TOPIC, replay_id=REPLAY_ID_1)],
+        ]
+    )
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(topics=[TOPIC], expired_replay_fallback={"/data/*": "LATEST"}),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+        metrics=metrics,
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        entries = await collect_n(src, state, stop, n=1)
+
+    assert len(entries) == 1
+    assert client.calls[1]["replay_preset"] == preset_for("EARLIEST")
+    assert client.calls[1]["replay_id"] == b""
+    assert (
+        metrics.registry.get_sample_value("sf2loki_pubsub_replay_fallbacks_total", {"topic": TOPIC})
+        == 1.0
+    )
+    errors = [e for e in captured if e["log_level"] == "error"]
+    assert errors
+    assert errors[0]["fallback"] == "EARLIEST"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rules", "topic", "expected_preset"),
+    [
+        # Helm toYaml sorts map keys alphabetically, placing "*" before "/".
+        # Exact topic matches must still beat "*" regardless of map key order.
+        (
+            {"*": "LATEST", "/event/LoginEventStream": "EARLIEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+        (
+            {"*": "LATEST", "/event/LoginEventStream": "EARLIEST"},
+            "/event/Custom__e",
+            "LATEST",
+        ),
+        # Specific wildcard glob beats catch-all "*" even when "*" comes first.
+        (
+            {"*": "LATEST", "/event/*EventStream": "EARLIEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+        (
+            {"*": "LATEST", "/event/*EventStream": "EARLIEST"},
+            "/event/Custom__e",
+            "LATEST",
+        ),
+        # Exact match beats a wildcard with the same literal prefix, even when listed second.
+        (
+            {"/event/LoginEventStream*": "LATEST", "/event/LoginEventStream": "EARLIEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+        # Multi-tier specificity: exact > narrower wildcard > catch-all "*".
+        (
+            {"*": "LATEST", "/event/*": "EARLIEST", "/event/Order_Shipped__e": "LATEST"},
+            "/event/Order_Shipped__e",
+            "LATEST",
+        ),
+        (
+            {"*": "LATEST", "/event/*": "EARLIEST", "/event/Order_Shipped__e": "LATEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+        (
+            {"*": "LATEST", "/event/*": "EARLIEST", "/event/Order_Shipped__e": "LATEST"},
+            "/data/AccountChangeEvent",
+            "LATEST",
+        ),
+        # Character class [...] counts as a wildcard, not literal characters.
+        (
+            {"/event/[LA]*": "LATEST", "/event/Login*": "EARLIEST"},
+            "/event/LoginEventStream",
+            "EARLIEST",
+        ),
+    ],
+    ids=[
+        "helm-sorted-exact-rtem-beats-star",
+        "helm-sorted-star-catches-custom-pe",
+        "helm-sorted-eventstream-glob-beats-star",
+        "helm-sorted-star-catches-non-eventstream",
+        "exact-beats-prefix-wildcard",
+        "three-tier-exact-wins",
+        "three-tier-narrow-glob-wins",
+        "three-tier-star-wins",
+        "literal-prefix-beats-char-class",
+    ],
+)
+async def test_expired_replay_fallback_most_specific_glob_wins(
+    rules: dict[str, str], topic: str, expected_preset: str
+) -> None:
+    """Most specific matching glob wins regardless of map key order (survives Helm toYaml)."""
+    stored_b64 = base64.b64encode(STORED_REPLAY_ID).decode("ascii")
+    state = FakeCheckpointStore({f"pubsub:{topic}": stored_b64})
+    stop = asyncio.Event()
+    client = ScriptedClient(
+        [
+            _rpc_error_with_trailer(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                [("error-code", "sf.pubsub.fetch.replayid.corrupted")],
+            ),
+            [make_event(topic=topic, replay_id=REPLAY_ID_1)],
+        ]
+    )
+    src = PubSubSource(
+        make_cfg(topics=[topic], expired_replay_fallback=rules),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+    )
+
+    entries = await collect_n(src, state, stop, n=1)
+
+    assert len(entries) == 1
+    assert client.calls[1]["replay_preset"] == preset_for(expected_preset)
+    assert client.calls[1]["replay_id"] == b""
+
+
+@pytest.mark.asyncio
+async def test_trailer_not_confirming_corruption_still_keeps_position_with_latest_fallback() -> (
+    None
+):
+    """An unconfirmed INVALID_ARGUMENT trailer must still keep CUSTOM + replay_id
+    even when expired_replay_fallback maps the topic to LATEST."""
+    cdc_topic = "/data/AccountChangeEvent"
+    stored_b64 = base64.b64encode(STORED_REPLAY_ID).decode("ascii")
+    state = FakeCheckpointStore({f"pubsub:{cdc_topic}": stored_b64})
+    stop = asyncio.Event()
+    client = ScriptedClient(
+        [
+            _rpc_error_with_trailer(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                [("error-message", "num_requested must be positive")],
+            ),
+            [make_event(topic=cdc_topic, replay_id=REPLAY_ID_1)],
+        ]
+    )
+    metrics = Metrics()
+    src = PubSubSource(
+        make_cfg(topics=[cdc_topic], expired_replay_fallback={"*": "LATEST"}),
+        client,  # type: ignore[arg-type]
+        sm_fields=[],
+        reconnect_backoff=0.01,
+        metrics=metrics,
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        entries = await collect_n(src, state, stop, n=1)
+
+    assert len(entries) == 1
+    assert client.calls[1]["replay_preset"] == preset_for("CUSTOM")
+    assert client.calls[1]["replay_id"] == STORED_REPLAY_ID
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_pubsub_replay_fallbacks_total", {"topic": cdc_topic}
+        )
+        is None
+    )
+    errors = [e for e in captured if e["log_level"] == "error"]
+    assert errors
     assert "does not confirm" in errors[0]["event"]
 
 

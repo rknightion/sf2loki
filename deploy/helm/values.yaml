@@ -342,6 +342,7 @@ config:
 #           endpoint: api.pubsub.salesforce.com:7443  # Pub/Sub API gRPC endpoint.
 #           default_num_requested: 100  # Flow-control batch size (1-100; Salesforce clamps at 100 and returns INVALID_ARGUMENT when over-asked).
 #           replay_preset: CUSTOM  # Replay position; falls back to LATEST when no stored replay_id.
+#           expired_replay_fallback: {}  # Fallback replay preset when Salesforce rejects a stored replay_id as expired or corrupt: topic glob -> EARLIEST | LATEST, most specific matching glob wins (exact matches beat wildcards, longer literal patterns beat '*'; safe under Helm toYaml key sorting). Unmatched topics default to EARLIEST (safe for RTEM streams, which do not consume DailyDeliveredPlatformEvents). Set LATEST for custom platform event or CDC topics (e.g. {"/data/*": LATEST, "/event/*__e": LATEST} or {"*": LATEST}) to skip past an aged-out cursor rather than replaying up to 72h of backlog. Ignored for managed_subscriptions (Salesforce uses errorRecoveryReplay).
 #           topics: [/event/LoginEventStream, /event/ApiAnomalyEvent]  # Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply.
 #           include: ["*"]  # Operator inclusion globs applied to discovered/explicit topics.
 #           exclude: []  # Operator exclusion globs applied to discovered/explicit topics.
@@ -507,6 +508,7 @@ config:
       endpoint: api.pubsub.salesforce.com:7443  # Pub/Sub API gRPC endpoint.
       default_num_requested: 100  # Flow-control batch size (1-100; Salesforce clamps at 100 and returns INVALID_ARGUMENT when over-asked).
       replay_preset: CUSTOM  # Replay position; falls back to LATEST when no stored replay_id.
+      expired_replay_fallback: {}  # Fallback replay preset when Salesforce rejects a stored replay_id as expired or corrupt: topic glob -> EARLIEST | LATEST, most specific matching glob wins (exact matches beat wildcards, longer literal patterns beat '*'; safe under Helm toYaml key sorting). Unmatched topics default to EARLIEST (safe for RTEM streams, which do not consume DailyDeliveredPlatformEvents). Set LATEST for custom platform event or CDC topics (e.g. {"/data/*": LATEST, "/event/*__e": LATEST} or {"*": LATEST}) to skip past an aged-out cursor rather than replaying up to 72h of backlog. Ignored for managed_subscriptions (Salesforce uses errorRecoveryReplay).
       topics: [/event/LoginEventStream, /event/ApiAnomalyEvent]  # Explicit topics, or "*" to discover RTEM *EventStream channels and *Event channels with a matching *EventStore. Include/exclude filters apply.
       include: ["*"]  # Operator inclusion globs applied to discovered/explicit topics.
       exclude: []  # Operator exclusion globs applied to discovered/explicit topics.

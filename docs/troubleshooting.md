@@ -72,6 +72,12 @@ Mitigations:
   delivery consumption.
 - **Platform Events add-on licence:** increases delivery capacity and adds
   `MonthlyPlatformEventsUsageEntitlement`.
+- **Prevent post-outage replay storms on quota-constrained topics:** if a delivery-limit outage
+  lasts beyond Salesforce's roughly 72-hour replay window, the default `EARLIEST` fallback requests
+  up to 72 hours of backlog at once and can immediately re-exhaust the rolling 24-hour quota. Set
+  `sources.pubsub.expired_replay_fallback` to `LATEST` for custom platform event or CDC topic globs
+  (for example `{"/data/*": LATEST, "/event/*__e": LATEST}`) while keeping `EARLIEST` for RTEM
+  streams. See [Expired replay id fallback](sources/pubsub.md#expired-replay-id-fallback).
 
 !!! note "Salesforce Known Issue `W-15085889`"
     The Salesforce Pub/Sub API has a known issue (`W-15085889`) where

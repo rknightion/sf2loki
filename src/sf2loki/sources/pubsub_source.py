@@ -100,6 +100,42 @@ _DELIVERY_LIMIT_ERROR_CODE = "sfdc.platform.eventbus.grpc.subscription.limit.exc
 _BRIDGE_ENTRY_OVERHEAD = 64
 
 
+def _glob_specificity(pattern: str) -> tuple[bool, int, int]:
+    """Rank matching fnmatch globs by specificity, independent of dict key order.
+
+    Returns ``(is_exact, literal_chars, pattern_len)``: exact topic strings
+    beat any wildcard, and among wildcards more literal characters beat fewer
+    (with pattern length, then map order via ``max``, breaking ties). Keeps
+    specific rules ahead of ``"*"`` even after Helm's ``toYaml`` sorts keys.
+    """
+    literals = 0
+    has_wildcard = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch in ("*", "?"):
+            has_wildcard = True
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "!":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            close = pattern.find("]", j)
+            if close == -1:
+                literals += 1
+                i += 1
+            else:
+                has_wildcard = True
+                i = close + 1
+        else:
+            literals += 1
+            i += 1
+    return (not has_wildcard, literals, n)
+
+
 def filter_topics(cfg: PubSubConfig, topics: Sequence[str]) -> list[str]:
     """De-dupe topics and apply include/exclude globs in order; omit the wildcard marker."""
     seen: set[str] = set()
@@ -758,8 +794,8 @@ class PubSubSource:
                             # replay-id corruption/expiry — some OTHER
                             # INVALID_ARGUMENT while resuming (e.g. a
                             # malformed subscribe argument after a client/API
-                            # change). Re-draining from EARLIEST here would be
-                            # a large, silent, misattributed re-ingest.
+                            # change). Discarding the cursor here would either
+                            # re-drain up to 72h or skip live events silently.
                             # Retry normally, keeping the replay position.
                             self._metrics.pubsub_stream_errors.labels(
                                 topic=topic, reason="invalid_argument"
@@ -768,7 +804,7 @@ class PubSubSource:
                                 "pubsub subscribe rejected with INVALID_ARGUMENT while "
                                 "resuming, but the error trailer does not confirm replay-id "
                                 "corruption/expiry; retrying with backoff and keeping the "
-                                "replay position (NOT falling back to EARLIEST)",
+                                "replay position (NOT falling back)",
                                 topic=topic,
                                 error=repr(exc),
                                 backoff=backoff,
@@ -781,23 +817,37 @@ class PubSubSource:
                             # corrupt replay id with INVALID_ARGUMENT.
                             # Retrying with the same dead id would loop
                             # forever, a permanent silent outage. Discard it
-                            # and restart from EARLIEST: bounded (≤72h)
-                            # duplicates that Loki's byte-identical dedup
-                            # collapses. Never LATEST — that guarantees loss.
+                            # and restart from the topic's configured fallback:
+                            # EARLIEST by default (safe for RTEM; bounded <=72h
+                            # overlap that Loki dedup collapses), or LATEST when
+                            # configured to avoid re-exhausting delivery limits.
                             self._metrics.pubsub_stream_errors.labels(
                                 topic=topic, reason="invalid_replay_id"
                             ).inc()
-                            log.error(
-                                "pubsub replay id rejected (expired or corrupt); falling back "
-                                "to EARLIEST — possible data gap if the id aged out of "
-                                "Salesforce's 72h retention; up to 72h of events may be "
-                                "re-delivered",
-                                topic=topic,
-                                error=repr(exc),
-                            )
+                            fallback = self._expired_replay_fallback(topic)
+                            if fallback == "LATEST":
+                                log.error(
+                                    "pubsub replay id rejected (expired or corrupt); falling back "
+                                    "to LATEST (configured expired_replay_fallback) - deliberate "
+                                    "data gap for events since the expired cursor to avoid "
+                                    "replaying up to 72h of backlog",
+                                    topic=topic,
+                                    fallback=fallback,
+                                    error=repr(exc),
+                                )
+                            else:
+                                log.error(
+                                    "pubsub replay id rejected (expired or corrupt); falling back "
+                                    "to EARLIEST - possible data gap if the id aged out of "
+                                    "Salesforce's 72h retention; up to 72h of events may be "
+                                    "re-delivered",
+                                    topic=topic,
+                                    fallback=fallback,
+                                    error=repr(exc),
+                                )
                             self._metrics.pubsub_replay_fallbacks.labels(topic=topic).inc()
                             replay_id = b""
-                            preset = preset_for("EARLIEST")
+                            preset = preset_for(fallback)
                     elif self._is_invalid_argument(exc):
                         # INVALID_ARGUMENT with no replay id in play is a
                         # genuine config error (e.g. bad num_requested).
@@ -1117,6 +1167,18 @@ class PubSubSource:
             if fnmatch.fnmatchcase(topic, pattern):
                 return rate
         return 1.0
+
+    def _expired_replay_fallback(self, topic: str) -> Literal["EARLIEST", "LATEST"]:
+        """Fallback preset for an expired replay_id: most specific glob wins, else EARLIEST."""
+        matches = [
+            (pattern, preset)
+            for pattern, preset in self._cfg.expired_replay_fallback.items()
+            if fnmatch.fnmatchcase(topic, pattern)
+        ]
+        if not matches:
+            return "EARLIEST"
+        _, preset = max(matches, key=lambda item: _glob_specificity(item[0]))
+        return preset
 
     def _shape_event(self, topic: str, ev: DecodedEvent) -> LogEntry:
         """Apply transforms then sampling, returning a full or checkpoint-only entry.
