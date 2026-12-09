@@ -625,6 +625,80 @@ async def test_commit_updates_watermark_ts_for_eventlog_objects_key() -> None:
     assert val is not None and abs(val - expected) < 1.0
 
 
+@pytest.mark.parametrize(
+    "checkpoint_value",
+    [
+        pytest.param(
+            json.dumps({"ids": ["001xx000003DGbYAAW"], "last_ts": "2024-06-01T12:00:00.000Z"}),
+            id="asc",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "last_ts": "2024-06-01T12:00:00.000Z",
+                    "ids": [],
+                    "event_identifiers": ["ev-1", "ev-2"],
+                }
+            ),
+            id="big-object",
+        ),
+    ],
+)
+async def test_commit_updates_watermark_ts_for_eventlog_objects_json_checkpoint(
+    checkpoint_value: str,
+) -> None:
+    src = FakeSource([_entry("eventlog_objects:LoginEvent", checkpoint_value)])
+    sink = FakeSink()
+    state = FakeState()
+    metrics = Metrics()
+    pipe = Pipeline(sources=[src], sink=sink, state=state, batch=_batch_cfg(), metrics=metrics)
+
+    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+
+    val = metrics.registry.get_sample_value(
+        "sf2loki_watermark_timestamp_seconds",
+        {"source": "eventlog_objects", "object": "LoginEvent"},
+    )
+    expected = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC).timestamp()
+    assert val == expected
+
+
+@pytest.mark.parametrize(
+    "checkpoint_value",
+    [
+        pytest.param("123", id="json-int"),
+        pytest.param("[1, 2]", id="json-list"),
+        pytest.param("null", id="json-null"),
+        pytest.param('"2024-06-01T12:00:00Z"', id="json-string"),
+        pytest.param("{}", id="missing-last-ts"),
+        pytest.param('{"ids": ["001xx000003DGbYAAW"]}', id="ids-without-last-ts"),
+        pytest.param('{"last_ts": null}', id="null-last-ts"),
+        pytest.param('{"last_ts": 20240601}', id="non-string-last-ts"),
+        pytest.param('{"last_ts": ""}', id="empty-last-ts"),
+        pytest.param('{"last_ts": "not-a-timestamp"}', id="invalid-last-ts"),
+        pytest.param("not-json-or-timestamp", id="unparseable"),
+    ],
+)
+async def test_commit_eventlog_objects_watermark_falls_back_to_now_on_invalid_payload(
+    checkpoint_value: str,
+) -> None:
+    src = FakeSource([_entry("eventlog_objects:LoginEvent", checkpoint_value)])
+    sink = FakeSink()
+    state = FakeState()
+    metrics = Metrics()
+    pipe = Pipeline(sources=[src], sink=sink, state=state, batch=_batch_cfg(), metrics=metrics)
+
+    before = datetime.now(UTC).timestamp() - 1.0
+    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+    after = datetime.now(UTC).timestamp() + 1.0
+
+    val = metrics.registry.get_sample_value(
+        "sf2loki_watermark_timestamp_seconds",
+        {"source": "eventlog_objects", "object": "LoginEvent"},
+    )
+    assert val is not None and before <= val <= after
+
+
 async def test_flush_retry_loop_is_stop_aware(
     monkeypatch: pytest.MonkeyPatch, wait_until: WaitUntil
 ) -> None:
