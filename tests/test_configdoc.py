@@ -169,6 +169,11 @@ def test_reference_markdown_uses_real_defaults_and_unwraps_annotated():
                 rows[(current_section, parts[0].strip("`"))] = parts[1:4]
 
     assert rows[("PubSubConfig", "topics")][1] == "[]"
+    assert rows[("PubSubConfig", "expired_replay_fallback")] == [
+        "`dict[str, Literal['EARLIEST', 'LATEST']]`",
+        "{}",
+        "no",
+    ]
     assert rows[("PubSubConfig", "sample")] == ["`dict[str, float]`", "{}", "no"]
     assert rows[("LokiConfig", "labels")][1] == "{}"
     assert rows[("TelemetryConfig", "endpoint")][1] == '""'

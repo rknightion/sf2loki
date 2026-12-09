@@ -1263,3 +1263,50 @@ def test_salesforce_limits_enabled_default_per_org_in_multi_org() -> None:
         "pubsub-disabled": False,
         "pubsub-empty": False,
     }
+
+
+# ---------------------------------------------------------------------------
+# pubsub.expired_replay_fallback (#696)
+# ---------------------------------------------------------------------------
+
+
+def test_pubsub_expired_replay_fallback_defaults_empty_and_accepts_glob_map() -> None:
+    from sf2loki.config import PubSubConfig
+
+    assert PubSubConfig().expired_replay_fallback == {}
+    cfg = PubSubConfig(
+        expired_replay_fallback={
+            "/event/LoginEventStream": "EARLIEST",
+            "/data/*": "LATEST",
+            "/event/*__e": "LATEST",
+        }
+    )
+    assert cfg.expired_replay_fallback == {
+        "/event/LoginEventStream": "EARLIEST",
+        "/data/*": "LATEST",
+        "/event/*__e": "LATEST",
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"/data/*": "CUSTOM"},
+        {"/data/*": "latest"},
+        {"*": "INVALID"},
+        "LATEST",
+    ],
+    ids=["custom-rejected", "lowercase-rejected", "unknown-string-rejected", "scalar-rejected"],
+)
+def test_pubsub_expired_replay_fallback_rejects_invalid_values(value: object) -> None:
+    from sf2loki.config import PubSubConfig
+
+    with pytest.raises(ValidationError):
+        PubSubConfig(expired_replay_fallback=value)  # type: ignore[arg-type]
+
+
+def test_pubsub_expired_replay_fallback_coexists_with_managed_subscriptions() -> None:
+    from sf2loki.config import PubSubConfig
+
+    cfg = PubSubConfig(**_managed(expired_replay_fallback={"*": "LATEST"}))  # type: ignore[arg-type]
+    assert cfg.expired_replay_fallback == {"*": "LATEST"}

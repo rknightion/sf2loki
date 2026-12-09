@@ -51,6 +51,7 @@ explicitly configured topics.
 | `topics` | `[]` | Explicit topics, or `["*"]` for [wildcard discovery](#wildcard-discovery). |
 | `include` / `exclude` | `["*"]` / `[]` | Operator glob filters applied to discovered/explicit topics. |
 | `replay_preset` | `CUSTOM` | `LATEST` \| `EARLIEST` \| `CUSTOM`; falls back to `LATEST` when no stored `replay_id` exists. |
+| `expired_replay_fallback` | `{}` | Topic glob -> `EARLIEST` \| `LATEST` (first matching glob wins, unmatched defaults to `EARLIEST`) when Salesforce rejects a stored `replay_id` as expired or corrupt. See [Expired replay id fallback](#expired-replay-id-fallback). |
 | `rediscovery_interval` | `1h` | How often wildcard discovery re-runs while the process is up; `0` discovers only at startup. |
 | `default_num_requested` | `100` | Flow-control credit batch size (1–100). |
 | `bridge_max_bytes` | `134217728` (128 MiB) | Byte budget for the internal topic→pipeline bridge queue; `0` disables. |
@@ -60,6 +61,52 @@ explicitly configured topics.
 
 `replay_preset: EARLIEST` is a one-time catch-up tool (Salesforce retains roughly 72h of replay
 history for standard streams) — leave deployments on `LATEST`/`CUSTOM` day to day.
+
+## Expired replay id fallback
+
+When Salesforce rejects a stored `replay_id` as expired (older than the roughly 72-hour retention
+window) or corrupt (`INVALID_ARGUMENT` with `replayid.corrupted`), sf2loki discards the dead cursor,
+logs at `ERROR`, increments `sf2loki_pubsub_replay_fallbacks`, and resubscribes using the topic's
+configured `expired_replay_fallback` preset.
+
+By default (`expired_replay_fallback: {}`), every topic falls back to `EARLIEST`. That is safe for
+RTEM monitoring streams because they do not consume `DailyDeliveredPlatformEvents` and Loki's
+deduplication collapses re-delivered events. For custom platform events and Change Data Capture
+topics subject to a tight rolling 24-hour delivery allocation, falling back to `EARLIEST` after a
+long outage requests up to 72 hours of backlog at once and can immediately re-exhaust the quota.
+
+Configure `expired_replay_fallback` as a topic-glob map (`fnmatch` case-sensitive, first matching
+glob wins, unmatched topics stay on `EARLIEST`) to opt quota-constrained topics into `LATEST`. Put
+more specific globs before broader ones, and quote YAML keys starting with `*` so YAML does not
+parse `*` as an alias:
+
+```yaml
+sources:
+  pubsub:
+    topics:
+      - "*"
+      - /event/Order_Shipped__e
+      - /data/AccountChangeEvent
+    expired_replay_fallback:
+      "/data/*": LATEST
+      "/event/*__e": LATEST
+```
+
+To use `LATEST` for all topics except specific RTEM streams:
+
+```yaml
+sources:
+  pubsub:
+    expired_replay_fallback:
+      "/event/LoginEventStream": EARLIEST
+      "*": LATEST
+```
+
+Trade-off: `LATEST` prevents a post-outage replay storm at the cost of a deliberate data gap for
+events published between the expired cursor and reconnect. Both `EARLIEST` and `LATEST` fallbacks
+log at `ERROR` (including `fallback=<preset>`) and increment `sf2loki_pubsub_replay_fallbacks`.
+`expired_replay_fallback` applies only to unmanaged `Subscribe` topics; managed subscriptions use
+Salesforce's own `errorRecoveryReplay` setting.
 
 ## Managed subscriptions (Beta)
 
@@ -132,8 +179,8 @@ committed. Salesforce sends them again after the restart: delivery is at-least-o
 ### What changes and what does not
 
 - The start position comes from the subscription's `defaultReplay`, and an expired cursor from
-  its `errorRecoveryReplay`. `replay_preset` and the checkpoint store play no part for a
-  managed topic, and no `pubsub:<topic>` checkpoint is written for it.
+  its `errorRecoveryReplay`. `replay_preset`, `expired_replay_fallback` and the checkpoint store
+  play no part for a managed topic, and no `pubsub:<topic>` checkpoint is written for it.
 - A managed subscription belongs to one client: Salesforce does not share it between clients
   for the same org, so it is not a consumer group. Run one active instance per subscription;
   [high availability](../deployment/high-availability.md) stays active-passive. Fencing covers
@@ -185,8 +232,10 @@ sources:
     Unlike the RTEM monitoring streams, custom platform events and CDC events count against your
     org's event-delivery / event-publishing allocations. A busy CDC object (every `Account`
     write, for example) can dwarf RTEM volume — subscribe to the specific channels you need
-    rather than `"*"`, and use `sources.pubsub.sample` if one channel is still too hot. See
-    [Cost Controls](cost-controls.md) for the sink-side ceiling.
+    rather than `"*"`, use `sources.pubsub.sample` if one channel is still too hot, and consider
+    `sources.pubsub.expired_replay_fallback` set to `LATEST` for those channels so a long outage
+    does not trigger a 72-hour replay storm. See [Cost Controls](cost-controls.md) for the
+    sink-side ceiling.
 
 !!! note "CDC bitmap fields ship unexpanded"
     `/data/…ChangeEvent` payloads carry `ChangeEventHeader.changedFields` / `nulledFields` as
