@@ -233,9 +233,11 @@ class _MetricsView:
 
     def __init__(self, reader: InMemoryMetricReader) -> None:
         self._reader = reader
-        # (instrument_name, sorted-attrs) -> {field: value}. Merged across reads
-        # because get_metrics_data() is destructive for gauges (a second collect
-        # with no new measurement returns nothing), so we retain last-seen values.
+        # (instrument_name, sorted-attrs) -> {field: value}. On locked
+        # opentelemetry-sdk 1.46.1, cumulative gauges keep exporting their
+        # last written value on every collection (see
+        # docs/observability/metrics.md); _cache retains last-seen samples
+        # across test reads for uniform lookup.
         self._cache: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, float]] = {}
 
     @staticmethod

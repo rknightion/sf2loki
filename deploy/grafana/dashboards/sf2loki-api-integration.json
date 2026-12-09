@@ -391,8 +391,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "min(sf2loki_salesforce_limit_remaining{job=\"$job\"} / sf2loki_salesforce_limit_max{job=\"$job\"}) * 100",
-                        "legendFormat": "",
+                        "expr": "min by (org)(sf2loki_salesforce_limit_remaining{job=\"$job\"} / (sf2loki_salesforce_limit_max{job=\"$job\"} > 0)) * 100",
+                        "legendFormat": "{{org}}",
                         "range": false,
                         "instant": true,
                         "datasource": {
@@ -946,7 +946,7 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "max by (limit_name)(sf2loki_salesforce_limit_remaining{job=\"$job\"} / sf2loki_salesforce_limit_max{job=\"$job\"}) * 100",
+                        "expr": "max by (limit_name, org)(sf2loki_salesforce_limit_remaining{job=\"$job\"} / (sf2loki_salesforce_limit_max{job=\"$job\"} > 0)) * 100",
                         "legendFormat": "",
                         "range": false,
                         "instant": true,

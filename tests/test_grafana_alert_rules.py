@@ -296,3 +296,17 @@ def test_connector_health_dashboard_includes_pubsub_health_panels() -> None:
         "sf2loki_pubsub_decode_stalls_total",
     ):
         assert metric in joined, f"{metric} missing from sf2loki-connector-health.json"
+
+
+def test_api_integration_limits_panels_preserve_org_and_filter_zero_max() -> None:
+    dashboard = json.loads((_GRAFANA / "dashboards" / "sf2loki-api-integration.json").read_text())
+    panels_by_id = {
+        element["spec"]["id"]: element["spec"] for element in dashboard["spec"]["elements"].values()
+    }
+    min_expr = panels_by_id[304]["data"]["spec"]["queries"][0]["spec"]["query"]["spec"]["expr"]
+    table_expr = panels_by_id[311]["data"]["spec"]["queries"][0]["spec"]["query"]["spec"]["expr"]
+
+    assert "org" in _group_labels(min_expr, "min")
+    assert {"limit_name", "org"} <= _group_labels(table_expr, "max")
+    for expr in (min_expr, table_expr):
+        assert re.search(r"sf2loki_salesforce_limit_max\{[^}]*\}\s*>\s*0", expr)
