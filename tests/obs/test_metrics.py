@@ -187,3 +187,27 @@ def test_eventlogfile_download_errors_counter() -> None:
         "sf2loki_eventlogfile_download_errors_total", {"reason": "HTTPStatusError"}
     )
     assert val == 1.0
+
+
+def test_pubsub_stream_errors_counter_and_org_proxy() -> None:
+    m = make_metrics()
+    m.for_org("prod").pubsub_stream_errors.labels(
+        topic="/event/LoginEventStream", reason="delivery_limit_exceeded"
+    ).inc()
+    val = m.registry.get_sample_value(
+        "sf2loki_pubsub_stream_errors_total",
+        {"topic": "/event/LoginEventStream", "reason": "delivery_limit_exceeded", "org": "prod"},
+    )
+    assert val == 1.0
+
+
+def test_source_last_healthy_ts_gauge_and_org_proxy() -> None:
+    m = make_metrics()
+    m.for_org("prod").source_last_healthy_ts.labels(
+        source="pubsub", topic="/event/LoginEventStream"
+    ).set(1_700_000_000.0)
+    val = m.registry.get_sample_value(
+        "sf2loki_source_last_healthy_timestamp_seconds",
+        {"source": "pubsub", "topic": "/event/LoginEventStream", "org": "prod"},
+    )
+    assert val == 1_700_000_000.0
