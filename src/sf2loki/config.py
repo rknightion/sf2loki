@@ -11,6 +11,7 @@ import base64
 import fnmatch
 import os
 import re
+from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -405,6 +406,57 @@ class PubSubManagedSubscription(StrictModel):
         return self.developer_name or self.subscription_id or ""
 
 
+def glob_specificity(pattern: str) -> tuple[bool, int, int]:
+    """Rank matching fnmatch globs by specificity, independent of dict key order.
+
+    Returns ``(is_exact, literal_chars, pattern_len)``: exact topic strings
+    beat any wildcard, and among wildcards more literal characters beat fewer
+    (with pattern length, then map order via ``max``, breaking ties). Keeps
+    specific rules ahead of ``"*"`` even after Helm's ``toYaml`` sorts keys.
+    """
+    literals = 0
+    has_wildcard = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch in ("*", "?"):
+            has_wildcard = True
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "!":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            close = pattern.find("]", j)
+            if close == -1:
+                literals += 1
+                i += 1
+            else:
+                has_wildcard = True
+                i = close + 1
+        else:
+            literals += 1
+            i += 1
+    return (not has_wildcard, literals, n)
+
+
+def match_most_specific[T](rules: Mapping[str, T], topic: str, default: T) -> T:
+    """Return the value for the most specific matching ``fnmatch`` glob, else *default*.
+
+    Specificity is ranked by :func:`glob_specificity`; ``max`` keeps the first
+    item on equal keys, so exact ties fall back to map insertion order.
+    """
+    matches = [
+        (pattern, value) for pattern, value in rules.items() if fnmatch.fnmatchcase(topic, pattern)
+    ]
+    if not matches:
+        return default
+    _, value = max(matches, key=lambda item: glob_specificity(item[0]))
+    return value
+
+
 class PubSubConfig(StrictModel):
     """Salesforce Pub/Sub API (real-time event streaming) source."""
 
@@ -466,10 +518,11 @@ class PubSubConfig(StrictModel):
     sample: dict[str, SampleRate] = Field(
         default_factory=dict,
         description=(
-            "Opt-in lossy volume control: topic glob -> keep fraction (0-1], first "
-            "matching glob wins. Sampling is deterministic by replay_id hash, so a "
-            "replay keeps exactly the same rows (Loki dedup stays intact). Sampled-out "
-            "events still advance checkpoints."
+            "Opt-in lossy volume control: topic glob -> keep fraction (0-1], most "
+            "specific matching glob wins (exact matches beat wildcards, longer literal "
+            "patterns beat '*'; safe under Helm toYaml key sorting). Sampling is "
+            "deterministic by replay_id hash, so a replay keeps exactly the same rows "
+            "(Loki dedup stays intact). Sampled-out events still advance checkpoints."
         ),
         examples=[{"/event/ApiEventStream": 0.25}],
     )
@@ -538,9 +591,7 @@ class PubSubConfig(StrictModel):
                 raise ValueError(
                     f"managed topic {sub.topic!r} is filtered out by pubsub.include/exclude"
                 )
-            rate = next(
-                (r for p, r in self.sample.items() if fnmatch.fnmatchcase(sub.topic, p)), 1.0
-            )
+            rate = match_most_specific(self.sample, sub.topic, 1.0)
             if rate < 1.0:
                 raise ValueError(
                     f"managed topic {sub.topic!r} cannot be sampled: a sampled-out record "

@@ -1111,6 +1111,18 @@ def test_pubsub_managed_subscriptions_default_off() -> None:
         ({"topics": ["*"]}, "listed explicitly in pubsub.topics"),
         ({"exclude": ["/event/Order*"]}, "filtered out by pubsub.include/exclude"),
         ({"sample": {"/event/*": 0.5}}, "cannot be sampled"),
+        ({"sample": {"*": 0.5}}, "cannot be sampled"),
+        ({"sample": {_MANAGED_TOPIC: 0.5, "*": 1.0}}, "cannot be sampled"),
+        (
+            {
+                "topics": ["/event/Managed__e"],
+                "managed_subscriptions": [
+                    {"topic": "/event/Managed__e", "developer_name": "sf2loki_managed"}
+                ],
+                "sample": {"/event/Managed__e": 0.5, "*": 1.0},
+            },
+            "cannot be sampled",
+        ),
         (
             {"transforms": [{"action": "drop_row", "match": {"Status": "Test"}}]},
             "drop_row cannot be combined",
@@ -1160,6 +1172,18 @@ def test_pubsub_managed_subscription_accepts_full_sampling_rate() -> None:
 
     cfg = PubSubConfig(**_managed(sample={"/event/*": 1.0}))  # type: ignore[arg-type]
     assert cfg.sample == {"/event/*": 1.0}
+
+
+def test_pubsub_managed_subscription_allows_specific_full_rate_under_helm_sorted_star() -> None:
+    """Helm toYaml sorts '*' before '/', so exact 1.0 must still beat '*' < 1.0."""
+    from sf2loki.config import PubSubConfig
+
+    cfg = PubSubConfig(
+        topics=["/event/Managed__e"],
+        managed_subscriptions=[{"topic": "/event/Managed__e", "developer_name": "sf2loki_managed"}],  # type: ignore[list-item]
+        sample={"*": 0.5, "/event/Managed__e": 1.0},
+    )
+    assert cfg.sample == {"*": 0.5, "/event/Managed__e": 1.0}
 
 
 # ---------------------------------------------------------------------------

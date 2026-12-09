@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 import grpc
 import grpc.aio
 
-from sf2loki.config import PubSubConfig, PubSubManagedSubscription
+from sf2loki.config import PubSubConfig, PubSubManagedSubscription, match_most_specific
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics
@@ -98,57 +98,6 @@ _DELIVERY_LIMIT_ERROR_CODE = "sfdc.platform.eventbus.grpc.subscription.limit.exc
 # here since the bridge queue is upstream of and separate from the pipeline's
 # own byte budget.
 _BRIDGE_ENTRY_OVERHEAD = 64
-
-
-def _glob_specificity(pattern: str) -> tuple[bool, int, int]:
-    """Rank matching fnmatch globs by specificity, independent of dict key order.
-
-    Returns ``(is_exact, literal_chars, pattern_len)``: exact topic strings
-    beat any wildcard, and among wildcards more literal characters beat fewer
-    (with pattern length, then map order via ``max``, breaking ties). Keeps
-    specific rules ahead of ``"*"`` even after Helm's ``toYaml`` sorts keys.
-    """
-    literals = 0
-    has_wildcard = False
-    i = 0
-    n = len(pattern)
-    while i < n:
-        ch = pattern[i]
-        if ch in ("*", "?"):
-            has_wildcard = True
-            i += 1
-        elif ch == "[":
-            j = i + 1
-            if j < n and pattern[j] == "!":
-                j += 1
-            if j < n and pattern[j] == "]":
-                j += 1
-            close = pattern.find("]", j)
-            if close == -1:
-                literals += 1
-                i += 1
-            else:
-                has_wildcard = True
-                i = close + 1
-        else:
-            literals += 1
-            i += 1
-    return (not has_wildcard, literals, n)
-
-
-def _match_most_specific[T](rules: Mapping[str, T], topic: str, default: T) -> T:
-    """Return the value for the most specific matching ``fnmatch`` glob, else *default*.
-
-    Specificity is ranked by :func:`_glob_specificity`; ``max`` keeps the first
-    item on equal keys, so exact ties fall back to map insertion order.
-    """
-    matches = [
-        (pattern, value) for pattern, value in rules.items() if fnmatch.fnmatchcase(topic, pattern)
-    ]
-    if not matches:
-        return default
-    _, value = max(matches, key=lambda item: _glob_specificity(item[0]))
-    return value
 
 
 def filter_topics(cfg: PubSubConfig, topics: Sequence[str]) -> list[str]:
@@ -1178,11 +1127,11 @@ class PubSubSource:
 
     def _sample_rate(self, topic: str) -> float:
         """Keep rate for *topic*: most specific matching ``cfg.sample`` glob wins, else 1.0."""
-        return _match_most_specific(self._cfg.sample, topic, 1.0)
+        return match_most_specific(self._cfg.sample, topic, 1.0)
 
     def _expired_replay_fallback(self, topic: str) -> Literal["EARLIEST", "LATEST"]:
         """Fallback preset for an expired replay_id: most specific glob wins, else EARLIEST."""
-        return _match_most_specific(self._cfg.expired_replay_fallback, topic, "EARLIEST")
+        return match_most_specific(self._cfg.expired_replay_fallback, topic, "EARLIEST")
 
     def _shape_event(self, topic: str, ev: DecodedEvent) -> LogEntry:
         """Apply transforms then sampling, returning a full or checkpoint-only entry.
