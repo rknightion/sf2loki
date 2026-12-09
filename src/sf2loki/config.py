@@ -457,6 +457,16 @@ def match_most_specific[T](rules: Mapping[str, T], topic: str, default: T) -> T:
     return value
 
 
+# SOQL/field identifier safety: object/field/EventType names are bare
+# identifiers (and for SOQL, interpolated into query strings), so restrict them
+# to alphanumeric and underscore characters.
+_SOQL_IDENTIFIER_PATTERN = r"^[A-Za-z0-9_]+$"
+_SOQL_IDENTIFIER_RE = re.compile(_SOQL_IDENTIFIER_PATTERN)
+# Explicit SELECT lists may also traverse relationships via dot-separated
+# identifiers (e.g. Log__r.Name); \A...\Z rejects trailing newlines as well.
+_SOQL_FIELD_PATH_RE = re.compile(r"\A[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\Z")
+
+
 class PubSubConfig(StrictModel):
     """Salesforce Pub/Sub API (real-time event streaming) source."""
 
@@ -534,6 +544,24 @@ class PubSubConfig(StrictModel):
         ),
         json_schema_extra={"doc_list_example_commented": True},
     )
+    omit_nulls: bool = Field(
+        default=False,
+        description=(
+            "Strip top-level fields with null values from the emitted JSON log line "
+            "without affecting structured_metadata or level derivation."
+        ),
+    )
+    level_field: str | None = Field(
+        default=None,
+        min_length=1,
+        pattern=_SOQL_IDENTIFIER_PATTERN,
+        description=(
+            "Optional field name used to derive the Loki level structured metadata "
+            "(case-insensitive: DEBUG/FINE/FINER/FINEST -> debug, INFO -> info, "
+            "WARN/WARNING -> warn, ERROR/FATAL/CRITICAL/SEVERE -> error; falls back "
+            "to standard status fields if missing or unrecognised)."
+        ),
+    )
     bridge_max_bytes: int = Field(
         default=134_217_728,
         ge=0,
@@ -603,16 +631,6 @@ class PubSubConfig(StrictModel):
                 "a dropped record holds the managed cursor, so no later record would commit"
             )
         return self
-
-
-# SOQL identifier safety: object/field/EventType names are interpolated into
-# SOQL query strings, so restrict them to bare identifiers — a stray quote
-# would otherwise surface as a runtime MALFORMED_QUERY crash mid-poll.
-_SOQL_IDENTIFIER_PATTERN = r"^[A-Za-z0-9_]+$"
-_SOQL_IDENTIFIER_RE = re.compile(_SOQL_IDENTIFIER_PATTERN)
-# Explicit SELECT lists may also traverse relationships via dot-separated
-# identifiers (e.g. Log__r.Name); \A...\Z rejects trailing newlines as well.
-_SOQL_FIELD_PATH_RE = re.compile(r"\A[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\Z")
 
 
 class EventLogObjectConfig(StrictModel):

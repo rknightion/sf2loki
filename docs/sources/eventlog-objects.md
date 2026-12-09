@@ -204,8 +204,8 @@ dropped server-side and do not consume `DailyDeliveredPlatformEvents`.
 |---|---|---|
 | Latency | `poll_interval` + `settle_window` (minutes) | Seconds |
 | Allocation cost | `DailyApiRequests` only (0 event deliveries) | Matched events count against `DailyDeliveredPlatformEvents` |
-| Typical line size | ~720 B (explicit `fields` + `omit_nulls: true`) | ~6.5 KB (full `LogEntryEvent__e` Avro payload, ~184 keys) |
-| Loki `level` metadata | Mapped from `LoggingLevel__c` via `level_field` | Falls back to `info` (`sources.pubsub` has no `level_field`) |
+| Typical line size | ~720 B (explicit `fields` + `omit_nulls: true`) | Full non-null `LogEntryEvent__e` Avro payload with `omit_nulls: true` (~6.5 KB with all ~184 keys) |
+| Loki `level` metadata | Mapped from `LoggingLevel__c` via `level_field` | Mapped from `LoggingLevel__c` via `level_field: LoggingLevel__c` |
 | Timestamp precision | 1-second (`CreatedDate`) | Millisecond (epoch-ms `CreatedDate`) |
 | Correlation field names | `LogTransactionId__c`, `EntryScenarioText__c` | `TransactionId__c`, `EntryScenario__c` |
 
