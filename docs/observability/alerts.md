@@ -90,12 +90,16 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
   `k8s_namespace_name`, `service_namespace`) so independent deployments do not mask
   stalls or dilute failure rates. PromQL silently omits grouping labels that are not
   present on a series, so single-deployment and single-org setups still match.
-- **HA leadership (`sf2loki-leader-anomaly`)**: groups by deployment labels
+- **HA leadership (`sf2loki-leader-anomaly` and `sf2loki-no-recent-push`)**:
+  `sf2loki-leader-anomaly` groups by deployment labels
   (`job`, `deployment_environment_name`, `deployment_environment`, `k8s_cluster_name`,
   `k8s_namespace_name`, `service_namespace`) and intentionally omits `instance` so
   an active-passive HA pair sums to `1` while separate deployments stay isolated. Set
   `service.telemetry.resource_attributes` (for example `deployment.environment.name` or
   `service.namespace`) if multiple independent deployments share one Grafana stack.
+  `sf2loki-no-recent-push` restricts evaluation to active leaders
+  (`last_over_time(sf2loki_leader[30m]) == 1`) so a demoted HA standby whose push
+  gauge stays static after failover does not false-alert.
 - **Operational limits filter (`sf2loki-api-limit-low`)**: Salesforce `/limits` returns
   40 to 60 quotas, many of which are unused or have `Max == 0`. The rule filters
   `sf2loki_salesforce_limit_max > 0` and scopes `limit_name` to operational quotas

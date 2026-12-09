@@ -102,6 +102,12 @@ def test_push_alerts_group_by_instance_and_deployment(rule_name: str, op: str) -
     assert {"job", "instance", "deployment_environment_name", "k8s_cluster_name"} <= grouped
 
 
+def test_no_recent_push_filters_to_active_leaders() -> None:
+    rule = yaml.safe_load((_ALERTS / "sf2loki-no-recent-push.yaml").read_text())["spec"]
+    expr = rule["expressions"]["A"]["model"]["expr"]
+    assert re.search(r'last_over_time\(sf2loki_leader\{job="sf2loki"\}\[30m\]\)\s*==\s*1', expr)
+
+
 def test_leader_anomaly_groups_by_deployment_without_instance() -> None:
     rule = yaml.safe_load((_ALERTS / "sf2loki-leader-anomaly.yaml").read_text())["spec"]
     expr = rule["expressions"]["A"]["model"]["expr"]

@@ -392,7 +392,7 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "time() - max by (job, instance, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (max_over_time(sf2loki_last_push_success_timestamp_seconds{job=\"$job\"}[30m]))",
+                        "expr": "time() - max by (job, instance, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (max_over_time(sf2loki_last_push_success_timestamp_seconds{job=\"$job\"}[30m]) and (last_over_time(sf2loki_leader{job=\"$job\"}[30m]) == 1))",
                         "legendFormat": "",
                         "range": true,
                         "instant": false,
