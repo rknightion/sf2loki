@@ -177,3 +177,122 @@ def test_connector_health_dashboard_includes_poller_and_stall_panels() -> None:
     assert "sf2loki_soql_poll_errors_total" in joined
     assert "sf2loki_watermark_stalls_total" in joined
     assert "sf2loki_salesforce_limits_poll_errors_total" in joined
+
+
+def _duration_seconds(value: str) -> int:
+    match = re.fullmatch(r"(\d+)([smh])", value)
+    assert match is not None, f"unexpected duration format: {value!r}"
+    unit = {"s": 1, "m": 60, "h": 3600}[match.group(2)]
+    return int(match.group(1)) * unit
+
+
+@pytest.mark.parametrize(
+    ("rule_name", "metric", "op", "required_labels", "min_for_seconds"),
+    [
+        (
+            "sf2loki-pubsub-topic-stale",
+            "sf2loki_source_last_healthy_timestamp_seconds",
+            "max",
+            {
+                "job",
+                "org",
+                "source",
+                "topic",
+                "deployment_environment_name",
+                "deployment_environment",
+                "k8s_cluster_name",
+                "k8s_namespace_name",
+                "service_namespace",
+            },
+            600,
+        ),
+        (
+            "sf2loki-pubsub-stream-down",
+            "sf2loki_pubsub_stream_up",
+            "max",
+            {
+                "job",
+                "org",
+                "topic",
+                "deployment_environment_name",
+                "deployment_environment",
+                "k8s_cluster_name",
+                "k8s_namespace_name",
+                "service_namespace",
+            },
+            600,
+        ),
+        (
+            "sf2loki-pubsub-delivery-limit",
+            "sf2loki_pubsub_stream_errors_total",
+            "sum",
+            {
+                "job",
+                "org",
+                "topic",
+                "deployment_environment_name",
+                "deployment_environment",
+                "k8s_cluster_name",
+                "k8s_namespace_name",
+                "service_namespace",
+            },
+            300,
+        ),
+    ],
+)
+def test_pubsub_health_alerts_are_ha_safe_and_preserve_topic_org(
+    rule_name: str,
+    metric: str,
+    op: str,
+    required_labels: set[str],
+    min_for_seconds: int,
+) -> None:
+    path = _ALERTS / f"{rule_name}.yaml"
+    assert path.is_file(), f"missing alert rule {path.name}"
+    rule = yaml.safe_load(path.read_text())["spec"]
+    assert rule["noDataState"] == "Ok"
+    assert _duration_seconds(rule["for"]) >= min_for_seconds
+    expr = rule["expressions"]["A"]["model"]["expr"]
+    assert metric in expr
+    grouped = _group_labels(expr, op)
+    assert required_labels <= grouped
+    # Grouping by instance would false-alert on a demoted HA standby whose OTel
+    # gauges stay frozen at 0 or its pre-failover timestamp.
+    assert "instance" not in grouped
+    annotations_text = " ".join(rule["annotations"].values())
+    assert "$labels.topic" in annotations_text
+    assert "$labels.org" in annotations_text
+
+
+def test_pubsub_delivery_limit_alert_filters_reason_and_clears_when_up() -> None:
+    rule = yaml.safe_load((_ALERTS / "sf2loki-pubsub-delivery-limit.yaml").read_text())["spec"]
+    expr = rule["expressions"]["A"]["model"]["expr"]
+    assert 'reason="delivery_limit_exceeded"' in expr
+    assert "unless on (" in expr
+    assert "sf2loki_pubsub_stream_up" in expr
+
+
+def test_connector_health_dashboard_includes_pubsub_health_panels() -> None:
+    dashboard = json.loads((_GRAFANA / "dashboards" / "sf2loki-connector-health.json").read_text())
+    elements = dashboard["spec"]["elements"]
+    panel_ids = [element["spec"]["id"] for element in elements.values()]
+    assert len(panel_ids) == len(set(panel_ids)), "duplicate panel IDs in connector-health"
+    layout_names = {
+        item["spec"]["element"]["name"] for item in dashboard["spec"]["layout"]["spec"]["items"]
+    }
+    assert layout_names == set(elements), "layout items must match elements 1:1"
+    exprs = [
+        query["spec"]["query"]["spec"]["expr"]
+        for element in elements.values()
+        for query in element["spec"]["data"]["spec"]["queries"]
+    ]
+    joined = "\n".join(exprs)
+    for metric in (
+        "sf2loki_pubsub_stream_up",
+        "sf2loki_source_last_healthy_timestamp_seconds",
+        "sf2loki_pubsub_stream_errors_total",
+        "sf2loki_pubsub_reconnects_total",
+        "sf2loki_pubsub_stream_stalls_total",
+        "sf2loki_pubsub_decode_stalls_total",
+    ):
+        assert metric in joined, f"{metric} missing from sf2loki-connector-health.json"

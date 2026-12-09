@@ -1,0 +1,53 @@
+# Managed by sf2loki. Apply the whole pack with:
+#   gcx resources push -p deploy/grafana/rules/
+# gcx reads ONE resource per file, so each rule is its own file.
+# Datasource UIDs (grafanacloud-logs / grafanacloud-prom) are the Grafana Cloud
+# defaults; on self-hosted Grafana, replace them with your Loki/Prometheus UIDs.
+apiVersion: rules.alerting.grafana.app/v0alpha1
+kind: AlertRule
+metadata:
+  name: sf2loki-pubsub-topic-stale
+  annotations:
+    grafana.app/folder: sf2loki
+spec:
+  title: sf2loki Pub/Sub topic stale
+  trigger:
+    interval: 60s
+  for: 10m
+  noDataState: Ok
+  execErrState: Error
+  labels:
+    severity: warning
+    service: sf2loki
+  annotations:
+    summary: Pub/Sub topic has no recent event or keepalive
+    description: No event or keepalive received on {{ $labels.topic }}{{ if $labels.org }} (org={{ $labels.org }}){{ end }} (source={{ $labels.source }}) for {{ $values.A.Value }}s (above 10m). Check sf2loki_pubsub_stream_errors_total and Salesforce DailyDeliveredPlatformEvents headroom.
+  expressions:
+    A:
+      datasourceUID: grafanacloud-prom
+      relativeTimeRange:
+        from: 15m
+        to: 0s
+      model:
+        refId: A
+        expr: time() - max by (job, org, source, topic, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (last_over_time(sf2loki_source_last_healthy_timestamp_seconds{job="sf2loki"}[15m]))
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: grafanacloud-prom
+    C:
+      source: true
+      datasourceUID: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 600
