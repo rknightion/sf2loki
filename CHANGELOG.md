@@ -1,5 +1,30 @@
 # Changelog
 
+## [2.1.0](https://github.com/rknightion/sf2loki/compare/v2.0.0...v2.1.0) (2026-12-09)
+
+
+### Features
+
+* **eventlog_objects:** support explicit field selection, null stripping, and custom level mapping ([#700](https://github.com/rknightion/sf2loki/issues/700)) ([291cdfc](https://github.com/rknightion/sf2loki/commit/291cdfcc27b5a33aa7ccbda37e70cea2b04f023b))
+* **pubsub:** add optional omit_nulls and level_field parity with eventlog_objects ([#717](https://github.com/rknightion/sf2loki/issues/717)) ([e249796](https://github.com/rknightion/sf2loki/commit/e24979648b1d69efe6d7260c492e4fe8f204c8a9))
+* **pubsub:** add per-topic expired_replay_fallback config ([#706](https://github.com/rknightion/sf2loki/issues/706)) ([032563f](https://github.com/rknightion/sf2loki/commit/032563f1befebb298cb3503bbd1172fcc173b0ce))
+
+
+### Bug Fixes
+
+* **configdoc:** keep Helm values on schema defaults, quote dict keys, and escape Markdown pipes ([#714](https://github.com/rknightion/sf2loki/issues/714)) ([5153fa4](https://github.com/rknightion/sf2loki/commit/5153fa4fc2366969a781d99da5b299211393e00a))
+* **deps:** update dependency ty to v1.3.0 ([#684](https://github.com/rknightion/sf2loki/issues/684)) ([ab6532f](https://github.com/rknightion/sf2loki/commit/ab6532fe4856127f2427a4d1784bce7c5ee8af00))
+* **obs:** group api-integration limits panels by org and fix stale metrics comment ([#712](https://github.com/rknightion/sf2loki/issues/712)) ([029be3a](https://github.com/rknightion/sf2loki/commit/029be3a527d48ae60827be80aa38ca31b681af9f))
+* **obs:** group Grafana alerts by org/deployment/limit, alert poller failures, and emit org on pipeline metrics ([#702](https://github.com/rknightion/sf2loki/issues/702)) ([bc4721a](https://github.com/rknightion/sf2loki/commit/bc4721a3a61ff357fea2504f98dbf89fea3ef960))
+* **obs:** parse JSON last_ts for eventlog_objects watermark metric ([#699](https://github.com/rknightion/sf2loki/issues/699)) ([e50a681](https://github.com/rknightion/sf2loki/commit/e50a681885d00c01e1a2b0ebc14e42e448c3e9ce))
+* **pubsub:** classify delivery-limit errors, alert dead topics, and enable limits polling with Pub/Sub ([#705](https://github.com/rknightion/sf2loki/issues/705)) ([64bfdf9](https://github.com/rknightion/sf2loki/commit/64bfdf9319f3ca041f2ba3127ea179da1adfee25))
+* **pubsub:** resolve pubsub.sample by glob specificity across runtime and config validation ([#716](https://github.com/rknightion/sf2loki/issues/716)) ([807b3c5](https://github.com/rknightion/sf2loki/commit/807b3c5fb01a0828ceb0d8fce8a3eff757160dd2))
+
+
+### Documentation
+
+* **presets:** add validated Nebula Logger preset and ingestion guide ([#703](https://github.com/rknightion/sf2loki/issues/703)) ([faef280](https://github.com/rknightion/sf2loki/commit/faef28099956b1d816c12e0dace906194360a6fd))
+
 ## [2.0.0](https://github.com/rknightion/sf2loki/compare/v1.1.0...v2.0.0) (2026-12-06)
 
 
