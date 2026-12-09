@@ -25,7 +25,7 @@ from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 from pydantic_settings import BaseSettings
 
-from sf2loki.config import _DURATION_UNIT_SECONDS, Config
+from sf2loki.config import _DURATION_UNIT_SECONDS, Config, SalesforceConfig
 
 _HEADER = """\
 # sf2loki example configuration.
@@ -110,12 +110,49 @@ def _list_item_model_type(annotation: Any) -> type[BaseModel] | None:
     return None
 
 
-def _resolve_value(field: FieldInfo) -> Any:
-    if field.examples:
+# Fields that carry a blank default only because another mode omits them, yet
+# are required under the model's default mode (SalesforceConfig defaults to
+# auth_mode="jwt_bearer", whose model validator rejects a blank username).
+# Helm values keep their example placeholder so the chart's default config
+# block still validates through Config(...).
+_HELM_DEFAULT_REQUIRED_FIELDS: frozenset[tuple[type[BaseModel], str]] = frozenset(
+    {
+        (SalesforceConfig, "username"),
+    }
+)
+
+# YAML 1.1 reserved scalar literals (case-insensitive) that PyYAML safe_load
+# parses as bool/null/float unless quoted.
+_YAML_RESERVED_SCALARS: frozenset[str] = frozenset(
+    {
+        "null",
+        "~",
+        "true",
+        "false",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "y",
+        "n",
+        ".inf",
+        "+.inf",
+        "-.inf",
+        ".nan",
+    }
+)
+_YAML_LEADING_INDICATORS = "*&!|>%@`'\"-?:[]{},#+"
+_YAML_FLOW_INDICATORS = ",[]{}:#*&!\"'\\?"
+
+
+def _resolve_value(field: FieldInfo, *, prefer_default: bool = False) -> Any:
+    if not prefer_default and field.examples:
         return field.examples[0]
     default = field.get_default(call_default_factory=True)
     if default is not PydanticUndefined:
         return default
+    if field.examples:
+        return field.examples[0]
     # No example, no default (required leaf): type-appropriate stub.
     annotation = _unwrap_optional(field.annotation)
     if annotation is str:
@@ -123,36 +160,49 @@ def _resolve_value(field: FieldInfo) -> Any:
     return None
 
 
-def _fmt_scalar(value: Any) -> str:
+def _needs_yaml_quotes(value: str, *, in_flow: bool = False) -> bool:
+    if not value or value != value.strip():
+        return True
+    if any(ord(ch) < 32 for ch in value):
+        return True
+    if value[0].isdigit() or value[0] in _YAML_LEADING_INDICATORS:
+        return True
+    if value[0] == "." and len(value) > 1 and value[1].isdigit():
+        return True
+    if value.lower() in _YAML_RESERVED_SCALARS:
+        return True
+    if ": " in value or " #" in value or value.endswith(":") or '"' in value or "\\" in value:
+        return True
+    return in_flow and any(ch in _YAML_FLOW_INDICATORS for ch in value)
+
+
+def _fmt_scalar(value: Any, *, in_flow: bool = False) -> str:
     if isinstance(value, timedelta):
         return _fmt_duration(value)
     if isinstance(value, Path):
-        return str(value)
+        text = str(value)
+        if _needs_yaml_quotes(text, in_flow=in_flow):
+            return json.dumps(text, ensure_ascii=False)
+        return text
     if value is None:
         return "null"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
-        if value == "":
-            return '""'
-        # Quote values that YAML would otherwise misparse: leading digit,
-        # reserved scalars, or a leading indicator character (*, &, !, |, >,
-        # %, @, `, ', ", -, ?, :, [, ], {, }, ,, #) that changes YAML's parse.
-        if (
-            value[0].isdigit()
-            or value in {"null", "true", "false", "~"}
-            or value[0] in "*&!|>%@`'\"-?:[]{},#"
-        ):
-            return f'"{value}"'
+        if _needs_yaml_quotes(value, in_flow=in_flow):
+            return json.dumps(value, ensure_ascii=False)
         return value
     if isinstance(value, list):
         if not value:
             return "[]"
-        return "[" + ", ".join(_fmt_scalar(v) for v in value) + "]"
+        return "[" + ", ".join(_fmt_scalar(v, in_flow=True) for v in value) + "]"
     if isinstance(value, dict):
         if not value:
             return "{}"
-        inner = ", ".join(f"{k}: {_fmt_scalar(v)}" for k, v in value.items())
+        inner = ", ".join(
+            f"{_fmt_scalar(k, in_flow=True)}: {_fmt_scalar(v, in_flow=True)}"
+            for k, v in value.items()
+        )
         return "{" + inner + "}"
     return str(value)
 
@@ -226,21 +276,44 @@ def _is_list_example_commented(field: FieldInfo) -> bool:
     return isinstance(extra, dict) and bool(extra.get("doc_list_example_commented"))
 
 
-def _render_field(name: str, field: FieldInfo, indent: str, lines: list[str]) -> None:
+def _render_field(
+    name: str,
+    field: FieldInfo,
+    indent: str,
+    lines: list[str],
+    *,
+    prefer_default: bool = False,
+    model: type[BaseModel] | None = None,
+) -> None:
     if _is_doc_commented(field):
         block: list[str] = []
-        _render_field_block(name, field, indent, block, with_narrative=False)
+        _render_field_block(
+            name,
+            field,
+            indent,
+            block,
+            with_narrative=False,
+            prefer_default=prefer_default,
+            model=model,
+        )
         lines.append(
             f"{indent}# ── alternative to the block above (mutually exclusive — set exactly one); "
             "uncomment to use ──"
         )
         lines.extend("# " + line for line in block)
         return
-    _render_field_block(name, field, indent, lines)
+    _render_field_block(name, field, indent, lines, prefer_default=prefer_default, model=model)
 
 
 def _render_field_block(
-    name: str, field: FieldInfo, indent: str, lines: list[str], with_narrative: bool = True
+    name: str,
+    field: FieldInfo,
+    indent: str,
+    lines: list[str],
+    with_narrative: bool = True,
+    *,
+    prefer_default: bool = False,
+    model: type[BaseModel] | None = None,
 ) -> None:
     annotation = field.annotation
     comment = _first_line(field.description)
@@ -262,12 +335,12 @@ def _render_field_block(
             # writing a default (even null) is not the same as omitting a key.
             lines.append(f"{child_indent}# Uncomment only keys you want to override.")
             children: list[str] = []
-            _render_model(inner_type, child_indent, children)
+            _render_model(inner_type, child_indent, children, prefer_default=False)
             for line in children:
                 child = line.removeprefix(child_indent)
                 lines.append(line if child.startswith("#") else f"{child_indent}# {child}")
         else:
-            _render_model(inner_type, child_indent, lines)
+            _render_model(inner_type, child_indent, lines, prefer_default=prefer_default)
         return
 
     item_model = _list_item_model_type(annotation)
@@ -275,8 +348,8 @@ def _render_field_block(
         if with_narrative:
             _render_narrative_comment(item_model, indent, lines)
         item_lines: list[str] = []
-        _render_model(item_model, "", item_lines)
         if _is_list_example_commented(field):
+            _render_model(item_model, "", item_lines, prefer_default=False)
             suffix = f"  # {comment}" if comment else ""
             lines.append(f"{indent}{name}: []{suffix}")
             if item_lines:
@@ -285,6 +358,7 @@ def _render_field_block(
                 for extra in item_lines[1:]:
                     lines.append(f"{indent}  #   {extra}")
             return
+        _render_model(item_model, "", item_lines, prefer_default=prefer_default)
         if comment:
             lines.append(f"{indent}{name}:  # {comment}")
         else:
@@ -316,7 +390,10 @@ def _render_field_block(
             lines.append(f"{indent}{prefix}{name}: {value_str}")
         return
 
-    value = _resolve_value(field)
+    use_default = prefer_default and (
+        model is None or (model, name) not in _HELM_DEFAULT_REQUIRED_FIELDS
+    )
+    value = _resolve_value(field, prefer_default=use_default)
     value_str = _fmt_scalar(value)
     required_tag = " (required)" if is_required else ""
     if comment:
@@ -327,9 +404,11 @@ def _render_field_block(
         lines.append(f"{indent}{name}: {value_str}")
 
 
-def _render_model(model: type[BaseModel], indent: str, lines: list[str]) -> None:
+def _render_model(
+    model: type[BaseModel], indent: str, lines: list[str], *, prefer_default: bool = False
+) -> None:
     for name, field in model.model_fields.items():
-        _render_field(name, field, indent, lines)
+        _render_field(name, field, indent, lines, prefer_default=prefer_default, model=model)
 
 
 def _iter_models(model: type[BaseModel]) -> list[type[BaseModel]]:
@@ -400,7 +479,7 @@ def _md_escape(text: str) -> str:
 
 def _render_field_row(name: str, field: FieldInfo) -> str:
     annotation = field.annotation
-    type_str = _fmt_type(annotation)
+    type_str = _md_escape(_fmt_type(annotation))
     is_required = field.is_required()
 
     if _is_secret_field(name, annotation):
@@ -410,7 +489,7 @@ def _render_field_row(name: str, field: FieldInfo) -> str:
         default_str = ""
     else:
         default = field.get_default(call_default_factory=True)
-        default_str = "" if default is PydanticUndefined else _fmt_scalar(default)
+        default_str = "" if default is PydanticUndefined else _md_escape(_fmt_scalar(default))
 
     description = _md_escape(_first_line(field.description))
     required_str = "yes" if is_required else "no"
@@ -474,12 +553,15 @@ def helm_values_config() -> str:
     ``scripts/gen_helm_values.py`` splices this in place; the drift gate asserts
     the committed region matches this output.
 
-    Same recursive walk as :func:`example_yaml` (schema defaults, Go-style
-    durations, ``*_file`` secrets as ``/etc/sf2loki/secrets/…`` paths, inline
-    ``SecretStr`` fields commented out) — only the wrapper differs.
+    Unlike :func:`example_yaml`, active optional fields emit their schema
+    defaults rather than ``Field(examples)`` overrides so default Helm installs
+    never inherit opinionated sampling, label, topic, or endpoint examples.
+    Required fields, ``SalesforceConfig.username`` (required by the default
+    ``jwt_bearer`` mode), ``*_file`` secret paths, and commented example blocks
+    keep their usable placeholders/examples.
     """
     lines: list[str] = []
-    _render_model(Config, "  ", lines)
+    _render_model(Config, "  ", lines, prefer_default=True)
     body = "\n".join(lines)
     return (
         _HELM_VALUES_BEGIN

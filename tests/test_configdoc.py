@@ -1,4 +1,5 @@
 import json
+import re
 
 import yaml
 from pydantic import BaseModel, Field, SecretStr
@@ -179,3 +180,66 @@ def test_reference_markdown_uses_real_defaults_and_unwraps_annotated():
     assert rows[("TelemetryConfig", "endpoint")][1] == '""'
     assert rows[("S3StateConfig", "endpoint_url")][1] == "null"
     assert rows[("SourcesConfig", "transform_salt_file")][1] == "*(secret)*"
+
+
+def test_helm_values_config_uses_schema_defaults_not_example_overrides():
+    # Helm values.yaml is merged into the deployed ConfigMap verbatim, so
+    # optional fields with explicit defaults must emit their schema defaults
+    # rather than opinionated Field(examples) overrides (e.g. PubSubConfig.sample
+    # silently dropping 75% of ApiEventStream or S3 endpoint_url pointing at MinIO).
+    text = configdoc.helm_values_config()
+    doc = yaml.safe_load(text)["config"]
+
+    assert doc["sources"]["pubsub"]["sample"] == {}
+    assert "/event/ApiEventStream" not in text
+    assert doc["sources"]["pubsub"]["topics"] == []
+    assert doc["sources"]["apexlog"]["users"] == []
+    assert doc["sink"]["loki"]["labels"] == {}
+    assert doc["sink"]["loki"]["structured_metadata_fields"] == []
+    assert doc["sink"]["loki"]["tenant_id"] is None
+    assert doc["state"]["s3"]["endpoint_url"] is None
+    assert doc["service"]["telemetry"]["endpoint"] == ""
+
+    # Required placeholders and jwt_bearer default username stay usable.
+    assert doc["salesforce"]["client_id"] == "${SF_CLIENT_ID}"
+    assert doc["salesforce"]["username"] == "svc@example.com"
+    assert doc["sink"]["loki"]["url"] == "${GC_LOKI}"
+
+
+def test_fmt_scalar_quotes_dict_keys_with_yaml_indicators():
+    # Dict keys containing YAML indicator characters (e.g. "*", ":", "#",
+    # "{", "}", "[", "]", "!", "&", ",") must be quoted so the emitted YAML
+    # round-trips cleanly through yaml.safe_load.
+    fallback = {"*": "LATEST", "/event/LoginEventStream": "EARLIEST"}
+    rendered = configdoc._fmt_scalar(fallback)
+    assert '"*":' in rendered
+    assert yaml.safe_load(rendered) == fallback
+
+    tricky = {
+        "/data/*": "LATEST",
+        "a:b": "x:y",
+        "k#1": "v#1",
+        "k{1}": "v{1}",
+        "k[0]": "v[0]",
+        "!tag": "&anchor",
+        "a,b": "c,d",
+        'a"b': 'c"d',
+        "yes": "true",
+        "123": "456",
+        "": "",
+    }
+    tricky_rendered = configdoc._fmt_scalar(tricky)
+    assert yaml.safe_load(tricky_rendered) == tricky
+
+
+def test_render_field_row_escapes_pipes_in_union_type():
+    # A union type string contains "|" which would split Markdown table rows
+    # unless escaped as "\|" in _render_field_row.
+    class _UnionModel(BaseModel):
+        value: str | int = Field(default="a", description="Either str or int.")
+
+    row = configdoc._render_field_row("value", _UnionModel.model_fields["value"])
+    assert r"`str \| int`" in row
+    # Splitting on unescaped "|" only must yield 5 cells (Field..Description).
+    unescaped_cells = re.split(r"(?<!\\)\|", row.strip("|"))
+    assert len(unescaped_cells) == 5
