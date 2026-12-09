@@ -542,6 +542,9 @@ class PubSubConfig(StrictModel):
 # would otherwise surface as a runtime MALFORMED_QUERY crash mid-poll.
 _SOQL_IDENTIFIER_PATTERN = r"^[A-Za-z0-9_]+$"
 _SOQL_IDENTIFIER_RE = re.compile(_SOQL_IDENTIFIER_PATTERN)
+# Explicit SELECT lists may also traverse relationships via dot-separated
+# identifiers (e.g. Log__r.Name); \A...\Z rejects trailing newlines as well.
+_SOQL_FIELD_PATH_RE = re.compile(r"\A[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\Z")
 
 
 class EventLogObjectConfig(StrictModel):
@@ -606,6 +609,44 @@ class EventLogObjectConfig(StrictModel):
             "behaviour). Ignored on the ASC path (streamed page-by-page, already bounded)."
         ),
     )
+    fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Explicit SOQL fields (or dot-separated relationship paths) to select instead "
+            "of FIELDS(ALL). Empty selects all accessible fields via FIELDS(ALL). "
+            "Id (or EventIdentifier for big_object), timestamp_field, and level_field are "
+            "included automatically."
+        ),
+    )
+    omit_nulls: bool = Field(
+        default=False,
+        description=(
+            "Strip top-level fields with null values from the emitted JSON log line "
+            "without affecting structured_metadata or level derivation."
+        ),
+    )
+    level_field: str | None = Field(
+        default=None,
+        min_length=1,
+        pattern=_SOQL_IDENTIFIER_PATTERN,
+        description=(
+            "Optional field name used to derive the Loki level structured metadata "
+            "(case-insensitive: DEBUG/FINE/FINER/FINEST -> debug, INFO -> info, "
+            "WARN/WARNING -> warn, ERROR/FATAL/CRITICAL/SEVERE -> error; falls back "
+            "to standard status fields if missing or unrecognised)."
+        ),
+    )
+
+    @field_validator("fields")
+    @classmethod
+    def _validate_fields(cls, value: list[str]) -> list[str]:
+        for item in value:
+            if not _SOQL_FIELD_PATH_RE.match(item):
+                raise ValueError(
+                    f"invalid SOQL field identifier or relationship path {item!r}: "
+                    "expected alphanumeric/underscore segments separated by single dots"
+                )
+        return value
 
     @model_validator(mode="after")
     def _default_big_object_settle_window(self) -> EventLogObjectConfig:

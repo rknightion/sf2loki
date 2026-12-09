@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -90,6 +91,89 @@ def test_derive_level(payload: dict[str, object], expected: str) -> None:
 def test_derive_level_priority_error_beats_status() -> None:
     # A 5xx with a success-ish REQUEST_STATUS is still an error.
     assert derive_level({"STATUS_CODE": "500", "REQUEST_STATUS": "S"}) == "error"
+
+
+@pytest.mark.parametrize(
+    ("raw_level", "expected"),
+    [
+        ("DEBUG", "debug"),
+        ("debug", "debug"),
+        ("FINE", "debug"),
+        ("FINER", "debug"),
+        ("FINEST", "debug"),
+        ("INFO", "info"),
+        ("info", "info"),
+        ("WARN", "warn"),
+        ("WARNING", "warn"),
+        (" Warning ", "warn"),
+        ("ERROR", "error"),
+        ("FATAL", "error"),
+        ("CRITICAL", "error"),
+        ("SEVERE", "error"),
+    ],
+)
+def test_derive_level_custom_level_field(raw_level: str, expected: str) -> None:
+    assert derive_level({"LoggingLevel__c": raw_level}, level_field="LoggingLevel__c") == expected
+
+
+def test_derive_level_custom_level_field_falls_back_when_missing_null_or_unknown() -> None:
+    assert derive_level({"REQUEST_STATUS": "F"}, level_field="LoggingLevel__c") == "warn"
+    assert (
+        derive_level(
+            {"LoggingLevel__c": None, "REQUEST_STATUS": "F"}, level_field="LoggingLevel__c"
+        )
+        == "warn"
+    )
+    assert (
+        derive_level(
+            {"LoggingLevel__c": "CUSTOM", "STATUS_CODE": "500"}, level_field="LoggingLevel__c"
+        )
+        == "error"
+    )
+    assert derive_level({"LoggingLevel__c": "CUSTOM"}, level_field="LoggingLevel__c") == "info"
+
+
+def test_derive_level_custom_level_field_wins_over_standard_heuristics() -> None:
+    assert (
+        derive_level(
+            {"LoggingLevel__c": "INFO", "EXCEPTION_MESSAGE": "caught"},
+            level_field="LoggingLevel__c",
+        )
+        == "info"
+    )
+
+
+def test_route_fields_omit_nulls_strips_none_without_affecting_sm_or_falsy_values() -> None:
+    payload: dict[str, object] = {
+        "Id": "a01xx",
+        "Message__c": "ok",
+        "NullCol__c": None,
+        "ZeroCol__c": 0,
+        "FalseCol__c": False,
+        "EmptyCol__c": "",
+        "LoggingLevel__c": "WARN",
+    }
+    line_kept, sm_kept = route_fields(payload, ["Id", "NullCol__c"], level_field="LoggingLevel__c")
+    assert json.loads(line_kept)["NullCol__c"] is None
+    assert sm_kept == {"Id": "a01xx", "level": "warn"}
+
+    line_omitted, sm_omitted = route_fields(
+        payload,
+        ["Id", "NullCol__c"],
+        omit_nulls=True,
+        level_field="LoggingLevel__c",
+    )
+    parsed = json.loads(line_omitted)
+    assert "NullCol__c" not in parsed
+    assert parsed == {
+        "EmptyCol__c": "",
+        "FalseCol__c": False,
+        "Id": "a01xx",
+        "LoggingLevel__c": "WARN",
+        "Message__c": "ok",
+        "ZeroCol__c": 0,
+    }
+    assert sm_omitted == {"Id": "a01xx", "level": "warn"}
 
 
 def test_promote_labels_present_and_stringified() -> None:
