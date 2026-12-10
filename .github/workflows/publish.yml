@@ -30,7 +30,7 @@ jobs:
       id-token: write        # cosign keyless signing + provenance attestation
       attestations: write    # build-provenance attestation
       security-events: write # Trivy SARIF upload
-    uses: rknightion/.github/.github/workflows/container-publish.yml@935b50d64be47c30ac44d81831571ee35a6c76e2 # v1.48.0
+    uses: rknightion/.github/.github/workflows/container-publish.yml@2598123943ffb06a4cc8943d7d1cb1a9fa2bec0a # v1.48.1
     with:
       release-tag: ${{ inputs.release_tag }}
       # Also package + push the Helm chart as an OCI artifact to
