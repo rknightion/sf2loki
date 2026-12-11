@@ -82,7 +82,7 @@ def _query_url(instance: str = "https://x.my.salesforce.com", version: str = "60
 def _mock_utc_clock(monkeypatch: pytest.MonkeyPatch, read_now: Callable[[], datetime]) -> None:
     class ClockDatetime(datetime):
         @classmethod
-        def now(cls, tz: tzinfo | None = None) -> datetime:
+        def now(cls, tz: tzinfo | None = None):
             return cls.fromtimestamp(read_now().timestamp(), tz)
 
     monkeypatch.setattr(eventlog_objects_source, "datetime", ClockDatetime)
