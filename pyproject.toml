@@ -42,7 +42,7 @@ dev = [
     "respx>=0.21",
     "ruff==0.17.7",
     "ty==1.4.0",
-    "ast-grep-cli==0.51.3",
+    "ast-grep-cli==0.51.4",
     "grpcio-tools>=1.60",
     "types-protobuf",
     "types-pyyaml",
