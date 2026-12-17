@@ -80,7 +80,8 @@ from sf2loki.sources.eventlog_objects_source import select_clause
 from sf2loki.sources.pubsub_source import TOPIC_WILDCARD, filter_topics
 from sf2loki.state import build_store
 from sf2loki.state.configmap_store import _DATA_KEY as _CONFIGMAP_DATA_KEY
-from sf2loki.state.configmap_store import _decode_config_map_data
+from sf2loki.state.configmap_store import _WRITE_ID_ANNOTATION as _CONFIGMAP_WRITE_ID_ANNOTATION
+from sf2loki.state.configmap_store import _decode_config_map_data, _encode_document
 from sf2loki.state.s3_store import StateObjectCorruptError
 from sf2loki.transforms import unsalted_hash_warnings
 
@@ -874,6 +875,34 @@ def _k8s_configmap_probe_body(cfg: ConfigMapStateConfig) -> dict[str, Any]:
     }
 
 
+def _k8s_configmap_replace_probe_body(
+    cfg: ConfigMapStateConfig, cm: Any, decoded: Mapping[str, str]
+) -> dict[str, Any]:
+    """Build a modified copy of *cm* for dry-run replace so data updates are validated."""
+    probe_key = "__sf2loki_doctor_dry_run__"
+    probe_val = "2" if decoded.get(probe_key) == "1" else "1"
+    probe_doc = {**decoded, probe_key: probe_val}
+
+    meta = getattr(cm, "metadata", None)
+    probe_meta: dict[str, Any] = {"name": cfg.name}
+    rv = getattr(meta, "resource_version", None) if meta is not None else None
+    if isinstance(rv, str) and rv:
+        probe_meta["resourceVersion"] = rv
+    labels = getattr(meta, "labels", None) if meta is not None else None
+    if labels:
+        probe_meta["labels"] = dict(labels)
+    annotations = dict(getattr(meta, "annotations", None) or {}) if meta is not None else {}
+    annotations[_CONFIGMAP_WRITE_ID_ANNOTATION] = "sf2loki-doctor-dry-run"
+    probe_meta["annotations"] = annotations
+
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": probe_meta,
+        "data": {_CONFIGMAP_DATA_KEY: _encode_document(probe_doc)},
+    }
+
+
 def _default_k8s_core_api_factory(
     cfg: ConfigMapStateConfig,
 ) -> Callable[[], AbstractAsyncContextManager[Any]]:
@@ -960,17 +989,25 @@ async def _check_state_configmap(
                     f"ConfigMap {cm_ref} does not exist yet; dry-run create OK "
                     "(created on first commit)",
                 )
+            if getattr(cm, "immutable", False):
+                return CheckResult(
+                    "state",
+                    "FAIL",
+                    f"ConfigMap {cm_ref} is marked immutable (immutable: true) and cannot "
+                    "store advancing checkpoints; recreate it without immutable: true.",
+                )
             try:
-                _decode_config_map_data(
+                decoded = _decode_config_map_data(
                     dict(getattr(cm, "data", None) or {}),
                     has_binary_data=bool(getattr(cm, "binary_data", None)),
                     target=f"configmap://{cm_ref}",
                 )
             except StateObjectCorruptError as exc:
                 return CheckResult("state", "FAIL", str(exc))
+            probe_body = _k8s_configmap_replace_probe_body(cfg, cm, decoded)
             try:
                 await api.replace_namespaced_config_map(
-                    name=cfg.name, namespace=cfg.namespace, body=cm, dry_run="All"
+                    name=cfg.name, namespace=cfg.namespace, body=probe_body, dry_run="All"
                 )
             # Preserve the distinction between successful get and failed dry-run update.
             except Exception as exc:  # noqa: BLE001

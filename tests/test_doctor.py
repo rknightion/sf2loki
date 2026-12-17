@@ -1325,7 +1325,9 @@ class _FakeCoreV1Api:
     async def replace_namespaced_config_map(
         self, *, name: str, namespace: str, body: Any, dry_run: str | None = None
     ) -> Any:
-        self.calls.append(("replace", {"name": name, "namespace": namespace, "dry_run": dry_run}))
+        self.calls.append(
+            ("replace", {"name": name, "namespace": namespace, "body": body, "dry_run": dry_run})
+        )
         if self.replace_error is not None:
             raise self.replace_error
         return body
@@ -1362,7 +1364,16 @@ async def test_check_state_configmap_absent_uses_dry_run_create() -> None:
 async def test_check_state_configmap_existing_uses_dry_run_replace() -> None:
     from sf2loki.config import ConfigMapStateConfig
 
-    existing = SimpleNamespace(data={"state.json": '{"a":"1"}'}, binary_data=None)
+    existing = SimpleNamespace(
+        metadata=SimpleNamespace(
+            resource_version="12",
+            labels={"app": "sf2loki"},
+            annotations={"operator.example/keep": "yes"},
+        ),
+        data={"state.json": '{"a":"1"}'},
+        binary_data=None,
+        immutable=False,
+    )
     api = _FakeCoreV1Api(existing=existing)
     cfg = ConfigMapStateConfig(namespace="sf2loki", name="sf2loki-checkpoints")
     result = await doctor_module._check_state_configmap(cfg, api_factory=api.connect)
@@ -1370,7 +1381,32 @@ async def test_check_state_configmap_existing_uses_dry_run_replace() -> None:
     assert result.status == "PASS"
     assert "get/update dry-run OK" in result.detail
     assert [op for op, _ in api.calls] == ["read", "replace"]
-    assert api.calls[1][1]["dry_run"] == "All"
+    replace_call = api.calls[1][1]
+    assert replace_call["dry_run"] == "All"
+    body = replace_call["body"]
+    # Dry-run update must send a real data mutation so immutable ConfigMaps or webhooks reject it.
+    assert body["data"]["state.json"] != existing.data["state.json"]
+    assert json.loads(body["data"]["state.json"])["a"] == "1"
+    assert body["metadata"]["resourceVersion"] == "12"
+    assert body["metadata"]["labels"] == {"app": "sf2loki"}
+    assert body["metadata"]["annotations"]["operator.example/keep"] == "yes"
+    assert body["metadata"]["annotations"]["sf2loki.io/write-id"] == "sf2loki-doctor-dry-run"
+    # Existing object must not be mutated in place.
+    assert existing.data == {"state.json": '{"a":"1"}'}
+
+
+@pytest.mark.asyncio
+async def test_check_state_configmap_rejects_immutable_configmap() -> None:
+    from sf2loki.config import ConfigMapStateConfig
+
+    immutable = SimpleNamespace(data={"state.json": '{"a":"1"}'}, binary_data=None, immutable=True)
+    api = _FakeCoreV1Api(existing=immutable)
+    cfg = ConfigMapStateConfig(namespace="sf2loki", name="sf2loki-checkpoints")
+    result = await doctor_module._check_state_configmap(cfg, api_factory=api.connect)
+
+    assert result.status == "FAIL"
+    assert "immutable" in result.detail
+    assert [op for op, _ in api.calls] == ["read"]
 
 
 @pytest.mark.asyncio
