@@ -432,7 +432,7 @@ sink:  # Log sink settings.
     # retain_for: null  # Required with governance or compliance.
     # on_error: retry  # Retry and hold the lane, or count the gap and send to Loki.
 state:  # Checkpoint/state store settings.
-  store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra) | azure (Azure Blob Storage, for stateless deployments; needs the sf2loki[azure] extra).
+  store: file  # State backend: file (local JSON, needs a persistent volume) | s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra) | azure (Azure Blob Storage, for stateless deployments; needs the sf2loki[azure] extra) | configmap (Kubernetes ConfigMap with batched writes; needs the sf2loki[k8s] extra).
   file:  # File-backed state store settings.
     path: /var/lib/sf2loki/state.json  # Checkpoint file path; persist on a mounted volume for durable resume.
   # The whole checkpoint document lives at one key; commits use conditional
@@ -459,6 +459,18 @@ state:  # Checkpoint/state store settings.
     container: ""  # Existing container name (required when state.store is azure).
     blob_name: sf2loki/state.json  # Blob name holding the checkpoint document.
     connection_string_file: null  # Path to a mounted connection string; omit to use DefaultAzureCredential.
+  # Stores the checkpoint document inside one ConfigMap using resourceVersion
+  # compare-and-swap writes so a second writer fails fast instead of silently
+  # clobbering checkpoints. Concurrent commits are grouped for
+  # ``batch_interval`` to keep Kubernetes API and etcd write load bounded when
+  # running many orgs; set ``batch_interval: 0s`` for immediate writes. Subject
+  # to a 900 KiB checkpoint budget under the 1 MiB ConfigMap limit. Requires
+  # the ``k8s`` extra (``uv sync --extra k8s``).
+  configmap:  # Kubernetes ConfigMap state store settings.
+    namespace: default  # Namespace holding the checkpoint ConfigMap.
+    name: sf2loki-checkpoints  # ConfigMap name holding the checkpoint document.
+    batch_interval: 750ms  # Wait from the first pending commit to group concurrent writes into one ConfigMap update; every caller waits for API acknowledgement. Set 0s for immediate writes.
+    kubeconfig: null  # Path to a kubeconfig for out-of-cluster use; omit to use in-cluster config.
 coordinate:  # Leadership coordination for active-passive HA.
   type: noop  # noop (single instance) | file_lease (shared lease file) | k8s_lease (Kubernetes Lease; needs sf2loki[k8s]) | s3_lease (S3 object; needs sf2loki[s3]) | gcs_lease (GCS object; needs sf2loki[gcs]).
   # Lease-expiry semantics rather than flock (advisory locks are unreliable

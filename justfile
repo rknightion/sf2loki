@@ -204,11 +204,13 @@ helm-render-guard:
     assert_automount false created
     assert_automount true created "${ha[@]}"
     assert_automount true created --set config.coordinate.type=k8s_lease
+    assert_automount true created --set config.state.store=configmap
     assert_automount true external --set config.coordinate.type=k8s_lease \
         --set serviceAccount.create=false --set serviceAccount.name=sf2loki-external
     assert_automount true created --set-string 'configOverride=service: {}'
     assert_automount true created --set serviceAccount.automount=true
     assert_automount false created "${ha[@]}" --set serviceAccount.automount=false
+    assert_automount false created --set config.state.store=configmap --set serviceAccount.automount=false
     assert_automount false created --set-string 'configOverride=service: {}' --set serviceAccount.automount=false
     assert_automount false external --set serviceAccount.create=false --set serviceAccount.name=sf2loki-external
     assert_automount false created --set serviceAccount.automount=null
@@ -221,6 +223,51 @@ helm-render-guard:
         exit 1
     fi
     echo "ServiceAccount automount render checks passed"
+
+    ha_only=$(helm template sf2loki deploy/helm "${ha[@]}")
+    if grep -Fq 'resources: ["configmaps"]' <<< "$ha_only"; then
+        echo "expected no configmaps RBAC when state.store is not configmap" >&2
+        exit 1
+    fi
+
+    cm_ha=$(helm template sf2loki deploy/helm "${ha[@]}" --set config.state.store=configmap)
+    if ! grep -Fq 'resources: ["leases"]' <<< "$cm_ha" ||
+        ! grep -Fq 'resources: ["configmaps"]' <<< "$cm_ha" ||
+        ! grep -Fq 'resourceNames: ["sf2loki-checkpoints"]' <<< "$cm_ha" ||
+        grep -Fq '"delete"' <<< "$cm_ha"; then
+        echo "expected HA + configmap to render least-privilege leases and configmaps RBAC" >&2
+        exit 1
+    fi
+
+    cm_standalone=$(helm template sf2loki deploy/helm --set config.state.store=configmap)
+    if grep -Fq 'resources: ["leases"]' <<< "$cm_standalone" ||
+        ! grep -Fq 'resources: ["configmaps"]' <<< "$cm_standalone" ||
+        ! grep -Fq 'resourceNames: ["sf2loki-checkpoints"]' <<< "$cm_standalone"; then
+        echo "expected standalone configmap to render configmaps-only RBAC" >&2
+        exit 1
+    fi
+
+    cm_override=$(helm template sf2loki deploy/helm --set-string 'configOverride=service: {}' --set ha.checkpointConfigMapName=sf2loki-state)
+    if ! grep -Fq 'resourceNames: ["sf2loki-state"]' <<< "$cm_override"; then
+        echo "expected configOverride + ha.checkpointConfigMapName to scope configmaps RBAC" >&2
+        exit 1
+    fi
+
+    for bad_cm in sf2loki-config sf2loki-env; do
+        if helm template sf2loki deploy/helm --set config.state.store=configmap --set config.state.configmap.name="$bad_cm" >/dev/null 2>&1; then
+            echo "checkpoint ConfigMap collision guard did not reject $bad_cm" >&2
+            exit 1
+        fi
+    done
+    if helm template sf2loki deploy/helm --set config.state.store=configmap --set serviceAccount.create=false >/dev/null 2>&1; then
+        echo "standalone configmap RBAC did not reject shared default ServiceAccount" >&2
+        exit 1
+    fi
+    if helm template sf2loki deploy/helm --set config.state.store=configmap --set config.state.configmap.name=cm-a --set ha.checkpointConfigMapName=cm-b >/dev/null 2>&1; then
+        echo "checkpoint ConfigMap mismatch guard did not fire" >&2
+        exit 1
+    fi
+    echo "ConfigMap checkpoint RBAC render checks passed"
 
 # lint the Helm chart and kubeconform-validate every CI permutation with CRD schemas
 [group('infra')]
@@ -241,6 +288,8 @@ helm-lint: helm-render-guard
     }
     validate
     validate --set ha.enabled=true --set replicaCount=2 --set networkPolicy.enabled=true
+    validate --set ha.enabled=true --set replicaCount=2 --set config.state.store=configmap --set networkPolicy.enabled=true
+    validate --set config.state.store=configmap --set networkPolicy.enabled=true
     validate --set ha.enabled=true --set replicaCount=2 --set serviceAccount.create=false --set serviceAccount.name=sf2loki-external
     validate --set config.coordinate.type=k8s_lease
     validate --set externalSecrets.enabled=true --set externalSecrets.aws.region=eu-west-1 --set serviceAccount.esoName=sf2loki-eso --set secrets.create=true

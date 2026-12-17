@@ -1068,3 +1068,99 @@ async def test_state_migration_falls_back_to_per_key_commit(
         assert accepted == doc
         assert "imported 2" in captured.out
         assert captured.err == ""
+
+
+@pytest.mark.asyncio
+async def test_state_commands_roundtrip_configmap_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from datetime import timedelta
+
+    from sf2loki import statecmd
+    from sf2loki.config import ConfigMapStateConfig
+    from sf2loki.state.configmap_store import ConfigMapCheckpointStore, _ConfigMap
+
+    class _FakeConfigMapBackend:
+        def __init__(self) -> None:
+            self.cm: _ConfigMap | None = None
+            self.version = 0
+
+        @asynccontextmanager
+        async def connect(self) -> AsyncGenerator[Self]:
+            yield self
+
+        async def read_config_map(self) -> _ConfigMap | None:
+            return self.cm
+
+        async def create_config_map(
+            self,
+            data: dict[str, str],
+            *,
+            labels: dict[str, str],
+            annotations: dict[str, str],
+        ) -> _ConfigMap:
+            self.version += 1
+            self.cm = _ConfigMap(
+                data=dict(data),
+                resource_version=str(self.version),
+                labels=dict(labels),
+                annotations=dict(annotations),
+            )
+            return self.cm
+
+        async def replace_config_map(
+            self,
+            data: dict[str, str],
+            *,
+            resource_version: str,
+            labels: dict[str, str],
+            annotations: dict[str, str],
+        ) -> _ConfigMap:
+            assert self.cm is not None and self.cm.resource_version == resource_version
+            self.version += 1
+            self.cm = _ConfigMap(
+                data=dict(data),
+                resource_version=str(self.version),
+                labels=dict(labels),
+                annotations=dict(annotations),
+            )
+            return self.cm
+
+    backend = _FakeConfigMapBackend()
+    cfg_path = _file_config(tmp_path)
+
+    def make_store(*_args: Any, **_kwargs: Any) -> ConfigMapCheckpointStore:
+        return ConfigMapCheckpointStore(
+            ConfigMapStateConfig(batch_interval=timedelta(0)),
+            api_factory=backend.connect,
+        )
+
+    monkeypatch.setattr(statecmd, "build_store", make_store)
+
+    payload = {
+        "org=prod:pubsub:/event/LoginEventStream": "AAAAAQ==",
+        "org=emea:eventlogfile:Login": '{"last_created":"2026-06-01T00:00:00Z"}',
+    }
+    assert await statecmd.run_state_import(cfg_path, stream=StringIO(json.dumps(payload))) == 0
+    assert "imported 2" in capsys.readouterr().out
+
+    assert await statecmd.run_state_show(cfg_path, key_glob="org=prod:*") == 0
+    shown = capsys.readouterr().out
+    assert "org=prod:pubsub:/event/LoginEventStream\tAAAAAQ==" in shown
+    assert "org=emea:" not in shown
+
+    assert await statecmd.run_state_export(cfg_path) == 0
+    assert json.loads(capsys.readouterr().out) == payload
+
+    assert (
+        await statecmd.run_state_set(cfg_path, "org=prod:apexlog", '{"last_ts":"2026-06-02"}') == 0
+    )
+    capsys.readouterr()
+    assert await statecmd.run_state_delete(cfg_path, "org=emea:eventlogfile:Login") == 0
+    capsys.readouterr()
+
+    assert await statecmd.run_state_export(cfg_path) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "org=prod:pubsub:/event/LoginEventStream": "AAAAAQ==",
+        "org=prod:apexlog": '{"last_ts":"2026-06-02"}',
+    }

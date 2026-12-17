@@ -37,12 +37,12 @@ helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
 This installs a **single replica**, `coordinate.type: noop`, and
 `state.store: file` on an emptyDir - fine for one instance, but the state is
 lost if the pod is rescheduled onto a different node. Point `state.store` at
-`s3`, `gcs` or `azure` even for a single-instance deployment if you want checkpoints to
+`configmap`, `s3`, `gcs` or `azure` even for a single-instance deployment if you want checkpoints to
 survive a pod replacement; it is required for HA regardless (see below).
 
 !!! note "Optional extras are not baked into the published image"
     `ghcr.io/rknightion/sf2loki` ships with core dependencies only. Using
-    `coordinate.type: k8s_lease` or a remote state backend (`s3`, `gcs`, `azure`)
+    `coordinate.type: k8s_lease` or a remote state backend (`configmap`, `s3`, `gcs`, `azure`)
     requires building a small derived image with the needed extras installed and
     pointing `image.repository` / `image.tag` at it - see
     [Installation](../installation.md) and the
@@ -129,22 +129,29 @@ config:
       namespace: ${POD_NAMESPACE}   # injected via the downward API — leave as-is
       name: sf2loki-leader          # must equal ha.leaseName
   state:
-    store: s3   # or gcs / azure; file is a per-pod emptyDir, INVALID for HA
-    s3:
-      bucket: my-sf2loki-state-bucket
-      key: sf2loki/state.json
+    store: configmap   # or s3 / gcs / azure; file is a per-pod emptyDir, INVALID for HA
+    configmap:
+      namespace: ${POD_NAMESPACE}
+      name: sf2loki-checkpoints
+      batch_interval: 750ms
 ```
 
 `ha.enabled: true` additionally renders:
 
-- **Lease RBAC** - a namespace-scoped `Role`/`RoleBinding` granting `get` and
+- **Lease and ConfigMap RBAC** - a namespace-scoped `Role`/`RoleBinding` granting `get` and
   `update` scoped by `resourceNames` to `ha.leaseName`, plus `create` on
-  `coordination.k8s.io` `leases`, nothing cluster-wide. The chart refuses to
-  render HA lease RBAC against the shared `default` ServiceAccount: leave
-  `serviceAccount.create: true` (default) or supply a dedicated
-  `serviceAccount.name`.
+  `coordination.k8s.io` `leases`, nothing cluster-wide. When `config.state.store: configmap` is
+  set (or `ha.checkpointConfigMapName` is supplied alongside `configOverride`), the same Role also
+  grants `create` plus `resourceNames`-scoped `get`/`update` on that checkpoint ConfigMap only
+  (never `delete`, and the chart rejects collisions with the release's config or env ConfigMaps).
+  The chart refuses to render Lease or ConfigMap RBAC against the shared `default` ServiceAccount:
+  leave `serviceAccount.create: true` (default) or supply a dedicated `serviceAccount.name`.
 - **Anti-affinity + topology spread** - best-effort host and zone spread so a
   single node/AZ failure can't take out both replicas.
+
+`state.store: configmap` uses the same `sf2loki[k8s]` extra as `k8s_lease`, batches concurrent
+commits over `batch_interval` to limit API/etcd churn across many orgs, and caps checkpoints at
+900 KiB. Use `s3`, `gcs` or `azure` if your deployment outgrows the 900 KiB ConfigMap budget.
 
 If you pair `k8s_lease` with a shared `state.store: file` instead of object
 storage, pre-provision the unheld Lease with `spec.leaseTransitions: 0` before
@@ -173,7 +180,7 @@ for the Lease and raw-config defaults, the override and the distinction from clo
 `networkPolicy.enabled` (default `false`) renders a default-deny
 ingress+egress policy that permits DNS, the health port, and the sf2loki
 egress set (Salesforce REST/SOAP, Pub/Sub gRPC, Loki, OTLP, the state store,
-and the Kubernetes API when `ha.enabled`).
+and the Kubernetes API when `ha.enabled` or `state.store: configmap`).
 
 !!! warning "Plain NetworkPolicy can't match Salesforce/Pub/Sub by hostname"
     Standard Kubernetes `NetworkPolicy` is CIDR/label-based, not FQDN-based —

@@ -142,8 +142,8 @@ route. See the [multi-org preset](presets.md#multi-org) for an example.
 ### `state` - checkpoint persistence
 
 Where per-topic replay ids and per-object watermarks are durably stored
-between restarts: a local JSON file (default) or an S3, GCS or Azure Blob
-Storage backend for stateless deployments. See [State](../deployment/state.md).
+between restarts: a local JSON file (default), a batched Kubernetes ConfigMap,
+or an S3, GCS or Azure Blob Storage backend for stateless deployments. See [State](../deployment/state.md).
 
 ### `coordinate` - active-passive HA
 

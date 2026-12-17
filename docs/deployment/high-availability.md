@@ -140,8 +140,9 @@ shared** so the standby resumes exactly where the leader left off:
 
 - `file_lease` — mount the same NFS/EFS export (or shared volume) on both hosts and use
   `state.store: file` pointed at it.
-- `k8s_lease` - prefer `state.store: s3`, `gcs` or `azure`, which need no shared volume. With
-  `state.store: file`, all replicas must mount the same writable checkpoint file. A
+- `k8s_lease` - prefer `state.store: configmap` (pure Kubernetes, 900 KiB cap, batched writes)
+  or `s3`, `gcs` or `azure` (unbounded external object storage), none of which need a shared
+  volume. With `state.store: file`, all replicas must mount the same writable checkpoint file. A
   pod-local volume such as `emptyDir` does not work for failover. `sf2loki doctor`
   names this pairing but cannot verify that replicas share the mount.
 - `s3_lease` or `gcs_lease` - use shared `state.store: s3` or `gcs`, with the same
@@ -163,10 +164,10 @@ file and Kubernetes coordinators also record an election epoch. The file store
 rejects an epoch older than the one already committed. Kubernetes stores the lease
 side of this counter in `spec.leaseTransitions`.
 
-For object leases, the epoch is diagnostic only. The lease and checkpoint are
+For object leases and ConfigMap checkpoints, the lease and checkpoint are
 separate objects; changing the lease does not change the checkpoint's version.
 An old leader's checkpoint write admitted before takeover cannot overwrite a
-checkpoint whose ETag or generation has since changed. If that version is still
+checkpoint whose ETag, generation, or `resourceVersion` has since changed. If that version is still
 unchanged, the admitted write can succeed even after takeover. The batch was
 already pushed before checkpoint admission. An in-flight or draining Loki push can
 also finish during takeover. These operations do not check the lease atomically.

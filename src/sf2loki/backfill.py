@@ -863,6 +863,9 @@ def _backfill_state_config(state: StateConfig) -> StateConfig:
     if state.store == "azure":
         azure = state.azure.model_copy(update={"blob_name": f"{state.azure.blob_name}-backfill"})
         return state.model_copy(update={"azure": azure})
+    if state.store == "configmap":
+        cm = state.configmap.model_copy(update={"name": f"{state.configmap.name}-backfill"})
+        return state.model_copy(update={"configmap": cm})
     path = state.file.path
     target = path.with_name(f"{path.stem}-backfill{path.suffix}")
     return state.model_copy(update={"file": state.file.model_copy(update={"path": target})})
@@ -916,9 +919,9 @@ async def run_backfill(
     try:
         store = build_store(state, exclusive_lock=not dry_run)
     except ConfigError as exc:
+        extra = "k8s" if state.store == "configmap" else state.store
         print(
-            f"{_LOG_PREFIX}: {exc} "
-            f"(for pip, install the extra: pip install 'sf2loki[{state.store}]')",
+            f"{_LOG_PREFIX}: {exc} (for pip, install the extra: pip install 'sf2loki[{extra}]')",
             file=sys.stderr,
         )
         return _CONFIG_ERROR_EXIT_CODE

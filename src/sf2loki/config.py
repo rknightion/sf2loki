@@ -1471,15 +1471,62 @@ class AzureStateConfig(StrictModel):
     )
 
 
+_K8S_DNS_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+_K8S_DNS_SUBDOMAIN_RE = re.compile(
+    r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+)
+
+
+class ConfigMapStateConfig(StrictModel):
+    """Kubernetes ConfigMap checkpoint store for in-cluster or kubeconfig deployments.
+
+    Stores the checkpoint document inside one ConfigMap using resourceVersion
+    compare-and-swap writes so a second writer fails fast instead of silently
+    clobbering checkpoints. Concurrent commits are grouped for
+    ``batch_interval`` to keep Kubernetes API and etcd write load bounded when
+    running many orgs; set ``batch_interval: 0s`` for immediate writes. Subject
+    to a 900 KiB checkpoint budget under the 1 MiB ConfigMap limit. Requires
+    the ``k8s`` extra (``uv sync --extra k8s``).
+    """
+
+    namespace: str = Field(
+        default="default",
+        description="Namespace holding the checkpoint ConfigMap.",
+    )
+    name: str = Field(
+        default="sf2loki-checkpoints",
+        description="ConfigMap name holding the checkpoint document.",
+    )
+    batch_interval: Duration = Field(
+        default=timedelta(milliseconds=750),
+        description=(
+            "Wait from the first pending commit to group concurrent writes into one "
+            "ConfigMap update; every caller waits for API acknowledgement. Set 0s for "
+            "immediate writes."
+        ),
+    )
+    kubeconfig: Path | None = Field(
+        default=None,
+        description="Path to a kubeconfig for out-of-cluster use; omit to use in-cluster config.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_batch_interval(self) -> ConfigMapStateConfig:
+        if self.batch_interval < timedelta(0):
+            raise ValueError("state.configmap.batch_interval must be >= 0")
+        return self
+
+
 class StateConfig(StrictModel):
-    store: Literal["file", "s3", "gcs", "azure"] = Field(
+    store: Literal["file", "s3", "gcs", "azure", "configmap"] = Field(
         default="file",
         description=(
             "State backend: file (local JSON, needs a persistent volume) | s3 "
             "(S3-compatible object storage, for stateless deployments; needs the "
             "sf2loki[s3] extra) | gcs (Google Cloud Storage, for stateless "
             "deployments; needs the sf2loki[gcs] extra) | azure (Azure Blob Storage, "
-            "for stateless deployments; needs the sf2loki[azure] extra)."
+            "for stateless deployments; needs the sf2loki[azure] extra) | configmap "
+            "(Kubernetes ConfigMap with batched writes; needs the sf2loki[k8s] extra)."
         ),
     )
     file: FileStateConfig = Field(
@@ -1491,9 +1538,12 @@ class StateConfig(StrictModel):
     gcs: GcsStateConfig = Field(
         default_factory=GcsStateConfig, description="GCS-backed state store settings."
     )
-
     azure: AzureStateConfig = Field(
         default_factory=AzureStateConfig, description="Azure Blob state store settings."
+    )
+    configmap: ConfigMapStateConfig = Field(
+        default_factory=ConfigMapStateConfig,
+        description="Kubernetes ConfigMap state store settings.",
     )
 
     @model_validator(mode="after")
@@ -1515,6 +1565,19 @@ class StateConfig(StrictModel):
                 raise ValueError(
                     "state.azure.account_url must be an HTTPS account URL without a path, "
                     "credentials, query or fragment; mount connection strings as files"
+                )
+        if self.store == "configmap":
+            ns = self.configmap.namespace
+            if not ns or len(ns) > 63 or not _K8S_DNS_LABEL_RE.match(ns):
+                raise ValueError(
+                    "state.configmap.namespace must be a valid Kubernetes namespace name "
+                    "(lowercase letters, digits, hyphens; max 63 chars)"
+                )
+            cm_name = self.configmap.name
+            if not cm_name or len(cm_name) > 253 or not _K8S_DNS_SUBDOMAIN_RE.match(cm_name):
+                raise ValueError(
+                    "state.configmap.name must be a valid Kubernetes ConfigMap name "
+                    "(lowercase letters, digits, hyphens, dots; max 253 chars)"
                 )
         return self
 

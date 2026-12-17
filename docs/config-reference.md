@@ -241,11 +241,12 @@
 
 | Field | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `store` | `Literal['file', 's3', 'gcs', 'azure']` | file | no | State backend: file (local JSON, needs a persistent volume) \| s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) \| gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra) \| azure (Azure Blob Storage, for stateless deployments; needs the sf2loki[azure] extra). |
+| `store` | `Literal['file', 's3', 'gcs', 'azure', 'configmap']` | file | no | State backend: file (local JSON, needs a persistent volume) \| s3 (S3-compatible object storage, for stateless deployments; needs the sf2loki[s3] extra) \| gcs (Google Cloud Storage, for stateless deployments; needs the sf2loki[gcs] extra) \| azure (Azure Blob Storage, for stateless deployments; needs the sf2loki[azure] extra) \| configmap (Kubernetes ConfigMap with batched writes; needs the sf2loki[k8s] extra). |
 | `file` | `FileStateConfig` |  | no | File-backed state store settings. |
 | `s3` | `S3StateConfig` |  | no | S3-backed state store settings. |
 | `gcs` | `GcsStateConfig` |  | no | GCS-backed state store settings. |
 | `azure` | `AzureStateConfig` |  | no | Azure Blob state store settings. |
+| `configmap` | `ConfigMapStateConfig` |  | no | Kubernetes ConfigMap state store settings. |
 
 ## FileStateConfig
 
@@ -278,6 +279,15 @@
 | `container` | `str` | "" | no | Existing container name (required when state.store is azure). |
 | `blob_name` | `str` | sf2loki/state.json | no | Blob name holding the checkpoint document. |
 | `connection_string_file` | `Path` | null | no | Path to a mounted connection string; omit to use DefaultAzureCredential. |
+
+## ConfigMapStateConfig
+
+| Field | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `namespace` | `str` | default | no | Namespace holding the checkpoint ConfigMap. |
+| `name` | `str` | sf2loki-checkpoints | no | ConfigMap name holding the checkpoint document. |
+| `batch_interval` | `Duration` | 750ms | no | Wait from the first pending commit to group concurrent writes into one ConfigMap update; every caller waits for API acknowledgement. Set 0s for immediate writes. |
+| `kubeconfig` | `Path` | null | no | Path to a kubeconfig for out-of-cluster use; omit to use in-cluster config. |
 
 ## CoordinateConfig
 

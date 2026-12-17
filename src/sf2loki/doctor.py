@@ -41,6 +41,7 @@ from sf2loki.config import (
     ArchiveConfig,
     Config,
     ConfigError,
+    ConfigMapStateConfig,
     EventLogObjectConfig,
     FileLeaseConfig,
     FileStateConfig,
@@ -78,6 +79,10 @@ from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.eventlog_objects_source import select_clause
 from sf2loki.sources.pubsub_source import TOPIC_WILDCARD, filter_topics
 from sf2loki.state import build_store
+from sf2loki.state.configmap_store import _DATA_KEY as _CONFIGMAP_DATA_KEY
+from sf2loki.state.configmap_store import _WRITE_ID_ANNOTATION as _CONFIGMAP_WRITE_ID_ANNOTATION
+from sf2loki.state.configmap_store import _decode_config_map_data, _encode_document
+from sf2loki.state.s3_store import StateObjectCorruptError
 from sf2loki.transforms import unsalted_hash_warnings
 
 if TYPE_CHECKING:
@@ -702,6 +707,8 @@ async def _check_state(cfg: Config) -> CheckResult:
     """
     if cfg.state.store == "file":
         return _check_state_file(cfg.state.file, exclusive_lock=cfg.coordinate.type == "noop")
+    if cfg.state.store == "configmap":
+        return await _check_state_configmap(cfg.state.configmap)
     return await _check_state_object(cfg.state)
 
 
@@ -856,6 +863,166 @@ async def _check_state_object(state: StateConfig) -> CheckResult:
             with contextlib.suppress(Exception):
                 await close()
     return CheckResult("state", "PASS", f"{target} is reachable and writable (doctor probe object)")
+
+
+def _k8s_configmap_probe_body(cfg: ConfigMapStateConfig) -> dict[str, Any]:
+    """Plain-dict ConfigMap manifest for the dry-run create path (no SDK import)."""
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": cfg.name},
+        "data": {_CONFIGMAP_DATA_KEY: "{}"},
+    }
+
+
+def _k8s_configmap_replace_probe_body(
+    cfg: ConfigMapStateConfig, cm: Any, decoded: Mapping[str, str]
+) -> dict[str, Any]:
+    """Build a modified copy of *cm* for dry-run replace so data updates are validated."""
+    probe_key = "__sf2loki_doctor_dry_run__"
+    probe_val = "2" if decoded.get(probe_key) == "1" else "1"
+    probe_doc = {**decoded, probe_key: probe_val}
+
+    meta = getattr(cm, "metadata", None)
+    probe_meta: dict[str, Any] = {"name": cfg.name}
+    rv = getattr(meta, "resource_version", None) if meta is not None else None
+    if isinstance(rv, str) and rv:
+        probe_meta["resourceVersion"] = rv
+    labels = getattr(meta, "labels", None) if meta is not None else None
+    if labels:
+        probe_meta["labels"] = dict(labels)
+    annotations = dict(getattr(meta, "annotations", None) or {}) if meta is not None else {}
+    annotations[_CONFIGMAP_WRITE_ID_ANNOTATION] = "sf2loki-doctor-dry-run"
+    probe_meta["annotations"] = annotations
+
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": probe_meta,
+        "data": {_CONFIGMAP_DATA_KEY: _encode_document(probe_doc)},
+    }
+
+
+def _default_k8s_core_api_factory(
+    cfg: ConfigMapStateConfig,
+) -> Callable[[], AbstractAsyncContextManager[Any]]:
+    """Build the real ``CoreV1Api`` factory (lazy import; needs the ``k8s`` extra)."""
+
+    def _factory() -> AbstractAsyncContextManager[Any]:
+        from kubernetes_asyncio import client
+        from kubernetes_asyncio import config as k8s_config
+
+        @contextlib.asynccontextmanager
+        async def _cm() -> AsyncGenerator[Any]:
+            configuration = client.Configuration()
+            if cfg.kubeconfig is not None:
+                await k8s_config.load_kube_config(
+                    config_file=str(cfg.kubeconfig),
+                    client_configuration=configuration,
+                )
+            else:
+                k8s_config.load_incluster_config(client_configuration=configuration)
+            api_client = client.ApiClient(configuration=configuration)
+            try:
+                yield client.CoreV1Api(api_client)
+            finally:
+                await api_client.close()
+
+        return _cm()
+
+    return _factory
+
+
+async def _check_state_configmap(
+    cfg: ConfigMapStateConfig,
+    *,
+    api_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
+) -> CheckResult:
+    """Prove get/create/update RBAC on the configured ConfigMap via dry-run calls.
+
+    Matches :func:`_check_coordinator_k8s_lease`: uses ``dry_run="All"`` against
+    the configured ConfigMap so it works under least-privilege ``resourceNames``
+    RBAC without mutating live checkpoints or leaving stray ConfigMaps behind.
+    """
+    if api_factory is None:
+        if importlib.util.find_spec("kubernetes_asyncio") is None:
+            return CheckResult(
+                "state",
+                "FAIL",
+                "state.store is 'configmap' but the Kubernetes dependencies are not "
+                "installed; install the extra: uv sync --extra k8s",
+            )
+        api_factory = _default_k8s_core_api_factory(cfg)
+
+    cm_ref = f"{cfg.namespace}/{cfg.name}"
+    try:
+        async with api_factory() as api:
+            try:
+                cm = await api.read_namespaced_config_map(name=cfg.name, namespace=cfg.namespace)
+            # Classify SDK and fake-adapter errors by status without importing SDK error types.
+            except Exception as exc:  # noqa: BLE001
+                if _k8s_status(exc) != 404:
+                    return CheckResult(
+                        "state",
+                        "FAIL",
+                        f"cannot read ConfigMap {cm_ref}: {exc}. The pod's ServiceAccount "
+                        "needs get/create/update on this ConfigMap in this namespace.",
+                    )
+                try:
+                    await api.create_namespaced_config_map(
+                        namespace=cfg.namespace,
+                        body=_k8s_configmap_probe_body(cfg),
+                        dry_run="All",
+                    )
+                # A failed dry-run is a failed capability check, whatever the adapter raises.
+                except Exception as create_exc:  # noqa: BLE001
+                    return CheckResult(
+                        "state",
+                        "FAIL",
+                        f"ConfigMap {cm_ref} does not exist yet and a dry-run create "
+                        f"failed: {create_exc}. The pod's ServiceAccount needs "
+                        "get/create/update on this ConfigMap in this namespace.",
+                    )
+                return CheckResult(
+                    "state",
+                    "PASS",
+                    f"ConfigMap {cm_ref} does not exist yet; dry-run create OK "
+                    "(created on first commit)",
+                )
+            if getattr(cm, "immutable", False):
+                return CheckResult(
+                    "state",
+                    "FAIL",
+                    f"ConfigMap {cm_ref} is marked immutable (immutable: true) and cannot "
+                    "store advancing checkpoints; recreate it without immutable: true.",
+                )
+            try:
+                decoded = _decode_config_map_data(
+                    dict(getattr(cm, "data", None) or {}),
+                    has_binary_data=bool(getattr(cm, "binary_data", None)),
+                    target=f"configmap://{cm_ref}",
+                )
+            except StateObjectCorruptError as exc:
+                return CheckResult("state", "FAIL", str(exc))
+            probe_body = _k8s_configmap_replace_probe_body(cfg, cm, decoded)
+            try:
+                await api.replace_namespaced_config_map(
+                    name=cfg.name, namespace=cfg.namespace, body=probe_body, dry_run="All"
+                )
+            # Preserve the distinction between successful get and failed dry-run update.
+            except Exception as exc:  # noqa: BLE001
+                return CheckResult(
+                    "state",
+                    "FAIL",
+                    f"ConfigMap {cm_ref} is readable but a dry-run update failed: {exc}. "
+                    "The pod's ServiceAccount needs update on this ConfigMap in this namespace.",
+                )
+            return CheckResult(
+                "state", "PASS", f"ConfigMap {cm_ref} is reachable; get/update dry-run OK"
+            )
+    # Factory and context failures belong to the state report.
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult("state", "FAIL", f"cannot reach the Kubernetes API: {exc}")
 
 
 # ---------------------------------------------------------------------------
