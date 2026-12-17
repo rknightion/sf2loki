@@ -63,4 +63,13 @@ def build_store(cfg: StateConfig, *, exclusive_lock: bool = True) -> CheckpointS
         from sf2loki.state.azure_store import AzureCheckpointStore
 
         return AzureCheckpointStore(cfg.azure)
+    if cfg.store == "configmap":
+        if importlib.util.find_spec("kubernetes_asyncio") is None:
+            raise ConfigError(
+                "state.store is 'configmap' but the Kubernetes dependencies are not installed; "
+                "install the extra: uv sync --extra k8s"
+            )
+        from sf2loki.state.configmap_store import ConfigMapCheckpointStore
+
+        return ConfigMapCheckpointStore(cfg.configmap)
     return FileCheckpointStore(cfg.file.path, exclusive_lock=exclusive_lock)

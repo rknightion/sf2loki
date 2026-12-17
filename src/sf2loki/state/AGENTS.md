@@ -1,6 +1,6 @@
 # src/sf2loki/state
 
-The `CheckpointStore` seam (`base.py`: `load` / `commit`, keyed per source stream) with three
+The `CheckpointStore` seam (`base.py`: `load` / `commit`, keyed per source stream) with five
 backends, plus `org_view.py` for multi-org key namespacing.
 
 ## Every backend is a compare-and-swap, by a different primitive
@@ -20,20 +20,31 @@ backends, plus `org_view.py` for multi-org key namespacing.
   `StateStoreConflictError` from `s3_store` rather than redefining it. Load is `download_metadata`
   (for the generation) then `download` (for the body), and the `upload` kwarg is `parameters=`, not
   `params=`.
+- `azure_store.py` (needs the `sf2loki[azure]` extra): same whole-document shape on a single block
+  blob with `If-None-Match: *` / `If-Match` ETag preconditions and a `sf2loki_write_id` metadata
+  tag to reconcile lost acknowledgements after transient errors.
+- `configmap_store.py` (needs the `sf2loki[k8s]` extra): whole JSON document under
+  `data["state.json"]` of one Kubernetes ConfigMap, using `create` then `replace` with
+  `metadata.resourceVersion` CAS and a `sf2loki.io/write-id` annotation for lost-ack
+  reconciliation. Concurrent commits are coalesced over `batch_interval` (default `750ms`, `0s`
+  for immediate writes) so multi-org deployments do not hammer the API server and etcd; every
+  caller still waits for API acknowledgement. Same-key updates serialize across batches, per-entry
+  checks enforce the 900 KiB cap under the 1 MiB ConfigMap limit without failing sibling entries,
+  and ConfigMaps with unexpected keys or `binaryData` are refused rather than overwritten.
 
-Both object stores import their client library lazily inside the default client factory, so the
-modules stay importable and unit-testable with an injected fake and no extra installed.
+All remote stores import their client library lazily inside the default client/adapter factory, so
+the modules stay importable and unit-testable with an injected fake and no extra installed.
 `build_store` therefore has to check the extra itself, and for GCS it checks the bare top-level
 name `find_spec("gcloud")`: `find_spec("gcloud.aio.storage")` imports the parent and RAISES when
 the extra is absent, bypassing the friendly error.
 
 ## Fencing hooks are duck-typed, not on the protocol
 
-All three stores implement `set_fence(...)`; only `file_store.py` implements `set_epoch(...)`, the
-durable epoch fence that gives the CAS-less shared file store what the object stores get from an
-ETag or a generation. `app.py` wires whichever the active coordinator offers via `getattr`. Neither
-is declared on the `CheckpointStore` protocol. `../coordinate/AGENTS.md` owns the leadership
-contract behind them.
+All five stores implement `set_fence(...)`; only `file_store.py` implements `set_epoch(...)`, the
+durable epoch fence that gives the CAS-less shared file store what the remote stores get from an
+ETag, generation, or `resourceVersion`. `app.py` wires whichever the active coordinator offers via
+`getattr`. Neither is declared on the `CheckpointStore` protocol. `../coordinate/AGENTS.md` owns
+the leadership contract behind them.
 
 ## Multi-org key namespacing (`org_view.py`)
 

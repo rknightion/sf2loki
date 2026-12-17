@@ -54,14 +54,44 @@ app.kubernetes.io/part-of: sf2loki
 {{- end -}}
 {{- end -}}
 
-{{/* A raw configOverride hides the coordinator, so keep the token unless explicitly disabled. */}}
+{{/* Checkpoint ConfigMap name when ConfigMap state RBAC is active, else empty.
+     Derived from config.state.configmap.name when config.state.store is "configmap"
+     (and configOverride is empty), or explicitly set via ha.checkpointConfigMapName
+     (used when configOverride hides the config map). Rejects collisions with the
+     chart's own config or env ConfigMaps so the pod never gets write access to them. */}}
+{{- define "sf2loki.checkpointConfigMapName" -}}
+{{- $explicit := trim (default "" .Values.ha.checkpointConfigMapName) -}}
+{{- $fromConfig := "" -}}
+{{- if and (empty .Values.configOverride) .Values.config .Values.config.state (eq .Values.config.state.store "configmap") -}}
+  {{- if .Values.config.state.configmap -}}
+    {{- $fromConfig = trim (default "" .Values.config.state.configmap.name) -}}
+  {{- end -}}
+  {{- if empty $fromConfig -}}
+    {{- fail "config.state.store=configmap requires a non-empty config.state.configmap.name" -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $explicit $fromConfig (ne $explicit $fromConfig) -}}
+  {{- fail (printf "ha.checkpointConfigMapName (%s) must match config.state.configmap.name (%s)" $explicit $fromConfig) -}}
+{{- end -}}
+{{- $name := default $fromConfig $explicit -}}
+{{- if $name -}}
+  {{- $fullname := include "sf2loki.fullname" . -}}
+  {{- if or (eq $name (printf "%s-config" $fullname)) (eq $name (printf "%s-env" $fullname)) -}}
+    {{- fail (printf "checkpoint ConfigMap name (%s) cannot match the release config or env ConfigMap" $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}
+
+{{/* A raw configOverride hides the coordinator and state store, so keep the token unless explicitly disabled. */}}
 {{- define "sf2loki.automountServiceAccountToken" -}}
 {{- $automount := .Values.serviceAccount.automount -}}
+{{- $checkpointCM := include "sf2loki.checkpointConfigMapName" . -}}
 {{- if kindIs "bool" $automount -}}
 {{- $automount -}}
 {{- else if not (kindIs "invalid" $automount) -}}
 {{- fail "serviceAccount.automount must be a boolean or null" -}}
-{{- else if or .Values.configOverride .Values.ha.enabled (and .Values.config .Values.config.coordinate (eq .Values.config.coordinate.type "k8s_lease")) -}}
+{{- else if or .Values.configOverride .Values.ha.enabled (not (empty $checkpointCM)) (and .Values.config .Values.config.coordinate (eq .Values.config.coordinate.type "k8s_lease")) -}}
 true
 {{- else -}}
 false

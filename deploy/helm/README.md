@@ -101,19 +101,26 @@ config:
       name: sf2loki-leader
 
   state:
-    store: s3   # or gcs or azure; the local file store is per-pod and invalid for HA
-    s3:
-      bucket: my-sf2loki-state
+    store: configmap   # or s3, gcs or azure; the local file store is per-pod and invalid for HA
+    configmap:
+      namespace: ${POD_NAMESPACE}
+      name: sf2loki-checkpoints
+      batch_interval: 750ms
 ```
 
 `ha.enabled: true` also makes the chart render the lease RBAC (`Role`/`RoleBinding` scoped to
 exactly `ha.leaseName`, nothing cluster-wide) and add best-effort pod anti-affinity plus
-host/zone topology spread, so the pair doesn't land on the same node or AZ. A 3rd replica only
-adds an idle standby — HA is 2 replicas, not N.
+host/zone topology spread, so the pair doesn't land on the same node or AZ. When
+`config.state.store: configmap` is set (standalone or HA), the chart adds `create` and
+`resourceNames`-scoped `get`/`update` rules for that checkpoint ConfigMap only (never `delete`,
+and colliding with `<fullname>-config` or `<fullname>-env` fails the render). If you use
+`configOverride` with `state.store: configmap`, set `ha.checkpointConfigMapName` so the chart
+renders the same scoped ConfigMap RBAC. A 3rd replica only adds an idle standby — HA is 2
+replicas, not N.
 
-Use a derived image with the `k8s` extra and the extra for your shared state store (`s3`,
-`gcs` or `azure`). The published image does not include optional extras. For AKS credentials,
-see [Azure Blob Storage](../../docs/deployment/state.md#azure-blob-storage).
+Use a derived image with the `k8s` extra (which covers both `k8s_lease` and `configmap`) and any
+object-store extra (`s3`, `gcs` or `azure`) if used. The published image does not include optional
+extras. For AKS credentials, see [Azure Blob Storage](../../docs/deployment/state.md#azure-blob-storage).
 
 ## ServiceAccount
 
@@ -135,10 +142,11 @@ configuration the pods need for the shared state store.
 ### Kubernetes API token
 
 By default, `serviceAccount.automount: null` leaves the Kubernetes API token unmounted unless
-`ha.enabled` is on, `config.coordinate.type` is `k8s_lease`, or a non-empty `configOverride`
-hides the coordinator from Helm. A standalone `k8s_lease` deployment still needs its own Lease
+`ha.enabled` is on, `config.coordinate.type` is `k8s_lease`, `config.state.store` is `configmap`
+(or `ha.checkpointConfigMapName` is set), or a non-empty `configOverride` hides the coordinator
+and state store from Helm. A standalone `k8s_lease` deployment still needs its own Lease
 permissions when `ha.enabled` is off. If you enable the chart's NetworkPolicy, allow API access
-separately for consumers outside `ha.enabled`.
+separately for consumers outside `ha.enabled` and `state.store: configmap`.
 
 An explicit boolean `serviceAccount.automount` takes precedence. Set `true` if an extra
 container needs the token. Set `false` only if no container needs the projected Kubernetes
@@ -202,8 +210,8 @@ ingress+egress, then permits: the health port (kubelet probes, from anywhere —
 portable selector for "the node"), DNS via a namespace+pod selector, Salesforce REST/SOAP
 (443), Salesforce Pub/Sub (7443, a **distinct** port from REST), Loki push (443), OTLP metrics
 (443, reuses the Loki CIDR when `otlpCIDR` is empty), the shared state store (443, only
-relevant with a remote state store), and - only under `ha.enabled` - the Kubernetes API
-server for Lease leader election.
+relevant with a remote state store), and - when `ha.enabled` or `state.store: configmap` is
+active - the Kubernetes API server for Lease leader election and ConfigMap checkpoints.
 
 Every `*CIDR` value defaults to `0.0.0.0/0` — a **placeholder**, not a real restriction.
 Standard Kubernetes `NetworkPolicy` is CIDR/label-based and cannot match FQDNs like

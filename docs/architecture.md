@@ -307,6 +307,11 @@ clobbering:
   (`ifGenerationMatch`) instead of an ETag, raising the same `StateStoreConflictError`.
 - **Azure Blob** (`sf2loki[azure]` extra) uses the same ETag conditions as S3. After a lost
   acknowledgement, it accepts the write only if a fresh read proves the exact operation landed.
+- **Kubernetes ConfigMap** (`sf2loki[k8s]` extra) stores the JSON document in `data["state.json"]`
+  using `create` / `replace` with `resourceVersion` CAS and a `sf2loki.io/write-id` annotation for
+  lost-acknowledgement reconciliation. Concurrent commits coalesce over `batch_interval` (default
+  `750ms`, `0s` for immediate writes) to keep API and etcd load bounded across many orgs, with a
+  900 KiB size cap under the 1 MiB ConfigMap limit.
 
 Remote stores need no mounted volume, so they suit stateless compute. See
 [State & Checkpoints](deployment/state.md) for setup, and

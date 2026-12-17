@@ -32,7 +32,7 @@ from pydantic import SecretStr
 from sf2loki import backfill as backfill_module
 from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.cli import main
-from sf2loki.config import AzureStateConfig, Config, StateConfig
+from sf2loki.config import AzureStateConfig, Config, ConfigMapStateConfig, StateConfig
 from sf2loki.deadletter import iter_dead_letters
 from sf2loki.model import Batch
 from sf2loki.obs.metrics import Metrics
@@ -1815,6 +1815,46 @@ def test_azure_backfill_checkpoint_target_is_separate() -> None:
     assert backfill.azure.blob_name == "prefix/state.json-backfill"
     assert backfill.azure.container == forward.azure.container
     assert forward.azure.blob_name == "prefix/state.json"
+
+
+def test_configmap_backfill_checkpoint_target_is_separate() -> None:
+    forward = StateConfig(
+        store="configmap",
+        configmap=ConfigMapStateConfig(namespace="sf2loki", name="sf2loki-checkpoints"),
+    )
+
+    backfill = backfill_module._backfill_state_config(forward)
+
+    assert backfill.configmap.name == "sf2loki-checkpoints-backfill"
+    assert backfill.configmap.namespace == forward.configmap.namespace
+    assert forward.configmap.name == "sf2loki-checkpoints"
+
+
+async def test_configmap_backfill_missing_extra_names_k8s_extra(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("sf2loki.state.importlib.util.find_spec", lambda _name: None)
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        state={"store": "configmap", "configmap": {"namespace": "sf2loki", "name": "cm"}},
+    )
+    rc = await run_backfill(
+        cfg,
+        since=datetime(2026, 6, 1, tzinfo=UTC),
+        until=None,
+        event_types=["Login"],
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "sf2loki[k8s]" in err
+    assert "sf2loki[configmap]" not in err
 
 
 @pytest.mark.parametrize("json_output", [False, True], ids=["table", "json"])

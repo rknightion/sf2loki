@@ -31,3 +31,11 @@ def test_build_store_gcs_without_extra_raises_actionable_error() -> None:
     # "gcloud" top-level name is checked (find_spec on the dotted path would raise).
     with pytest.raises(ConfigError, match=r"uv sync --extra gcs"):
         build_store(StateConfig(store="gcs", gcs={"bucket": "b"}))
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("kubernetes_asyncio") is not None, reason="k8s extra installed"
+)
+def test_build_store_configmap_without_extra_raises_actionable_error() -> None:
+    with pytest.raises(ConfigError, match=r"uv sync --extra k8s"):
+        build_store(StateConfig(store="configmap"))

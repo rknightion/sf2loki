@@ -2,7 +2,7 @@
 
 sf2loki resumes rather than replays from the beginning: per-topic `replay_id` and
 per-object watermarks are durably checkpointed to the configured `state.store` backend
-(`file`, `s3`, `gcs`, or `azure`; see [Configuration](../configuration/index.md)
+(`file`, `s3`, `gcs`, `azure`, or `configmap`; see [Configuration](../configuration/index.md)
 and the [`StateConfig` reference](../config-reference.md#stateconfig)). `sf2loki state`
 gives operators a supported way to inspect and repair those checkpoints instead of
 hand-editing the file store's JSON (undocumented, risky, and racing the daemon's
@@ -29,7 +29,7 @@ The commands use the same configured store as the daemon. `--key` on `show` is a
 
 ## Migrating state backends
 
-Move the checkpoints when switching between `file`, `s3`, `gcs` and `azure`. Starting the
+Move the checkpoints when switching between `file`, `s3`, `gcs`, `azure` and `configmap`. Starting the
 new store empty can replay a lookback window or leave a Pub/Sub ingestion gap.
 
 1. Stop all writers on both stores, including any HA standbys, and prevent automatic
@@ -127,6 +127,7 @@ ignored, so the window is silently empty.
 | `s3` | Conditional write (`If-Match` ETag, or `If-None-Match: *` for the first write) | No lock file to hold — a concurrent writer (the live daemon, or a second operator) racing the CLI gets a clear "another writer raced; retry" error instead of silently losing data. |
 | `gcs` | Conditional write via generation precondition (`ifGenerationMatch`) | Same fail-fast shape as `s3`, using GCS's generation number instead of an ETag. |
 | `azure` | Conditional block blob write (`If-None-Match: *` on create, `If-Match` with the current ETag on update) | A conflicting writer cannot overwrite the blob with stale checkpoints. |
+| `configmap` | Conditional ConfigMap write (`create` on first write, `replace` with `metadata.resourceVersion` on update) with write batching | A conflicting writer gets `StateStoreConflictError` rather than clobbering checkpoints. Concurrent commits coalesce over `batch_interval` (default `750ms`); document size is capped at 900 KiB. |
 
 ## Repairing checkpoints in an HA pair
 
@@ -178,6 +179,45 @@ and command lines. The endpoint must use HTTPS in either mode.
 `.sf2loki-doctor-probe`. Allow access to that blob as well as the checkpoint blob. The probe
 blob is kept and reused. Do not point another deployment's checkpoints at it.
 
+## Kubernetes ConfigMap
+
+Use `state.store: configmap` when running in Kubernetes and you want shared HA or restart-safe
+checkpoints without provisioning a persistent volume or an external cloud bucket. Install the
+`k8s` extra (`uv sync --locked --extra k8s` from a source checkout, or in a derived image - the
+published image carries no extras).
+
+```yaml
+state:
+  store: configmap
+  configmap:
+    namespace: ${POD_NAMESPACE}   # defaults to "default"; injected via downward API in Helm
+    name: sf2loki-checkpoints
+    batch_interval: 750ms         # coalesce concurrent writes; 0s for immediate writes
+    # kubeconfig: ~/.kube/config  # omit for in-cluster config; set for out-of-cluster CLI/dev
+```
+
+- **Storage format:** checkpoints are stored as one JSON document under `data["state.json"]`.
+  The store preserves existing labels and annotations on updates, writes a `sf2loki.io/write-id`
+  annotation to reconcile lost acknowledgements after transient API errors, and refuses to
+  overwrite corrupt JSON or a ConfigMap containing unrelated keys or `binaryData`.
+- **Write batching for multi-org scale:** the first pending commit opens a window of
+  `batch_interval` (default `750ms`). Concurrent commits from other lanes or workers join the
+  same ConfigMap write, and no caller returns success until Kubernetes acknowledges the durable
+  update. Two concurrent commits to the same key are written in separate batches so each receives
+  its own acknowledgement. The wait applies to solitary writes too; shorten `batch_interval` if
+  catch-up is slow, or set `0s` for immediate writes (at the cost of higher API and etcd traffic).
+  A longer interval leaves more delivered work awaiting a checkpoint, so a crash can replay that
+  window (at-least-once).
+- **Size limit:** ConfigMap checkpoints are capped at **900 KiB** (leaving headroom under the
+  1 MiB Kubernetes object size limit for metadata and `managedFields`). Within a multi-caller
+  batch, an entry that would exceed the cap fails its own caller without blocking sibling keys
+  that fit. Move to `s3`, `gcs`, or `azure` if your org and stream count outgrows 900 KiB.
+- **RBAC and `doctor`:** grant `create` (unscoped) and `get`/`update` scoped via `resourceNames`
+  to the checkpoint ConfigMap name only - never `delete`, and never the release's config or env
+  ConfigMap. The Helm chart renders this Role automatically when `config.state.store: configmap`
+  is set. `sf2loki doctor` verifies `get` and `create`/`update` using `dry_run="All"` against the
+  configured ConfigMap without modifying live checkpoints.
+
 ## Identifying the stuck key from `watermark_ts`
 
 The `sf2loki_watermark_timestamp_seconds` gauge (`source`, `object` labels) tracks
@@ -213,6 +253,7 @@ whole document, not just to one checkpoint key.
 | `s3` | Same bucket, with `-backfill` appended to `state.s3.key`. |
 | `gcs` | Same bucket, with `-backfill` appended to `state.gcs.object_name`. |
 | `azure` | Same container, with `-backfill` appended to `state.azure.blob_name`. |
+| `configmap` | Same namespace, with `-backfill` appended to `state.configmap.name`. |
 
 Backfill keys are shaped `backfill:{interval}:{event_type}` or
 `backfill:org={name}:{interval}:{event_type}`. To inspect them with `sf2loki state show`,
@@ -273,4 +314,4 @@ whole lookback period (or, for Pub/Sub, creating a real gap).
 - [Alerts](../observability/alerts.md) — the shipped alert pack; the signals that
   typically precede a `sf2loki state` intervention.
 - [Configuration reference](../config-reference.md) — `StateConfig` / `FileStateConfig`
-  / `S3StateConfig` / `GcsStateConfig` / `AzureStateConfig` field details.
+  / `S3StateConfig` / `GcsStateConfig` / `AzureStateConfig` / `ConfigMapStateConfig` field details.

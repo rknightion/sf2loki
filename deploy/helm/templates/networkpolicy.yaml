@@ -101,12 +101,12 @@ spec:
         - protocol: TCP
           port: {{ .Values.networkPolicy.dnsPort }}
 
-    {{- if .Values.ha.enabled }}
+    {{- $checkpointCM := include "sf2loki.checkpointConfigMapName" . }}
+    {{- if or .Values.ha.enabled (not (empty $checkpointCM)) }}
 
-    # Kubernetes API server egress — ONLY needed under active-passive HA, for the
-    # k8s_lease coordinator's Lease leader election (coordinate.type: k8s_lease). Omitted
-    # entirely when ha.enabled is false so a non-HA deployment doesn't need control-plane
-    # reachability at all.
+    # Kubernetes API server egress - needed for Lease leader election (ha.enabled)
+    # and/or Kubernetes ConfigMap checkpoints (state.store: configmap). Omitted when
+    # neither is active so a plain single-instance deployment needs no API access.
     - to:
         - ipBlock:
             cidr: {{ .Values.networkPolicy.apiServerCIDR }}

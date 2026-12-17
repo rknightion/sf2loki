@@ -505,13 +505,19 @@ set `service_file` only for an explicit key. The compare-and-swap uses GCS **gen
 [Azure Blob Storage](docs/deployment/state.md#azure-blob-storage) for the `azure` extra,
 workload identity and secret mount setup.
 
+**Kubernetes ConfigMap** (`state.store: configmap`, `sf2loki[k8s]` extra) stores checkpoints in
+one ConfigMap (`data["state.json"]`) with `resourceVersion` compare-and-swap, bounded write
+batching (`batch_interval`, default `750ms`) to limit API and etcd load across many orgs, and a
+900 KiB cap under the 1 MiB ConfigMap limit. See
+[Kubernetes ConfigMap](docs/deployment/state.md#kubernetes-configmap) for RBAC and tuning.
+
 ## Backfilling history
 
 `sf2loki backfill` is a one-shot CLI for pushing historical EventLogFile data into Loki — useful
 when you enable ingestion on an org that already has weeks of ELF history you want in Grafana, or
 to refill a gap after an outage. It reads the same config file as the daemon but keeps its own
-checkpoint document in the configured state store (`-backfill` appended to the file, S3, GCS or
-Azure target; see [Backfill checkpoints](docs/deployment/state.md#backfill-checkpoints)), so it's
+checkpoint document in the configured state store (`-backfill` appended to the file, ConfigMap,
+S3, GCS or Azure target; see [Backfill checkpoints](docs/deployment/state.md#backfill-checkpoints)), so it's
 safe to run alongside the running service and is resumable if interrupted.
 
 ```bash
@@ -741,8 +747,8 @@ still holding the lease. In-cluster config is used by default (works with a work
 been since it last saw the Lease's `resourceVersion` change, and only takes over once `lease_duration`
 has elapsed on *that* clock. The leader's `renewTime` (a wall-clock value) is written for
 observability/`kubectl describe` but never read back for staleness math, so cross-host wall-clock
-skew cannot cause a premature (or delayed) takeover. The state store must still be shared (the
-remote store above) so the standby resumes from the leader's checkpoints.
+skew cannot cause a premature (or delayed) takeover. The state store must still be shared
+(`configmap`, `s3`, `gcs`, or `azure` above) so the standby resumes from the leader's checkpoints.
 
 The pod's dedicated ServiceAccount needs `get` and `update` scoped to the Lease name plus `create`
 on `leases` in the coordinator's namespace (the Helm chart refuses to bind HA lease RBAC to the

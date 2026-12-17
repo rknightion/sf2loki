@@ -20,22 +20,24 @@ automountServiceAccountToken: {{ include "sf2loki.automountServiceAccountToken" 
 {{- end }}
 ---
 {{- /*
-Chart-managed RBAC for the Kubernetes-native HA coordinator (config.coordinate.type: k8s_lease).
-With ha.enabled: false the chart renders no lease RBAC; a standalone deployment that still
-uses k8s_lease must arrange its own permissions.
+Chart-managed RBAC for the Kubernetes-native HA coordinator (config.coordinate.type: k8s_lease)
+and/or the Kubernetes ConfigMap checkpoint store (config.state.store: configmap or
+ha.checkpointConfigMapName).
 
-The coordinator only ever reads/writes ONE named Lease object (ha.leaseName, which MUST equal
-config.coordinate.k8s_lease.name), so the Role is scoped to this namespace, not cluster-wide —
-a compromised sf2loki pod can't touch Leases (or anything else) outside it.
-
-sf2loki's checkpoint/watermark state lives in an external object store (config.state.store),
-NEVER a ConfigMap or any other in-cluster object, so there are deliberately NO configmap (or
-any other resource) rules here — leases are the only thing this Role ever grants.
+With neither enabled, the chart renders no Role or RoleBinding. When enabled, the Role is
+namespace-scoped, never cluster-wide, and never grants delete:
+  * Leases: create (unscoped; RBAC resourceNames cannot gate create), get/update scoped to
+    ha.leaseName.
+  * ConfigMaps (only when ConfigMap checkpoints are enabled): create (unscoped), get/update
+    scoped via resourceNames to the checkpoint ConfigMap only - the pod can never read or
+    modify its own config or env ConfigMap.
 */ -}}
-{{- if .Values.ha.enabled }}
+{{- $leaseRbac := .Values.ha.enabled -}}
+{{- $checkpointCM := include "sf2loki.checkpointConfigMapName" . -}}
+{{- if or $leaseRbac (not (empty $checkpointCM)) }}
 {{- $accountName := include "sf2loki.serviceAccountName" . }}
 {{- if or (empty (trim $accountName)) (eq (trim $accountName) "default") }}
-{{- fail "ha.enabled requires a dedicated ServiceAccount: the lease RoleBinding cannot use the namespace's shared default ServiceAccount. Set serviceAccount.name to a non-default name, or use serviceAccount.create=true with a non-default chart fullname." }}
+{{- fail "Kubernetes Lease or ConfigMap checkpoint RBAC requires a dedicated ServiceAccount: the RoleBinding cannot use the namespace's shared default ServiceAccount. Set serviceAccount.name to a non-default name, or use serviceAccount.create=true with a non-default chart fullname." }}
 {{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -45,6 +47,7 @@ metadata:
   labels:
     {{- include "sf2loki.labels" . | nindent 4 }}
 rules:
+{{- if $leaseRbac }}
   # create: the first replica to start up creates the Lease object if it doesn't exist yet.
   # RBAC resourceNames cannot gate `create` (the object doesn't exist yet to name), so this
   # rule is deliberately left unscoped — in practice every replica only ever targets the one
@@ -61,6 +64,19 @@ rules:
     resources: ["leases"]
     verbs: ["get", "update"]
     resourceNames: [{{ .Values.ha.leaseName | quote }}]
+{{- end }}
+{{- if not (empty $checkpointCM) }}
+  # create: the first replica creates the checkpoint ConfigMap if absent. RBAC resourceNames
+  # cannot gate `create`; get/update are scoped to exactly the checkpoint ConfigMap so the
+  # pod cannot read or modify its own config or env ConfigMaps. Never grants delete.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "update"]
+    resourceNames: [{{ $checkpointCM | quote }}]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

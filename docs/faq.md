@@ -143,7 +143,7 @@ permissions are ruled out. See [State & Checkpoints](deployment/state.md).
 ### Is there a Helm chart or support for stateless checkpoint backends?
 
 Yes - sf2loki publishes a cosign-signed OCI Helm chart at `oci://ghcr.io/rknightion/charts/sf2loki`
-([Kubernetes](deployment/kubernetes.md)) and supports `file`, `s3`, `gcs` and `azure` checkpoint
+([Kubernetes](deployment/kubernetes.md)) and supports `file`, `configmap`, `s3`, `gcs` and `azure` checkpoint
 stores ([State & Checkpoints](deployment/state.md)). Remember that the published container image
 omits optional extras, so remote state backends and `k8s_lease` need a derived image with those
 extras installed.

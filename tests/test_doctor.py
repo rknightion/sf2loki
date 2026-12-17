@@ -10,6 +10,7 @@ against a real in-process gRPC servicer.
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import fcntl
 import io
@@ -17,6 +18,7 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import cramjam
@@ -1277,6 +1279,151 @@ async def test_check_state_object_missing_extra_fails(monkeypatch: pytest.Monkey
 
     assert result.status == "FAIL"
     assert "uv sync --extra s3" in result.detail
+
+
+class _FakeK8sError(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+class _FakeCoreV1Api:
+    def __init__(
+        self,
+        *,
+        existing: Any = None,
+        read_error: Exception | None = None,
+        create_error: Exception | None = None,
+        replace_error: Exception | None = None,
+    ) -> None:
+        self.existing = existing
+        self.read_error = read_error
+        self.create_error = create_error
+        self.replace_error = replace_error
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    @contextlib.asynccontextmanager
+    async def connect(self):
+        yield self
+
+    async def read_namespaced_config_map(self, *, name: str, namespace: str) -> Any:
+        self.calls.append(("read", {"name": name, "namespace": namespace}))
+        if self.read_error is not None:
+            raise self.read_error
+        if self.existing is None:
+            raise _FakeK8sError(404)
+        return self.existing
+
+    async def create_namespaced_config_map(
+        self, *, namespace: str, body: dict[str, Any], dry_run: str | None = None
+    ) -> Any:
+        self.calls.append(("create", {"namespace": namespace, "body": body, "dry_run": dry_run}))
+        if self.create_error is not None:
+            raise self.create_error
+        return body
+
+    async def replace_namespaced_config_map(
+        self, *, name: str, namespace: str, body: Any, dry_run: str | None = None
+    ) -> Any:
+        self.calls.append(("replace", {"name": name, "namespace": namespace, "dry_run": dry_run}))
+        if self.replace_error is not None:
+            raise self.replace_error
+        return body
+
+
+@pytest.mark.asyncio
+async def test_check_state_configmap_missing_extra_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sf2loki.config import ConfigMapStateConfig
+
+    monkeypatch.setattr("sf2loki.doctor.importlib.util.find_spec", lambda _name: None)
+    result = await doctor_module._check_state_configmap(ConfigMapStateConfig())
+    assert result.status == "FAIL"
+    assert "uv sync --extra k8s" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_check_state_configmap_absent_uses_dry_run_create() -> None:
+    from sf2loki.config import ConfigMapStateConfig
+
+    api = _FakeCoreV1Api()
+    cfg = ConfigMapStateConfig(namespace="sf2loki", name="sf2loki-checkpoints")
+    result = await doctor_module._check_state_configmap(cfg, api_factory=api.connect)
+
+    assert result.status == "PASS"
+    assert "dry-run create OK" in result.detail
+    assert [op for op, _ in api.calls] == ["read", "create"]
+    assert api.calls[1][1]["dry_run"] == "All"
+    assert api.calls[1][1]["body"]["data"] == {"state.json": "{}"}
+
+
+@pytest.mark.asyncio
+async def test_check_state_configmap_existing_uses_dry_run_replace() -> None:
+    from sf2loki.config import ConfigMapStateConfig
+
+    existing = SimpleNamespace(data={"state.json": '{"a":"1"}'}, binary_data=None)
+    api = _FakeCoreV1Api(existing=existing)
+    cfg = ConfigMapStateConfig(namespace="sf2loki", name="sf2loki-checkpoints")
+    result = await doctor_module._check_state_configmap(cfg, api_factory=api.connect)
+
+    assert result.status == "PASS"
+    assert "get/update dry-run OK" in result.detail
+    assert [op for op, _ in api.calls] == ["read", "replace"]
+    assert api.calls[1][1]["dry_run"] == "All"
+
+
+@pytest.mark.asyncio
+async def test_check_state_configmap_rejects_foreign_or_forbidden() -> None:
+    from sf2loki.config import ConfigMapStateConfig
+
+    cfg = ConfigMapStateConfig(namespace="sf2loki", name="sf2loki-checkpoints")
+
+    foreign = SimpleNamespace(data={"config.yaml": "sink: {}"}, binary_data=None)
+    api_foreign = _FakeCoreV1Api(existing=foreign)
+    res_foreign = await doctor_module._check_state_configmap(cfg, api_factory=api_foreign.connect)
+    assert res_foreign.status == "FAIL"
+    assert "unexpected data keys" in res_foreign.detail
+    assert [op for op, _ in api_foreign.calls] == ["read"]
+
+    api_403 = _FakeCoreV1Api(read_error=_FakeK8sError(403))
+    res_403 = await doctor_module._check_state_configmap(cfg, api_factory=api_403.connect)
+    assert res_403.status == "FAIL"
+    assert "cannot read ConfigMap" in res_403.detail
+
+    api_create_fail = _FakeCoreV1Api(create_error=_FakeK8sError(403))
+    res_create = await doctor_module._check_state_configmap(
+        cfg, api_factory=api_create_fail.connect
+    )
+    assert res_create.status == "FAIL"
+    assert "dry-run create failed" in res_create.detail
+
+    valid = SimpleNamespace(data={"state.json": "{}"}, binary_data=None)
+    api_replace_fail = _FakeCoreV1Api(existing=valid, replace_error=_FakeK8sError(403))
+    res_replace = await doctor_module._check_state_configmap(
+        cfg, api_factory=api_replace_fail.connect
+    )
+    assert res_replace.status == "FAIL"
+    assert "dry-run update failed" in res_replace.detail
+
+
+@pytest.mark.asyncio
+async def test_check_state_dispatches_configmap_backend(
+    base_config: Callable[..., Config], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+
+    async def fake_check(cfg: Any) -> doctor_module.CheckResult:
+        seen.append(f"{cfg.namespace}/{cfg.name}")
+        return doctor_module.CheckResult("state", "PASS", "ok")
+
+    monkeypatch.setattr(doctor_module, "_check_state_configmap", fake_check)
+    cfg = base_config(
+        state={"store": "configmap", "configmap": {"namespace": "prod", "name": "cm-state"}}
+    )
+    result = await doctor_module._check_state(cfg)
+    assert result.status == "PASS"
+    assert seen == ["prod/cm-state"]
 
 
 @pytest.mark.asyncio
