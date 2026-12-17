@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.2.0](https://github.com/rknightion/sf2loki/compare/v2.1.0...v2.2.0) (2026-12-17)
+
+
+### Features
+
+* **state:** restore batched ConfigMap checkpoint store ([#770](https://github.com/rknightion/sf2loki/issues/770)) ([7ac8429](https://github.com/rknightion/sf2loki/commit/7ac84296c80eacf6e85861abb6cb4807da1cc8f2))
+
+
+### Bug Fixes
+
+* **docker:** upgrade shadow packages in runtime image ([#771](https://github.com/rknightion/sf2loki/issues/771)) ([45811b0](https://github.com/rknightion/sf2loki/commit/45811b0163ee055d745d98fb9e3d20b95a78d874))
+
+
+### Documentation
+
+* keep project-specific checks and remove repeated instructions ([#752](https://github.com/rknightion/sf2loki/issues/752)) ([cab89fa](https://github.com/rknightion/sf2loki/commit/cab89fa3ed3fc9eacab4a5f1abf7552780b88a89))
+
 ## [2.1.0](https://github.com/rknightion/sf2loki/compare/v2.0.0...v2.1.0) (2026-12-09)
 
 
