@@ -59,7 +59,7 @@ def test_round_trip_keeps_the_shaped_entry(tmp_path: Path) -> None:
     assert list(record.entry.structured_metadata.items()) == list(entry.structured_metadata.items())
     assert record.entry.checkpoint == entry.checkpoint
     assert record.entry.timestamp == datetime(2025, 1, 2, 2, 4, 5, 654321, tzinfo=UTC)
-    assert record.reason == "bad_request"
+    assert record.reason == "red-proof-sentinel"
     assert record.truncated is True
     assert record.captured_at.tzinfo is UTC
 
