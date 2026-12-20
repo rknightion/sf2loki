@@ -71,8 +71,8 @@ recipes.
 
 ## License obligations
 
-sf2loki is licensed [AGPL-3.0-only](https://github.com/rknightion/sf2loki/blob/main/LICENSE) — free
-to use, modify, and self-host. The AGPL's network-use clause applies: if you run a **modified**
-version of sf2loki as a network service (including as a hosted/managed offering), you must offer
-the modified source to the users of that service. Running an unmodified build (including the
-published container image) carries no source-offer obligation beyond the license text itself.
+sf2loki is licensed under [Apache-2.0](https://github.com/rknightion/sf2loki/blob/main/LICENSE) -
+free to use, modify, self-host, and redistribute. Apache-2.0 has no network-use or copyleft
+source-offer obligation. If you redistribute modified or unmodified versions, retain the licence
+and copyright notices and note any changes in modified files as required by Section 4 of the
+licence.

@@ -28,8 +28,8 @@ Useful extras: `just fmt` formats Python sources and the justfile, `just test` r
   them. CI has drift gates.
 - **Label discipline is a feature.** Anything that adds Loki stream labels or otherwise touches
   cardinality gets extra scrutiny; see `docs/architecture.md`.
-- **No DCO or CLA.** By contributing you agree your work is licensed under the project license
-  (AGPL-3.0-only).
+- **No DCO or CLA.** By contributing you agree your work is licensed under the project licence
+  (Apache-2.0).
 
 Codex and Claude Code cloud environments: set the environment's setup script to
 `bash scripts/cloud-environment-setup.sh`. It installs `uv` and `just`, the pinned Python and the locked

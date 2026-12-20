@@ -13,6 +13,7 @@ bump or tag step.
    - `CHANGELOG.md`
    - `pyproject.toml` and `src/sf2loki/__init__.py` (version bump)
    - `deploy/helm/Chart.yaml` (`version` and `appVersion`)
+   - `docs/deployment/kubernetes.md` (Helm chart `--version` pins)
    - `uv.lock` (matching project version so locked CI can run)
    - `.release-please-manifest.json` (current released version)
 3. **Merging the release PR** creates a Git tag (format `vX.Y.Z` - `include-v-in-tag: true`) and a

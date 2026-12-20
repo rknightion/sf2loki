@@ -823,5 +823,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and
 
 ## License
 
-[AGPL-3.0-only](LICENSE) — free to use, modify, and self-host; if you run a modified version
-as a network service, the AGPL requires you to offer its source to those users.
+[Apache-2.0](LICENSE) - free to use, modify, self-host, and redistribute under the terms of
+the Apache License 2.0.
