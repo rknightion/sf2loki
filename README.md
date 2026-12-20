@@ -1,76 +1,59 @@
-# sf2loki
+# sf2loki - Salesforce Event Monitoring to Grafana Loki
 
+[![Docs](https://img.shields.io/badge/docs-m7kni.io%2Fsf2loki-003f40)](https://m7kni.io/sf2loki/)
+[![Release](https://img.shields.io/github/v/release/rknightion/sf2loki)](https://github.com/rknightion/sf2loki/releases)
+[![CI](https://github.com/rknightion/sf2loki/actions/workflows/ci.yml/badge.svg)](https://github.com/rknightion/sf2loki/actions/workflows/ci.yml)
+[![Container](https://img.shields.io/badge/container-ghcr.io-003f40)](https://github.com/rknightion/sf2loki/pkgs/container/sf2loki)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/rknightion/sf2loki/badge)](https://scorecard.dev/viewer/?uri=github.com/rknightion/sf2loki)
+[![Licence](https://img.shields.io/github/license/rknightion/sf2loki)](LICENSE)
 
-Ship Salesforce Event Monitoring data into Grafana Loki.
+`sf2loki` is a long-running Python/asyncio service that ships Salesforce Event Monitoring logs into
+Grafana Loki - covering Real-Time Event Monitoring (Pub/Sub API over gRPC + Avro, plus custom
+platform events and Change Data Capture), SOQL-polled objects, EventLogFile CSV exports, and opt-in
+ApexLog debug logs. It targets Grafana Cloud Loki, self-hosted Loki, and local Grafana Alloy
+(`loki.source.api`) with strict label-cardinality discipline, multi-org ingestion, and
+active-passive high availability.
 
-`sf2loki` is a long-running Python/asyncio service that ingests Salesforce **Real-Time Event
-Monitoring** (RTEM) streaming events via the Pub/Sub API (gRPC + Avro) and stored event objects via
-SOQL, then pushes them to Loki with strict label-cardinality discipline. It targets Grafana Cloud
-Loki, self-hosted Loki, and local Alloy (`loki.source.api`).
+Loki is a log store rather than a compliance SIEM archive of record; if you need immutable raw event
+retention alongside Loki, enable the opt-in [S3 Object Lock archive](docs/deployment/s3-archive.md).
+See [Why This Shipper](docs/comparison.md) for trade-offs and
+[Architecture](docs/architecture.md) for the full design.
 
-See [the architecture docs](docs/architecture.md) for the full architecture, frozen seams, and label strategy.
+```mermaid
+flowchart LR
+  subgraph SF["Salesforce orgs"]
+    PS["Pub/Sub API (RTEM, CDC, custom)"]
+    ELO["SOQL-polled objects"]
+    ELF["EventLogFile CSV"]
+    AL["ApexLog (opt-in)"]
+  end
 
-## Highlights
+  subgraph PIPE["sf2loki pipeline"]
+    SL["Streaming lane (bounded queue)"]
+    BL["Bulk lane (bounded queue)"]
+    EG["PII redaction, sampling, cost controls"]
+  end
 
-- **Pluggable sources** behind one async-iterator seam: Pub/Sub streaming (Phase 1), SOQL polling of
-  stored objects (Phase 2), EventLogFile CSV ingestion (Phase 3). These are **alternative per-category
-  channels** — ingest each event category (Login, API, Report, …) from exactly one source; a fail-fast
-  overlap guard refuses to start if a category is enabled on more than one (bypass: `allow_overlap`).
-  A separate opt-in **ApexLog** source (`sources.apexlog`) streams Apex debug logs via the Tooling
-  API for developer debugging — off by default, one API call per log body (see
-  [sources: ApexLog](docs/sources/apexlog.md)). The Pub/Sub
-  source also carries **your own custom platform events** (`/event/My_Event__e`) and **Change Data
-  Capture** channels (`/data/AccountChangeEvent`) — any explicit topic, no engine change (see
-  [sources: Pub/Sub — custom events & CDC](docs/sources/pubsub.md)).
-- **Loki sink**: protobuf + snappy by default (canonical push wire format), JSON + gzip as a debug
-  encoding. Both carry structured metadata.
-- **Cardinality discipline**: a fixed stream label allowlist, checked at startup. To filter by
-  high-cardinality fields, select their exact Salesforce names as structured metadata (for example,
-  RTEM `UserId`, `SourceIp` and `SessionKey`). Select `replay_id` to attach the Pub/Sub replay cursor.
-  See [structured metadata and labels](docs/sources/index.md#label-cardinality-discipline) for
-  source-specific names and the per-ELF-type overrides.
-- **Loki-safe lines**: one entry per ELF row (never a whole file as one line), plus a per-line byte cap
-  (`batch.max_line_bytes`, default 256 KiB) that truncates an oversized line before push so one fat row
-  can't get its whole batch rejected.
-- **Resumable**: per-topic `replay_id` / per-object watermark checkpointing to a local JSON file or
-  [remote object storage](docs/deployment/state.md) (S3-compatible, GCS or Azure Blob); at-least-once
-  delivery and structural backpressure (no silent drops). Optional active-passive HA with commit
-  fencing.
-- **Lanes (bulk can't starve streaming)**: realtime Pub/Sub and bulk sources (EventLogFile,
-  big-object polling, ApexLog) run on separate internal lanes — each its own queue, push worker, and
-  byte budget — so a multi-million-row Daily ELF drain never head-of-line-blocks live streams. Up to
-  two Loki pushes are in flight at once; per-key commit ordering is preserved (a source's checkpoint
-  keys stay within one lane). Worst-case buffered memory is `2 × queue_max_bytes`.
-- **Self-observable (OTel-native)**: all metrics — connector self-observability **and** Salesforce org
-  limits (API usage, storage, streaming events) — push via **OTLP/HTTP** (Grafana Cloud or a local
-  Alloy `otelcol.receiver.otlp`); plus `/healthz`, `/readyz`, structured logs, graceful shutdown.
-- **Operable from day one**: `sf2loki doctor` runs a live end-to-end preflight (auth, permissions,
-  entitlements, Pub/Sub reachability, a Loki test write); `sf2loki backfill` loads historical
-  EventLogFile data; a suite of Grafana **dashboards and a Grafana-managed alert + recording-rule
-  pack** ship in [`deploy/grafana/`](deploy/grafana/).
-- **Compliance & cost controls**: declarative PII transforms (hash / mask / drop field / drop row /
-  regex), deterministic per-type sampling, sink rate caps, and a daily byte budget with a lossless
-  pause mode — all opt-in.
+  subgraph DEST["Destinations and state"]
+    LOKI["Grafana Loki (protobuf + snappy)"]
+    S3["S3 Object Lock archive (optional)"]
+    CP["Checkpoints (file, ConfigMap, S3, GCS, Azure)"]
+    OTLP["OTLP metrics and stage traces"]
+  end
 
-## Documentation
+  PS --> SL
+  ELO --> BL
+  ELF --> BL
+  AL --> BL
+  SL --> EG
+  BL --> EG
+  EG --> S3
+  EG --> LOKI
+  LOKI --> CP
+  PIPE -.-> OTLP
+```
 
-Full documentation is published at **[m7kni.io/sf2loki](https://m7kni.io/sf2loki/)**. Key pages:
-
-- [Architecture](docs/architecture.md) — composition root, the four frozen seams, data flow,
-  label strategy, multi-org, checkpoint stores, HA model.
-- [Sources](docs/sources/index.md) — the source model + per-source guides: custom object polling,
-  login history / setup audit trail recipes, the overlap rule, PII redaction & sampling, cost controls.
-- [Observability › Alerts](docs/observability/alerts.md) — the Grafana-managed alert + recording-rule
-  pack: what each rule means and how to apply it with `gcx`.
-- [Observability › Dashboards](docs/observability/dashboards.md) — the bundled Grafana dashboard-v2
-  suite, the `gcx` apply workflow, and the metric-suffix requirement.
-- [Deployment › Kubernetes](docs/deployment/kubernetes.md) — the production Helm chart
-  (OCI at `ghcr.io/rknightion/charts/sf2loki`) for the active-passive HA pair.
-- [Development › Synthetic Activity Tool](docs/development/generate-activity.md) — synthetic activity
-  generator for exercising a dev org's Event Monitoring pipeline.
-
-## Install
+## Quick start and install
 
 sf2loki ships as a **container image** and as a **source checkout**. It is deliberately not
 published to PyPI, so there is no `pip`, `pipx` or `uvx` route: the container needs no Python on
@@ -99,6 +82,37 @@ The container is the right target for the always-on ingestion daemon and for the
 surfaces (`doctor`, `--check`, `backfill`) you run by hand around setup and troubleshooting. Reach
 for the source checkout when you want the package as a library, or when you need one of the
 optional extras, which the published image does not carry.
+
+## Capabilities
+
+| Area | What sf2loki provides | Reference |
+| --- | --- | --- |
+| **Four pluggable sources** | Pub/Sub streaming (RTEM, custom platform events `/event/*__e`, Change Data Capture `/data/*`), SOQL-polled objects, EventLogFile CSV ingestion, and opt-in ApexLog debug logs behind one async-iterator seam. A startup overlap guard prevents double-counting the same event category across sources (`allow_overlap` to bypass). | [Sources](docs/sources/index.md), [Pub/Sub](docs/sources/pubsub.md), [ApexLog](docs/sources/apexlog.md) |
+| **Loki cardinality discipline** | Protobuf + snappy push by default (JSON + gzip for debug), fixed startup-checked stream label allowlist, opt-in structured metadata (`UserId`, `SourceIp`, `SessionKey`, `replay_id`), one entry per EventLogFile row, and `batch.max_line_bytes` (default 256 KiB) truncation. | [Label cardinality](docs/sources/index.md#label-cardinality-discipline) |
+| **Isolated streaming and bulk lanes** | Realtime Pub/Sub and bulk sources (EventLogFile, big-object polling, ApexLog) run on separate queues, push workers, and byte budgets so a Daily ELF drain never head-of-line-blocks live streams (`2 x queue_max_bytes` worst-case buffer, per-key commit ordering). | [Architecture](docs/architecture.md) |
+| **Resumable state and HA** | Per-topic `replay_id` and per-object watermark checkpoints on local JSON, Kubernetes ConfigMap, S3, GCS, or Azure Blob with compare-and-swap writes, structural backpressure, and active-passive HA via file, Kubernetes, S3, or GCS leases. | [State & Checkpoints](docs/deployment/state.md), [High Availability](docs/deployment/high-availability.md) |
+| **Multi-org ingestion** | One process ingests multiple Salesforce orgs with shared or per-org Loki routes, per-org API limit tracking, and isolated auth failure recovery. | [Multi-org ingestion](#multi-org-ingestion) |
+| **Compliance and cost controls** | Opt-in declarative PII transforms (hash, mask, drop field/row, regex), deterministic sampling, sink rate caps, daily byte budget with lossless pause mode, dead-letter capture/replay, and S3 Object Lock raw archiving. | [PII & Sampling](docs/sources/pii-and-sampling.md), [Cost Controls](docs/sources/cost-controls.md), [Dead-letter](docs/deployment/dead-letter.md) |
+| **Operable and OTel-native** | OTLP/HTTP self-metrics, Salesforce org-limit metrics, and stage traces; `/healthz`, `/readyz`, and `/statusz`; `sf2loki doctor` preflight and `sf2loki backfill`; bundled Grafana dashboard-v2 suite, alert/recording rules, and OCI Helm chart (`ghcr.io/rknightion/charts/sf2loki`). | [Dashboards](docs/observability/dashboards.md), [Alerts](docs/observability/alerts.md), [Kubernetes](docs/deployment/kubernetes.md) |
+
+## Documentation
+
+Full documentation is published at **[m7kni.io/sf2loki](https://m7kni.io/sf2loki/)**. Key pages:
+
+- [Getting Started](docs/getting-started.md) - minimal end-to-end Docker Compose setup.
+- [Architecture](docs/architecture.md) - composition root, the four frozen seams, data flow,
+  label strategy, multi-org, checkpoint stores, and HA model.
+- [Sources](docs/sources/index.md) - source model, custom object polling, login history and setup
+  audit trail recipes, overlap rule, PII redaction, sampling, and cost controls.
+- [Configuration](docs/configuration/index.md) and [Full Reference](docs/config-reference.md) -
+  every key, type, default, and environment variable.
+- [Observability: Dashboards](docs/observability/dashboards.md) and
+  [Alerts](docs/observability/alerts.md) - bundled Grafana dashboard-v2 suite and Grafana-managed
+  alert + recording-rule pack in [`deploy/grafana/`](deploy/grafana/).
+- [Deployment: Kubernetes](docs/deployment/kubernetes.md) - production Helm chart
+  (`ghcr.io/rknightion/charts/sf2loki`) for standalone and active-passive HA deployments.
+- [Development: Synthetic Activity Tool](docs/development/generate-activity.md) - synthetic activity
+  generator for exercising a dev org's Event Monitoring pipeline.
 
 ## Salesforce setup (OAuth)
 
@@ -149,7 +163,7 @@ Field by field:
 - **Contact Phone / Info URL / Logo Image URL / Icon URL / Description** — optional, leave blank.
 
 **API (Enable OAuth Settings)**
-- **Enable OAuth** — **✅ tick** (turns on everything below).
+- **Enable OAuth** - **tick** (turns on everything below).
 
 **App Settings**
 - **Callback URL** — required field, but JWT bearer performs no redirect, so it's stored and never
@@ -162,16 +176,16 @@ Field by field:
   `refresh_token` / `offline_access` scope to authorise pre-approved JWT bearer requests even though
   this flow never issues or uses a refresh token. `openid`
   is needed only if you leave `salesforce.org_id` unset; set `org_id` in config to avoid needing it.
-- **Introspect all Tokens** — ❌ leave unticked (authorises introspecting *every* token in the org; the
+- **Introspect all Tokens** - leave unticked (authorises introspecting *every* token in the org; the
   app can already introspect its own).
-- **Configure ID token** — ❌ leave unticked (only relevant when `openid` is requested and an ID token
+- **Configure ID token** - leave unticked (only relevant when `openid` is requested and an ID token
   is consumed; the connector does neither).
 
-**Flow Enablement** — tick exactly one:
-- **Enable JWT Bearer Flow** — **✅ tick**.
-- **Enable Client Credentials Flow** — ❌. **Enable Authorization Code and Credentials Flow** — ❌.
-  **Enable Device Flow** — ❌. **Enable Token Exchange Flow** — ❌.
-  (Each disabled flow is one fewer way to mint a token from this app — least privilege.)
+**Flow Enablement** - tick exactly one:
+- **Enable JWT Bearer Flow** - **tick**.
+- **Enable Client Credentials Flow** - leave unticked. **Enable Authorization Code and Credentials Flow** - leave unticked.
+  **Enable Device Flow** - leave unticked. **Enable Token Exchange Flow** - leave unticked.
+  (Each disabled flow is one fewer way to mint a token from this app - least privilege.)
 
 **Security** - leave every default as-is (`Require secret for Web Server Flow` / `...Refresh Token Flow`
 / `Require PKCE` ticked; refresh-token rotation/idle-TTL/IP-allowlist and named-user JWT access tokens
