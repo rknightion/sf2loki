@@ -20,19 +20,23 @@ that renders the ServiceAccount, Deployment, Service, PodDisruptionBudget, and
 The chart is published to GHCR as an OCI artifact and cosign-signed by the
 shared container-publish pipeline:
 
+<!-- x-release-please-start-version -->
 ```bash
-helm show values oci://ghcr.io/rknightion/charts/sf2loki --version 2.0.0
+helm show values oci://ghcr.io/rknightion/charts/sf2loki --version 2.2.0
 ```
+<!-- x-release-please-end -->
 
 Write a `my-values.yaml` with your Salesforce/Loki config (see
 [Configuration](#configuration) below), then install:
 
+<!-- x-release-please-start-version -->
 ```bash
 helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-  --version 2.0.0 \
+  --version 2.2.0 \
   -n sf2loki --create-namespace \
   -f my-values.yaml
 ```
+<!-- x-release-please-end -->
 
 This installs a **single replica**, `coordinate.type: noop`, and
 `state.store: file` on an emptyDir - fine for one instance, but the state is
@@ -64,12 +68,14 @@ Values pass through two independent knobs:
   `config:` map entirely (still validated by the app at startup). Use this to
   supply a config you already manage elsewhere:
 
+  <!-- x-release-please-start-version -->
   ```bash
   helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-    --version 2.0.0 -n sf2loki --create-namespace \
+    --version 2.2.0 -n sf2loki --create-namespace \
     --set-file configOverride=./config.yaml \
     -f my-values.yaml
   ```
+  <!-- x-release-please-end -->
 
 `rolloutOnConfigChange` (default `true`) adds a checksum pod annotation so a
 config change rolls the pods — config is read only at startup.
@@ -84,14 +90,16 @@ ways to get them there:
 1. **Chart-managed Secret** (`secrets.create: true`) — pass contents via
    `--set-file` rather than committing plaintext into a values file:
 
+   <!-- x-release-please-start-version -->
    ```bash
    helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-     --version 2.0.0 -n sf2loki --create-namespace \
+     --version 2.2.0 -n sf2loki --create-namespace \
      --set secrets.create=true \
      --set-file secrets.data.server\.key=./server.key \
      --set-file secrets.data.loki-token=./loki-token \
      -f my-values.yaml
    ```
+   <!-- x-release-please-end -->
 
 2. **Pre-created Secret** (`secrets.existingSecret: <name>`) — you own the
    `Secret` object (e.g. synced by a GitOps controller); the chart only
@@ -207,10 +215,12 @@ and the Kubernetes API when `ha.enabled` or `state.store: configmap`).
   or `podSecurityContext.runAsUser: 0` now fails the render unless you also set
   `unsafeAllowPrivilegedSecurityContext: true`.
 
+<!-- x-release-please-start-version -->
 ```bash
 helm upgrade sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-  --version 2.0.0 -n sf2loki -f my-values.yaml
+  --version 2.2.0 -n sf2loki -f my-values.yaml
 ```
+<!-- x-release-please-end -->
 
 A config change rolls the pods via the checksum annotation
 (`rolloutOnConfigChange`); `rollingUpdate.maxUnavailable: 1` keeps a healthy

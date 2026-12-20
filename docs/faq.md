@@ -170,7 +170,8 @@ No. Keep `/healthz`, `/readyz` and `/statusz` on a trusted network. See
 
 ### What are my obligations if I modify sf2loki and run it as a service for others?
 
-sf2loki is AGPL-3.0-only. Running the unmodified published image carries no source-offer
-obligation. Running a *modified* version as a network service - including a hosted/managed
-offering - requires offering the modified source to that service's users. See
+sf2loki is licensed under Apache-2.0, which has no network-use or copyleft source-offer
+obligation. Running a modified version as a service carries no requirement to publish your
+changes; if you redistribute the software, retain the licence notices and note your changes
+per Section 4 of the licence. See
 [Security: license obligations](security.md#license-obligations).
