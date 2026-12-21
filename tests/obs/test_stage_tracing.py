@@ -42,7 +42,7 @@ _LOKI = "https://loki.invalid/loki/api/v1/push"
 _METRICS = "https://collector.invalid/otlp/v1/metrics"
 _TRACES = "https://collector.invalid/otlp/v1/traces"
 _SENSITIVE_TYPE = "SensitiveTypeMarker"
-_SENSITIVE_FILE = "sensitive-file-marker"
+_SENSITIVE_FILE = "0ATsensitive001"
 _SENSITIVE_BODY = "sensitive-body-marker"
 _LOGFILE = f"/sobjects/EventLogFile/{_SENSITIVE_FILE}/LogFile"
 _SALESFORCE_CONFIG = {
@@ -169,6 +169,7 @@ def _assert_private(spans: tuple[ReadableSpan, ...]) -> None:
         encoded = span.to_json()
         for marker in (
             "sensitive-",
+            _SENSITIVE_FILE,
             _SENSITIVE_TYPE,
             _SALESFORCE,
             _LOKI,

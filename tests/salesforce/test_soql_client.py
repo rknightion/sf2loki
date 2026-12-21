@@ -339,3 +339,33 @@ async def test_query_uses_tooling_path_when_tooling_true() -> None:
 
     assert route.called
     assert got == [{"Id": "t1"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "next_url",
+    [
+        ".example.com/services/data/v60.0/query/01g",
+        "@example.com/services/data/v60.0/query/01g",
+        "https://example.com/services/data/v60.0/query/01g",
+        "//example.com/services/data/v60.0/query/01g",
+        "/services/oauth2/userinfo",
+        123,
+    ],
+)
+async def test_pagination_requires_a_data_api_path(next_url: object) -> None:
+    requested: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        if len(requested) > 1:
+            return httpx.Response(200, json={"records": [], "done": True})
+        return httpx.Response(200, json={"records": [], "done": False, "nextRecordsUrl": next_url})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        soql = SoqlClient(make_cfg(), FakeTokenProvider(), client)
+        with pytest.raises(SoqlError, match="nextRecordsUrl"):
+            async for _ in soql.query("SELECT Id FROM Account"):
+                pass
+
+    assert len(requested) == 1

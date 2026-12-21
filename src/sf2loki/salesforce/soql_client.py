@@ -170,8 +170,11 @@ class SoqlClient:
                 yield record
 
             # Pagination: nextRecordsUrl is an absolute path (e.g. /services/data/...)
-            if body.get("done") is False and body.get("nextRecordsUrl"):
-                url = f"{base_url}{body['nextRecordsUrl']}"
+            if body.get("done") is False and (next_path := body.get("nextRecordsUrl")):
+                # It is appended to the origin, so it must be a path on that origin.
+                if not isinstance(next_path, str) or not next_path.startswith("/services/data/"):
+                    raise _malformed_response(response, "nextRecordsUrl must be a data API path")
+                url = f"{base_url}{next_path}"
                 params = None  # Query string is embedded in the URL for page 2+
             else:
                 url = None

@@ -20,6 +20,16 @@ from sf2loki.obs.metrics import Metrics
 # JWT assertion lifetime — Salesforce rejects exp > 3 minutes in the future.
 _JWT_LIFETIME: timedelta = timedelta(seconds=180)
 
+# Domains Salesforce serves org APIs from, including Government Cloud and China.
+_SALESFORCE_DOMAINS = (
+    ".salesforce.com",
+    ".salesforce.mil",
+    ".sfcrmproducts.cn",
+    ".force.com",
+    ".cloudforce.com",
+    ".database.com",
+)
+
 
 class AuthError(Exception):
     """Raised when Salesforce authentication or userinfo resolution fails."""
@@ -60,6 +70,28 @@ def _userinfo_rejects_token(response: httpx.Response) -> bool:
         and (entry.get("error") in markers or entry.get("errorCode") in markers)
         for entry in entries
     )
+
+
+def _instance_origin(value: object, login_url: str) -> str | None:
+    """Return *value* as an origin if it is safe to send the bearer token to, else None.
+
+    It must be a bare HTTPS origin on a Salesforce domain, or on the host and
+    port of the configured ``login_url``.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        url = httpx.URL(value)
+        login = httpx.URL(login_url)
+    except httpx.InvalidURL:
+        return None
+    if url.scheme != "https" or url.userinfo or url.raw_path != b"/" or url.fragment:
+        return None
+    is_login_host = (url.host, url.port) == (login.host, login.port)
+    is_salesforce = url.port is None and url.host.endswith(_SALESFORCE_DOMAINS)
+    if not (is_login_host or is_salesforce):
+        return None
+    return str(url).rstrip("/")
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,13 +285,20 @@ class TokenProvider:
             raise _TokenEndpointError(response.status_code, response.text)
 
         body = response.json()
+        instance_url = _instance_origin(body.get("instance_url"), self._cfg.login_url)
+        if instance_url is None:
+            raise _TokenEndpointError(
+                response.status_code,
+                "instance_url is not an HTTPS origin on a Salesforce domain "
+                "or the salesforce.login_url host",
+            )
         # Neither the JWT bearer nor the client_credentials response carries
         # expires_in — the real lifetime is the org's session timeout, so we
         # assume the configured salesforce.token_ttl (default 1h) and rely on
         # reactive invalidate()-on-401 for orgs with shorter timeouts.
         return AccessToken(
             value=body["access_token"],
-            instance_url=body["instance_url"],
+            instance_url=instance_url,
             expires_at=datetime.now(UTC) + self._cfg.token_ttl,
         )
 

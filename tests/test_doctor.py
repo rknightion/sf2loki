@@ -2351,7 +2351,7 @@ def test_all_orgs_runs_per_org_checks_and_one_deployment_probe(
     data["orgs"] = []
     for name in ("a", "b", "c"):
         login = f"https://login-{name}.example"
-        instance = f"https://instance-{name}.example"
+        instance = f"https://instance-{name}.my.salesforce.com"
         sf = {
             **salesforce,
             "login_url": login,
