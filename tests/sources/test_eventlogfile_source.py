@@ -2024,7 +2024,7 @@ async def test_per_org_clients_on_shared_httpx_client_track_own_clock_skew() -> 
     download responses — never via a hook on the shared client, which would
     let whichever org's response landed last clobber the other's skew."""
     org_a_meta = EventLogFileMeta(
-        id="0ATa",
+        id="0ATxx000000000a",
         event_type="Login",
         interval="Hourly",
         log_date="2026-06-30T00:00:00.000+0000",
@@ -2033,7 +2033,7 @@ async def test_per_org_clients_on_shared_httpx_client_track_own_clock_skew() -> 
         length=10,
     )
     org_b_meta = EventLogFileMeta(
-        id="0ATb",
+        id="0ATxx000000000b",
         event_type="Login",
         interval="Hourly",
         log_date="2026-06-30T00:00:00.000+0000",
@@ -2049,14 +2049,14 @@ async def test_per_org_clients_on_shared_httpx_client_track_own_clock_skew() -> 
     def _logfile_url(instance: str, file_id: str) -> str:
         return f"{instance}/services/data/v60.0/sobjects/EventLogFile/{file_id}/LogFile"
 
-    _respx.get(_logfile_url("https://org-a.my.salesforce.com", "0ATa")).mock(
+    _respx.get(_logfile_url("https://org-a.my.salesforce.com", "0ATxx000000000a")).mock(
         return_value=_httpx.Response(
             200,
             text="A,B\r\n1,2\r\n",
             headers={"Date": _format_datetime(now + skew_a, usegmt=True)},
         )
     )
-    _respx.get(_logfile_url("https://org-b.my.salesforce.com", "0ATb")).mock(
+    _respx.get(_logfile_url("https://org-b.my.salesforce.com", "0ATxx000000000b")).mock(
         return_value=_httpx.Response(
             200,
             text="A,B\r\n3,4\r\n",

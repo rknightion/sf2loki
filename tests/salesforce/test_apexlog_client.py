@@ -51,7 +51,7 @@ def make_cfg() -> SalesforceConfig:
     )
 
 
-def _log_record(log_id: str = "07L1", length: int = 100) -> dict:
+def _log_record(log_id: str = "07L000000000001", length: int = 100) -> dict:
     return {
         "Id": log_id,
         "LogUserId": "005u",
@@ -78,7 +78,12 @@ async def test_list_logs_maps_fields_and_no_user_filter() -> None:
 
     assert len(logs) == 1
     m = logs[0]
-    assert (m.id, m.log_user_id, m.log_length, m.status) == ("07L1", "005u", 100, "Success")
+    assert (m.id, m.log_user_id, m.log_length, m.status) == (
+        "07L000000000001",
+        "005u",
+        100,
+        "Success",
+    )
     assert m.start_time == "2026-07-02T08:33:23.000+0000"
     sent_q = route.calls[0].request.url.params["q"]
     assert "FROM ApexLog" in sent_q
@@ -228,38 +233,38 @@ async def test_list_logs_throttle_raises_apexlog_throttled() -> None:
 @respx.mock
 async def test_download_body_returns_text_and_counts_bytes() -> None:
     body = "60.0 APEX_CODE,FINEST\nUSER_DEBUG|hello"
-    respx.get(f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body").mock(
+    respx.get(f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L000000000001/Body").mock(
         return_value=httpx.Response(200, text=body, headers={"content-type": "text/plain"})
     )
     metrics = Metrics()
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client, metrics=metrics)
-        got = await c.download_body("07L1")
+        got = await c.download_body("07L000000000001")
     assert got == body
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_download_body_401_retries_once() -> None:
-    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L000000000001/Body"
     respx.get(url).mock(side_effect=[httpx.Response(401), httpx.Response(200, text="body-ok")])
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
-        assert await c.download_body("07L1") == "body-ok"
+        assert await c.download_body("07L000000000001") == "body-ok"
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_download_body_retries_server_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L000000000001/Body"
     route = respx.get(url).mock(
         side_effect=[httpx.Response(500), httpx.Response(500), httpx.Response(200, text="body-ok")]
     )
     metrics = Metrics()
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client, metrics=metrics)
-        assert await c.download_body("07L1") == "body-ok"
+        assert await c.download_body("07L000000000001") == "body-ok"
     assert route.call_count == 3
     assert (
         metrics.registry.get_sample_value(
@@ -272,13 +277,13 @@ async def test_download_body_retries_server_errors(monkeypatch: pytest.MonkeyPat
 @pytest.mark.asyncio
 @respx.mock
 async def test_download_body_error_raises() -> None:
-    route = respx.get(f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body").mock(
-        return_value=httpx.Response(404, text="not found")
-    )
+    route = respx.get(
+        f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L000000000001/Body"
+    ).mock(return_value=httpx.Response(404, text="not found"))
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
         with pytest.raises(ApexLogError, match="HTTP 404"):
-            await c.download_body("07L1")
+            await c.download_body("07L000000000001")
     assert route.call_count == 1
 
 
@@ -286,26 +291,26 @@ async def test_download_body_error_raises() -> None:
 @respx.mock
 async def test_download_body_retries_read_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L000000000001/Body"
     route = respx.get(url).mock(
         side_effect=[httpx.ReadTimeout("slow"), httpx.Response(200, text="ok")]
     )
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
-        assert await c.download_body("07L1") == "ok"
+        assert await c.download_body("07L000000000001") == "ok"
     assert route.call_count == 2
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_download_body_throttle_raises_without_retry() -> None:
-    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L000000000001/Body"
     route = respx.get(url).mock(return_value=httpx.Response(403, text="REQUEST_LIMIT_EXCEEDED"))
     metrics = Metrics()
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client, metrics=metrics)
         with pytest.raises(ApexLogThrottledError):
-            await c.download_body("07L1")
+            await c.download_body("07L000000000001")
     assert route.call_count == 1
     assert (
         metrics.registry.get_sample_value(
@@ -322,7 +327,7 @@ async def test_download_body_transient_budget_is_bounded_and_separate_from_refre
 ) -> None:
     sleep = AsyncMock()
     monkeypatch.setattr(asyncio, "sleep", sleep)
-    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L1/Body"
+    url = f"{INSTANCE}/services/data/v60.0/tooling/sobjects/ApexLog/07L000000000001/Body"
     route = respx.get(url).mock(
         side_effect=[
             httpx.Response(429, headers={"Retry-After": "3"}),
@@ -334,7 +339,7 @@ async def test_download_body_transient_budget_is_bounded_and_separate_from_refre
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
         with pytest.raises(ApexLogError, match="HTTP 503"):
-            await c.download_body("07L1")
+            await c.download_body("07L000000000001")
     assert [call.request.headers["Authorization"] for call in route.calls] == [
         "Bearer tok",
         "Bearer tok",
@@ -356,3 +361,24 @@ async def test_count_active_traceflags() -> None:
     async with httpx.AsyncClient() as client:
         c = ApexLogClient(make_cfg(), FakeTokenProvider(), client)
         assert await c.count_active_traceflags() == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record_id", ["../Account", "07L000000000001?a=b", "07L1", ""])
+@respx.mock
+async def test_record_id_shape_is_required_for_listing_and_download(record_id: str) -> None:
+    respx.get(TOOLING_QUERY).mock(
+        return_value=httpx.Response(
+            200, json={"records": [_log_record(log_id=record_id)], "done": True}
+        )
+    )
+    download = respx.get(url__regex=r".*/Body.*|.*/sobjects/.*").respond(200, text="body")
+
+    async with httpx.AsyncClient() as http:
+        client = ApexLogClient(make_cfg(), FakeTokenProvider(), http)
+        with pytest.raises(ApexLogError, match="invalid Id"):
+            await client.list_logs("2026-07-01T00:00:00Z", [], 10)
+        with pytest.raises(ApexLogError, match="invalid Id"):
+            await client.download_body(record_id)
+
+    assert not download.called

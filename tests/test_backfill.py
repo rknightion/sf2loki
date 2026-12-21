@@ -129,9 +129,16 @@ def _created(days_ago: float, base: datetime | None = None) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S.000+0000")
 
 
+def _record_id(name: str) -> str:
+    """A 15-character EventLogFile record Id carrying a readable *name*."""
+    if len(name) == 15 and name.startswith("0AT"):
+        return name
+    return "0AT" + name.replace("-", "x").rjust(12, "0")
+
+
 def _file(id: str, event_type: str, created_date: str) -> EventLogFileMeta:
     return EventLogFileMeta(
-        id=id,
+        id=_record_id(id),
         event_type=event_type,
         interval="Daily",
         log_date=created_date,
@@ -210,7 +217,7 @@ def _mock_downloads(csv_by_id: dict[str, str]) -> dict[str, int]:
         return responder
 
     for file_id in csv_by_id:
-        respx.get(_logfile_url(file_id)).mock(side_effect=make_responder(file_id))
+        respx.get(_logfile_url(_record_id(file_id))).mock(side_effect=make_responder(file_id))
     return call_counts
 
 
@@ -449,15 +456,15 @@ async def test_interrupted_file_closes_prefetch_without_committing(
         file_id = file_meta.id
         streaming.add(file_id)
         try:
-            if file_id == "f2":
+            if file_id == _record_id("f2"):
                 pending_fetch_started.set()
                 await asyncio.Event().wait()
             yield {"ROW": file_id}
-            if file_id == "f0" and interruption == "parse_error":
+            if file_id == _record_id("f0") and interruption == "parse_error":
                 raise EventLogFileError("synthetic late CSV parse failure")
             yield {"ROW": f"{file_id}-second"}
         finally:
-            if file_id == "f2":
+            if file_id == _record_id("f2"):
                 # Cancellation must settle the in-flight download, not merely signal it.
                 gate = asyncio.Event()
                 asyncio.get_running_loop().call_soon(gate.set)
@@ -503,9 +510,9 @@ async def test_interrupted_file_closes_prefetch_without_committing(
     expected_attempts = (
         backfill_module._MAX_CONSECUTIVE_PUSH_FAILURES if interruption == "retry_exhaustion" else 1
     )
-    assert attempts == ["f0"] * expected_attempts
+    assert attempts == [_record_id("f0")] * expected_attempts
     assert not any(closed_during_push)
-    assert streaming == closed == {"f0", "f1", "f2"}
+    assert streaming == closed == {_record_id("f0"), _record_id("f1"), _record_id("f2")}
     assert not (tmp_path / "state-backfill.json").exists()
 
 
@@ -551,7 +558,7 @@ async def test_empty_and_filtered_files_do_not_advance_checkpoint(
     saved = json.loads((tmp_path / "state-backfill.json").read_text())
     assert json.loads(saved["backfill:Daily:Login"]) == {
         "last_created": files[2].created_date,
-        "done_ids": ["c"],
+        "done_ids": [_record_id("c")],
     }
 
 
@@ -891,7 +898,7 @@ async def test_resume_skips_already_done_files_and_uses_separate_state_file(
     assert backfill_state_path.exists()
     saved = json.loads(json.loads(backfill_state_path.read_text())["backfill:Daily:Login"])
     assert saved["last_created"] == newer.created_date
-    assert saved["done_ids"] == ["newer"]
+    assert saved["done_ids"] == [_record_id("newer")]
 
 
 @pytest.mark.parametrize(
@@ -899,7 +906,7 @@ async def test_resume_skips_already_done_files_and_uses_separate_state_file(
     [
         ("{not json", "2026-06-01T00:00:00.000Z", ["older", "newer"]),
         (
-            '{"last_created": "invalid-watermark-marker", "done_ids": ["older"]}',
+            '{"last_created": "invalid-watermark-marker", "done_ids": ["0AT0000000older"]}',
             "2026-06-01T00:00:00.000Z",
             ["older", "newer"],
         ),
@@ -1760,7 +1767,9 @@ async def test_first_org_resumes_from_legacy_unprefixed_key(
     backfill_state_path = tmp_path / f"{stem}-backfill.json"
     older = _file("older", "Login", _created(2))
     newer = _file("newer", "Login", _created(1))
-    legacy_watermark = json.dumps({"last_created": older.created_date, "done_ids": ["older"]})
+    legacy_watermark = json.dumps(
+        {"last_created": older.created_date, "done_ids": [_record_id("older")]}
+    )
     backfill_state_path.write_text(json.dumps({"backfill:Daily:Login": legacy_watermark}))
 
     cfg = _make_cfg(tmp_path, private_key_pem, state={"file": {"path": tmp_path / f"{stem}.json"}})
@@ -1797,7 +1806,7 @@ async def test_first_org_resumes_from_legacy_unprefixed_key(
     # ...and the next commit writes the prefixed key, completing the migration.
     migrated = json.loads(saved["backfill:org=orgA:Daily:Login"])
     assert migrated["last_created"] == newer.created_date
-    assert migrated["done_ids"] == ["newer"]
+    assert migrated["done_ids"] == [_record_id("newer")]
 
 
 def test_azure_backfill_checkpoint_target_is_separate() -> None:
@@ -1882,7 +1891,7 @@ async def test_backfill_preview_reports_remaining_source_bytes_without_writes(
     saved = json.dumps(
         {
             "backfill:Daily:Login": json.dumps(
-                {"last_created": login[0].created_date, "done_ids": ["f0"]}
+                {"last_created": login[0].created_date, "done_ids": [_record_id("f0")]}
             )
         }
     ).encode()
@@ -1980,11 +1989,11 @@ async def test_backfill_stops_at_a_full_created_date_boundary_without_a_commit(
         assert report["complete"] is False
         assert report["total"]["files"] == 2
         assert report["total"]["source_csv_bytes"] == 200
-        assert downloads == {"f0": 0, "f1": 0, "f2": 0}
+        assert downloads == {_record_id("f0"): 0, _record_id("f1"): 0, _record_id("f2"): 0}
         assert not state_dir.exists()
     else:
         assert code == 0
-        assert downloads == {"f0": 1, "f1": 1, "f2": 0}
+        assert downloads == {_record_id("f0"): 1, _record_id("f1"): 1, _record_id("f2"): 0}
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["run", "preview"])
@@ -1999,7 +2008,7 @@ async def test_backfill_honours_since_newer_than_checkpoint(
     at_since = _file("at-since", "Login", _created(2))
     _mock_list_files({"Login": [done, before, at_since]})
     csv = _csv([(_ts(2), "row")])
-    downloads = _mock_downloads({before.id: csv, at_since.id: csv})
+    downloads = _mock_downloads({"before": csv, "at-since": csv})
     push = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
     (tmp_path / "state-backfill.json").write_text(
         json.dumps(

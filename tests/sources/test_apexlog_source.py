@@ -204,7 +204,7 @@ async def test_listing_errors_end_each_poll_and_escalate_then_recover(
 ) -> None:
     state = FileCheckpointStore(tmp_path / "state.json")
     client, router, metrics = apexlog_http
-    log = _meta("07L1")
+    log = _meta("07L000000000001")
     query = router.get(f"{_TOOLING}/query").mock(
         side_effect=[httpx.Response(500, text="unavailable") for _ in range(3)] + [_listing(log)]
     )
@@ -404,12 +404,14 @@ async def test_aged_failed_body_emits_metadata_and_advances_checkpoint(
     tmp_path, apexlog_http
 ) -> None:
     state = FileCheckpointStore(tmp_path / "state.json")
-    old = _meta("07L2", start="2026-07-02T06:59:59.000+0000")
-    later = _meta("07L3")
+    old = _meta("07L000000000002", start="2026-07-02T06:59:59.000+0000")
+    later = _meta("07L000000000003")
     client, router, metrics = apexlog_http
     router.get(f"{_TOOLING}/query").mock(return_value=_listing(old, later))
     router.get(_body_path(old)).mock(return_value=httpx.Response(404, text="not found"))
-    router.get(_body_path(later)).mock(return_value=httpx.Response(200, text="body-of-07L3"))
+    router.get(_body_path(later)).mock(
+        return_value=httpx.Response(200, text="body-of-07L000000000003")
+    )
     src = ApexLogSource(
         ApexLogConfig(
             enabled=True, lookback=timedelta(hours=3), download_max_age=timedelta(hours=2)
@@ -426,7 +428,7 @@ async def test_aged_failed_body_emits_metadata_and_advances_checkpoint(
     assert fallback.structured_metadata["body_skipped"] == "true"
     assert fallback.structured_metadata["body_skip_reason"] == "download_error"
     assert json.loads(fallback.checkpoint.value) == {"ids": [old.id], "last_ts": old.start_time}
-    assert body.line == "body-of-07L3"
+    assert body.line == "body-of-07L000000000003"
     assert (
         metrics.registry.get_sample_value(
             "sf2loki_apexlog_bodies_skipped_total", {"reason": "download_error"}

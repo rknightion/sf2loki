@@ -597,3 +597,31 @@ async def test_download_zero_rows_header_only() -> None:
         rows = [r async for r in elf_client.download(file_meta)]
 
     assert rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record_id", ["../Account", "0ATxx0000000001?a=b", "0AT1"])
+@respx.mock
+async def test_record_id_shape_is_required_for_listing_and_download(record_id: str) -> None:
+    respx.get(_query_url()).mock(
+        return_value=httpx.Response(200, json={"records": [{"Id": record_id}], "done": True})
+    )
+    download = respx.get(url__regex=r".*/LogFile.*|.*/sobjects/.*").respond(200, text="A\n1\n")
+    meta = EventLogFileMeta(
+        id=record_id,
+        event_type="Login",
+        interval="Hourly",
+        log_date="",
+        created_date="",
+        length=0,
+        sequence=0,
+    )
+
+    async with httpx.AsyncClient() as http:
+        client = EventLogFileClient(make_sf_cfg(), FakeTokenProvider(), http)
+        with pytest.raises(EventLogFileError, match="invalid Id"):
+            await client.list_files("Login", "Hourly", "2026-07-01T00:00:00Z", 10)
+        with pytest.raises(EventLogFileError, match="invalid Id"):
+            await anext(client.download(meta))
+
+    assert not download.called
