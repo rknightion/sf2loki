@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.2.1](https://github.com/rknightion/sf2loki/compare/v2.2.0...v2.2.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **salesforce:** validate response values before building request URLs ([#804](https://github.com/rknightion/sf2loki/issues/804)) ([e9d0bb4](https://github.com/rknightion/sf2loki/commit/e9d0bb47effd072d9728d5e540c4ef9298e439cf))
+
+
+### Documentation
+
+* optimise README and visuals for GitHub discoverability ([#786](https://github.com/rknightion/sf2loki/issues/786)) ([620eb13](https://github.com/rknightion/sf2loki/commit/620eb13200e84e1f9202019e6b25d6b603106441))
+
 ## [2.2.0](https://github.com/rknightion/sf2loki/compare/v2.1.0...v2.2.0) (2026-12-17)
 
 
