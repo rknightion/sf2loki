@@ -402,7 +402,7 @@ async def test_list_files_rejects_malformed_id_without_returning_partial_listing
             200,
             json={
                 "records": [
-                    {"Id": "valid-file"},
+                    {"Id": "0ATxx0000000001"},
                     {"EventType": "synthetic-row-marker", **id_fields},
                 ],
                 "done": True,

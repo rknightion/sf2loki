@@ -302,7 +302,7 @@ def test_named_backfill_pushes_only_to_selected_route_and_commits_its_cursor(
                     "done": True,
                     "records": [
                         {
-                            "Id": "file-a",
+                            "Id": "0ATxx000000000a",
                             "EventType": "Login",
                             "Interval": "Daily",
                             "CreatedDate": "2026-06-14T00:00:00.000+0000",
@@ -316,7 +316,7 @@ def test_named_backfill_pushes_only_to_selected_route_and_commits_its_cursor(
             httpx.Response(200, json={"done": True, "records": []}),
         ]
     )
-    respx_mock.get(f"{api}/sobjects/EventLogFile/file-a/LogFile").respond(
+    respx_mock.get(f"{api}/sobjects/EventLogFile/0ATxx000000000a/LogFile").respond(
         200, text="TIMESTAMP,EVENT_TYPE,USER_ID\n20260614000000.000,Login,fixture-user\n"
     )
     state = tmp_path / "state-backfill.json"
