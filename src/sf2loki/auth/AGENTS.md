@@ -7,6 +7,10 @@ External Client App setup, licences and security toggles.
 
 ## Traps
 
+- `instance_url` from the token response receives the bearer token on every REST call, so
+  `TokenProvider` accepts only a bare HTTPS origin on a Salesforce domain
+  (`_SALESFORCE_DOMAINS`) or on the `salesforce.login_url` host and port. A test stub or gateway
+  must answer with an HTTPS origin that passes this check.
 - The JWT bearer flow never issues or uses a refresh token: on expiry or a downstream 401 it
   re-mints a fresh JWT and re-requests from scratch. Salesforce's pre-authorized JWT bearer path
   nevertheless **requires** the `refresh_token` (offline_access) scope on the connected app, or the

@@ -19,6 +19,14 @@ Use `/healthz` for liveness and `/readyz` for readiness. A status response can b
 when the daemon is not ready; do not use it as a probe or publish the listener outside its
 [trusted network](security.md#health-endpoints).
 
+## Authentication fails with "instance_url is not an HTTPS origin"
+
+sf2loki sends the access token to the `instance_url` named in the token response only if that is a
+plain `https://` origin on a Salesforce domain (`salesforce.com`, `salesforce.mil`,
+`sfcrmproducts.cn`, `force.com`, `cloudforce.com`, `database.com`) or on the same host and port as
+`salesforce.login_url`. If you reach Salesforce through a gateway, set `login_url` to the gateway
+and have it return that same origin as `instance_url`.
+
 ## Pub/Sub subscription permissions
 
 If `doctor` reports `FAIL` for a `pubsub:<topic>` row with `can_subscribe=false`, Salesforce
