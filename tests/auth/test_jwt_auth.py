@@ -760,7 +760,7 @@ async def test_concurrent_first_org_id_calls_share_one_userinfo_request(
 async def test_org_id_late_rejection_reuses_the_concurrent_replacement(
     cc_config: SalesforceConfig,
 ) -> None:
-    new_instance = "https://replacement.example.invalid"
+    new_instance = "https://replacement.my.salesforce.com"
     token_route = respx.post(CC_TOKEN_ENDPOINT).mock(
         side_effect=[
             httpx.Response(200, json=_token_response("first")),
@@ -817,3 +817,80 @@ async def test_org_id_does_not_refresh_for_a_permission_error_mentioning_a_marke
         assert provider.has_token()
 
     assert token_route.call_count == userinfo_route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "instance_url",
+    [
+        "http://myorg.my.salesforce.com",
+        "https://192.0.2.10",
+        "https://salesforce.example.com",
+        "https://myorg.my.salesforce.com.example.com",
+        "https://user:@myorg.my.salesforce.com",
+        "https://myorg.my.salesforce.com/services",
+        "https://myorg.my.salesforce.com?a=b",
+        "https://myorg.my.salesforce.com:8443",
+        "",
+        None,
+    ],
+)
+@respx.mock
+async def test_token_instance_url_must_be_a_salesforce_https_origin(
+    cc_config: SalesforceConfig, instance_url: str | None
+) -> None:
+    route = respx.post(CC_TOKEN_ENDPOINT).mock(
+        return_value=httpx.Response(
+            200, json={"access_token": ACCESS_TOKEN_VALUE, "instance_url": instance_url}
+        )
+    )
+
+    async with httpx.AsyncClient() as client:
+        provider = TokenProvider(cc_config, client)
+        with pytest.raises(AuthError, match="instance_url") as exc_info:
+            await provider.token()
+        assert not provider.has_token()
+
+    assert route.call_count == 1
+    assert ACCESS_TOKEN_VALUE not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("instance_url", "expected"),
+    [
+        ("https://myorg--uat.sandbox.my.salesforce.com/", None),
+        ("https://myorg.my.salesforce.mil", None),
+        ("https://myorg.my.sfcrmproducts.cn", None),
+        ("https://na1.salesforce.com", None),
+        ("https://myorg.my.salesforce.com:443", "https://myorg.my.salesforce.com"),
+    ],
+)
+@respx.mock
+async def test_token_accepts_salesforce_instance_origins(
+    cc_config: SalesforceConfig, instance_url: str, expected: str | None
+) -> None:
+    respx.post(CC_TOKEN_ENDPOINT).mock(
+        return_value=httpx.Response(200, json=_token_response(instance_url=instance_url))
+    )
+
+    async with httpx.AsyncClient() as client:
+        token = await TokenProvider(cc_config, client).token()
+
+    assert token.instance_url == (expected or instance_url.rstrip("/"))
+
+
+@respx.mock
+async def test_token_accepts_the_configured_login_origin() -> None:
+    config = SalesforceConfig(
+        login_url="https://sf-gateway.example.com:8443",
+        auth_mode="client_credentials",
+        client_id="myclientid",
+        client_secret=SecretStr("mysecret"),
+    )
+    respx.post(f"{config.login_url}/services/oauth2/token").mock(
+        return_value=httpx.Response(200, json=_token_response(instance_url=config.login_url))
+    )
+
+    async with httpx.AsyncClient() as client:
+        token = await TokenProvider(config, client).token()
+
+    assert token.instance_url == config.login_url
