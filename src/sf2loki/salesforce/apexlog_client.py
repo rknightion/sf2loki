@@ -148,9 +148,13 @@ class ApexLogClient:
         logs: list[ApexLogMeta] = []
         try:
             async for r in self._soql.query(soql):
+                log_id = str(r.get("Id", ""))
+                if not is_salesforce_id(log_id):
+                    # Fail the whole page so the checkpoint cannot advance past the row.
+                    raise ApexLogError("ApexLog listing: missing or invalid Id")
                 logs.append(
                     ApexLogMeta(
-                        id=str(r.get("Id", "")),
+                        id=log_id,
                         log_user_id=str(r.get("LogUserId", "")),
                         log_length=_as_int(r.get("LogLength")),
                         operation=str(r.get("Operation", "")),
@@ -193,6 +197,8 @@ class ApexLogClient:
         Transport errors, 429 and 5xx share a two-retry budget. One 401 refresh
         is independent of it; an exhausted Salesforce API budget aborts immediately.
         """
+        if not is_salesforce_id(log_id):
+            raise ApexLogError("ApexLog body download: invalid Id")
         tok = await self._tokens.token()
         delays = iter(_BODY_RETRY_DELAYS)
         refreshed = False

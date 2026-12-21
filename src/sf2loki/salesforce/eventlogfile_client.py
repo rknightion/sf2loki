@@ -30,6 +30,7 @@ from sf2loki.salesforce.soql_client import (
     SoqlClient,
     SoqlError,
     SoqlThrottledError,
+    is_salesforce_id,
     to_soql_datetime_literal,
 )
 
@@ -188,7 +189,7 @@ class EventLogFileClient:
         try:
             async for record in self._soql.query(soql):
                 file_id = record.get("Id")
-                if not isinstance(file_id, str) or not file_id.strip():
+                if not isinstance(file_id, str) or not is_salesforce_id(file_id):
                     self._metrics.eventlogfile_download_errors.labels(reason="listing").inc()
                     raise EventLogFileError("EventLogFile listing contains a missing or invalid Id")
                 files.append(
@@ -296,6 +297,8 @@ class EventLogFileClient:
 
         Returns the spool (rewound to 0) and the total byte count.
         """
+        if not is_salesforce_id(file_meta.id):
+            raise EventLogFileError("EventLogFile download: invalid Id")
         tok = await self._tokens.token()
         for attempt in (0, 1):
             url = (
