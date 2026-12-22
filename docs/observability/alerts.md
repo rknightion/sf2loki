@@ -38,8 +38,8 @@ updated files replaces existing rules rather than installing duplicate evaluatio
 | `sf2loki-login-failure-spike` | warning | More than 720 EventLogFile login failures over twelve hours | Loki (`grafanacloud-logs`) |
 | `sf2loki-apex-callout-error-rate` | warning | EventLogFile `ApexCallout` error rate above 10% over twelve hours, with at least 20 callouts | Loki (`grafanacloud-logs`) |
 | `sf2loki-api-limit-low` | critical | Operational Salesforce org-limit headroom below 10% per `(instance, org, limit_name)`, ignoring `Max == 0` (`sf2loki_salesforce_limit_remaining` / `sf2loki_salesforce_limit_max`) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-ingest-lag-high` | warning | Per-deployment `(source, org)` Pub/Sub or ApexLog p95 ingest lag above 15m, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-ingest-lag-high-bulk` | warning | Per-deployment `(source, org)` EventLogFile or Event Log Objects p95 ingest lag above 12h, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-ingest-lag-high` | warning | Per-deployment `(io_m7kni_exporter_collector_name, org)` Pub/Sub or ApexLog p95 ingest lag above 15m, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-ingest-lag-high-bulk` | warning | Per-deployment `(io_m7kni_exporter_collector_name, org)` EventLogFile or Event Log Objects p95 ingest lag above 12h, sustained 10m | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-loki-push-failing` | critical | Per-instance Loki push failure rate above 5% over 5m (`sf2loki_loki_push_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-managed-cursor-held` | warning | A managed subscription's cursor (`topic`, `org`) has been held with no confirmed commit for an hour (30m pending) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-no-recent-push` | critical | Per-instance last successful Loki push is more than 10m old, or no push gauge is available in the 30m lookback | Prometheus/OTLP (`grafanacloud-prom`) |
@@ -83,7 +83,7 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
     those queries have no matching series and remain quiet. Gauge-based alerts
     (`sf2loki-api-limit-low`, `sf2loki-no-recent-push`, `sf2loki-leader-anomaly`,
     `sf2loki-pubsub-topic-stale`, `sf2loki-pubsub-stream-down`)
-    query bare gauge names in both cases. See
+    query gauge names, including the `_seconds` unit suffix on the shared last-success metric. See
     [Metric-name suffixes](metrics.md#metric-name-suffixes).
 
 ## Grouping and limit scoping
@@ -111,9 +111,9 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
   standby, taking `max by (...)` across replicas lets the active leader's healthy stream override
   a standby's frozen old value after failover. Both `sf2loki-pubsub-topic-stale` and
   `sf2loki-pubsub-stream-down` use `for: 10m`, clearing Salesforce's 270s keepalive interval
-  during startup and routine session refreshes while still firing on topics that fail from startup.
-  `sf2loki_pubsub_stream_up` initialises to `0` at task start and covers a topic that never connects,
-  which has no last success yet.
+  during startup and routine session refreshes. `sf2loki_pubsub_stream_up` initialises to `0` at
+  task start, so the stream-down rule covers a topic that never connects. The stale-topic rule has
+  no last-success series for that topic.
 - **Operational limits filter (`sf2loki-api-limit-low`)**: Salesforce `/limits` returns
   40 to 60 quotas, many of which are unused or have `Max == 0`. The rule filters
   `sf2loki_salesforce_limit_max > 0` and scopes `limit_name` to operational quotas

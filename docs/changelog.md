@@ -63,8 +63,9 @@ Review every breaking change below before upgrading a `1.x` deployment to `2.0.0
 
 ### Observability and alerts
 
-- **`sf2loki_loki_entries_dropped` labels:** now carries `source`, `event_type` and (when
-  multi-org) `org` alongside `reason`. Update any PromQL that assumed only `reason`.
+- **`sf2loki_loki_entries_dropped` labels:** update any PromQL that assumed only `reason`.
+  See [Metrics](observability/metrics.md#instruments) for the current labels and
+  [the migration note](observability/metrics.md#upgrading-from-earlier-names) for the rename.
 - **Realtime vs bulk ingest lag split:** the ingest-lag alert is split into
   `sf2loki-ingest-lag-high` (realtime) and `sf2loki-ingest-lag-high-bulk` (EventLogFile).
 - **EventLogFile delivery-lag recording rules:** the 5-minute EventLogFile recording rules
