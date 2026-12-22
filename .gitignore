@@ -69,3 +69,6 @@ codex/
 
 # loop-pi (pi-subagents writes .pi/subagents/)
 .pi/
+
+# scratch output of just semconv-check
+.tools/

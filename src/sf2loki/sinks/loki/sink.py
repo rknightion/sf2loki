@@ -467,7 +467,7 @@ class LokiSink:
                 entry.line = capped
                 entry._line_nbytes = -1  # line mutated: drop the stale memo
                 self._metrics.lines_truncated.labels(
-                    source=entry.labels.get("source", "unknown")
+                    collector=entry.labels.get("source", "unknown")
                 ).inc()
 
         return (batch if copies is None else Batch(copies)), changed

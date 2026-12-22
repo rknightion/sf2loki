@@ -1,0 +1,67 @@
+# Attributes only sf2loki records. The collector name and error.type come from the
+# shared and OpenTelemetry registries.
+groups:
+  - id: registry.sf2loki
+    type: attribute_group
+    brief: Attributes of sf2loki metrics.
+    attributes:
+      - id: event_type
+        type: string
+        stability: development
+        brief: "Salesforce event type or object the entry belongs to."
+        examples: ["LoginEventStream"]
+      - id: org
+        type: string
+        stability: development
+        brief: "Configured org name. Present only with multi-org ingestion."
+        examples: ["prod"]
+      - id: reason
+        type: string
+        stability: development
+        brief: "Bounded reason for the outcome; the values depend on the metric."
+        examples: ["bad_request"]
+      - id: topic
+        type: string
+        stability: development
+        brief: "Pub/Sub topic or channel."
+        examples: ["/event/LoginEventStream"]
+      - id: outcome
+        type: string
+        stability: development
+        brief: "Result of the operation."
+        examples: ["success"]
+      - id: lane
+        type: string
+        stability: development
+        brief: "Delivery lane name."
+        examples: ["realtime"]
+      - id: api
+        type: string
+        stability: development
+        brief: "Salesforce REST API that was throttled."
+        examples: ["soql"]
+      - id: object
+        type: string
+        stability: development
+        brief: "Polled Salesforce object or EventLogFile event type."
+        examples: ["Order"]
+      - id: limit_name
+        type: string
+        stability: development
+        brief: "Salesforce org limit name."
+        examples: ["DailyApiRequests"]
+      - id: label
+        type: string
+        stability: development
+        brief: "EventLogFile column promoted to a label."
+        examples: ["USER_TYPE"]
+      - id: rule
+        type: string
+        stability: development
+        brief: "Transform drop_row rule name."
+        examples: ["drop_debug"]
+      - id: version
+        type: string
+        stability: development
+        brief: "sf2loki version."
+        examples: ["3.0.0"]

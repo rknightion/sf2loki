@@ -1,0 +1,683 @@
+# Metrics only sf2loki emits. The names it shares with other exporters are in shared.yaml.
+# The units are empty because the instruments set none: adding one would change the Prometheus
+# names that dashboards and alerts query.
+groups:
+  - id: metric.sf2loki_events_ingested
+    type: metric
+    metric_name: sf2loki_events_ingested
+    stability: development
+    brief: "Total events ingested from Salesforce sources"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: event_type
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_decode_errors
+    type: metric
+    metric_name: sf2loki_decode_errors
+    stability: development
+    brief: "Total Avro/payload decode errors"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: reason
+        requirement_level: required
+      - ref: topic
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_loki_push
+    type: metric
+    metric_name: sf2loki_loki_push
+    stability: development
+    brief: "Total Loki push attempts"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: outcome
+        requirement_level: required
+  - id: metric.sf2loki_loki_entries_dropped
+    type: metric
+    metric_name: sf2loki_loki_entries_dropped
+    stability: development
+    brief: "Loki entries dropped by rejection or budget, by stream and reason"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: reason
+        requirement_level: required
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: event_type
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_deadletter_entries_written
+    type: metric
+    metric_name: sf2loki_deadletter_entries_written
+    stability: development
+    brief: "Dead-letter rows captured by reason"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: reason
+        requirement_level: required
+  - id: metric.sf2loki_deadletter_bytes_written
+    type: metric
+    metric_name: sf2loki_deadletter_bytes_written
+    stability: development
+    brief: "Dead-letter NDJSON row bytes captured"
+    instrument: counter
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_deadletter_write_errors
+    type: metric
+    metric_name: sf2loki_deadletter_write_errors
+    stability: development
+    brief: "Dropped rows not captured to dead letter"
+    instrument: counter
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_pipeline_entries_abandoned
+    type: metric
+    metric_name: sf2loki_pipeline_entries_abandoned
+    stability: development
+    brief: "Log entries abandoned during shutdown and left for replay"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: reason
+        requirement_level: required
+  - id: metric.sf2loki_loki_push_duration_seconds
+    type: metric
+    metric_name: sf2loki_loki_push_duration_seconds
+    stability: development
+    brief: "Duration of Loki push requests in seconds"
+    instrument: histogram
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_loki_bytes_pushed
+    type: metric
+    metric_name: sf2loki_loki_bytes_pushed
+    stability: development
+    brief: "Total bytes pushed to Loki"
+    instrument: counter
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_last_push_success_timestamp_seconds
+    type: metric
+    metric_name: sf2loki_last_push_success_timestamp_seconds
+    stability: development
+    brief: "Unix ts of the last successful Loki push"
+    instrument: gauge
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_ingest_lag_seconds
+    type: metric
+    metric_name: sf2loki_ingest_lag_seconds
+    stability: development
+    brief: "now - event timestamp, per source and event type (SLI)"
+    instrument: histogram
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: event_type
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_last_replay_commit_timestamp_seconds
+    type: metric
+    metric_name: sf2loki_last_replay_commit_timestamp_seconds
+    stability: development
+    brief: "Unix ts of the last committed replay_id, per topic"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_pending_credits
+    type: metric
+    metric_name: sf2loki_pubsub_pending_credits
+    stability: development
+    brief: "Pending Pub/Sub flow-control credits, per topic"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_reconnects
+    type: metric
+    metric_name: sf2loki_pubsub_reconnects
+    stability: development
+    brief: "Total Pub/Sub stream reconnects, per topic"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_replay_fallbacks
+    type: metric
+    metric_name: sf2loki_pubsub_replay_fallbacks
+    stability: development
+    brief: "Subscriptions restarted with a fallback replay preset after an invalid/expired replay id, per topic"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_stream_stalls
+    type: metric
+    metric_name: sf2loki_pubsub_stream_stalls
+    stability: development
+    brief: "Pub/Sub streams force-reconnected by the keepalive watchdog, per topic"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_salesforce_api_throttled
+    type: metric
+    metric_name: sf2loki_salesforce_api_throttled
+    stability: development
+    brief: "Salesforce REST calls rejected with REQUEST_LIMIT_EXCEEDED, per api"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: api
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_stream_up
+    type: metric
+    metric_name: sf2loki_pubsub_stream_up
+    stability: development
+    brief: "1 while a topic's subscribe stream is connected and healthy, 0 while erroring/reconnecting, per topic"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_stream_errors
+    type: metric
+    metric_name: sf2loki_pubsub_stream_errors
+    stability: development
+    brief: "Pub/Sub subscribe stream errors, per topic and bounded reason (e.g. delivery_limit_exceeded)"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: reason
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_watermark_timestamp_seconds
+    type: metric
+    metric_name: sf2loki_watermark_timestamp_seconds
+    stability: development
+    brief: "Unix ts of the current polling watermark, per source/object"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: object
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_watermark_stalls
+    type: metric
+    metric_name: sf2loki_watermark_stalls
+    stability: development
+    brief: "Poll cycles that made no progress because a full page shared one timestamp boundary (a compound-cursor stall would silently drop newer data), per source/object"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: object
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_managed_commits
+    type: metric
+    metric_name: sf2loki_pubsub_managed_commits
+    stability: development
+    brief: "Managed-subscription replay commits, per topic and outcome: sent (written to the stream), confirmed or failed (Salesforce's commit response)"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: outcome
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_managed_held
+    type: metric
+    metric_name: sf2loki_pubsub_managed_held
+    stability: development
+    brief: "Records on a managed subscription that were not delivered (dropped, undecodable or filtered) and so hold its server-side cursor until the next reconnect, per topic and reason"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: reason
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_pubsub_decode_stalls
+    type: metric
+    metric_name: sf2loki_pubsub_decode_stalls
+    stability: development
+    brief: "Topics stuck making zero progress — consecutive batches at 100% decode failure, or repeated schema-fetch failures — per topic"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: topic
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_checkpoint_load_errors
+    type: metric
+    metric_name: sf2loki_checkpoint_load_errors
+    stability: development
+    brief: "Stored checkpoint values that failed to load/decode and fell back to a replay preset / lookback, per source"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_auth_refreshes
+    type: metric
+    metric_name: sf2loki_auth_refreshes
+    stability: development
+    brief: "Total Salesforce OAuth token refreshes"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_auth_errors
+    type: metric
+    metric_name: sf2loki_auth_errors
+    stability: development
+    brief: "Total Salesforce auth errors"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_schema_cache_size
+    type: metric
+    metric_name: sf2loki_schema_cache_size
+    stability: development
+    brief: "Avro schemas in the codec cache"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_queue_depth
+    type: metric
+    metric_name: sf2loki_queue_depth
+    stability: development
+    brief: "Depth of the internal event queue"
+    instrument: gauge
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_eventlogfile_files_processed
+    type: metric
+    metric_name: sf2loki_eventlogfile_files_processed
+    stability: development
+    brief: "EventLogFile records downloaded+parsed, per event type"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: event_type
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_eventlogfile_rows_ingested
+    type: metric
+    metric_name: sf2loki_eventlogfile_rows_ingested
+    stability: development
+    brief: "CSV rows ingested from EventLogFiles, per event type"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: event_type
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_label_cardinality_exceeded
+    type: metric
+    metric_name: sf2loki_label_cardinality_exceeded
+    stability: development
+    brief: "EventLogFile columns demoted after exceeding the label value limit"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: event_type
+        requirement_level: required
+      - ref: label
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_eventlogfile_download_bytes
+    type: metric
+    metric_name: sf2loki_eventlogfile_download_bytes
+    stability: development
+    brief: "Bytes downloaded from EventLogFile LogFile endpoints"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: event_type
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_eventlogfile_download_errors
+    type: metric
+    metric_name: sf2loki_eventlogfile_download_errors
+    stability: development
+    brief: "EventLogFile listing/download errors, per reason"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: reason
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_soql_poll_errors
+    type: metric
+    metric_name: sf2loki_soql_poll_errors
+    stability: development
+    brief: "Failed SOQL poll cycles, per source and object/event type"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: object
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_apexlog_logs_ingested
+    type: metric
+    metric_name: sf2loki_apexlog_logs_ingested
+    stability: development
+    brief: "ApexLog debug logs ingested"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_apexlog_download_bytes
+    type: metric
+    metric_name: sf2loki_apexlog_download_bytes
+    stability: development
+    brief: "Bytes downloaded from ApexLog Body endpoints"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_apexlog_bodies_skipped
+    type: metric
+    metric_name: sf2loki_apexlog_bodies_skipped
+    stability: development
+    brief: "ApexLog bodies not shipped (over max_body_bytes or download error), per reason"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: reason
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_apexlog_download_errors
+    type: metric
+    metric_name: sf2loki_apexlog_download_errors
+    stability: development
+    brief: "ApexLog body download errors, per reason"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: reason
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_timestamp_fallbacks
+    type: metric
+    metric_name: sf2loki_timestamp_fallbacks
+    stability: development
+    brief: "Entries whose event timestamp was missing/unparseable and a fallback was used, per source"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_lines_truncated
+    type: metric
+    metric_name: sf2loki_lines_truncated
+    stability: development
+    brief: "Log lines truncated to max_line_bytes, per source"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_entries_sampled_out
+    type: metric
+    metric_name: sf2loki_entries_sampled_out
+    stability: development
+    brief: "Rows/events dropped by deterministic per-type sampling, per source and event type"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: event_type
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_rows_filtered
+    type: metric
+    metric_name: sf2loki_rows_filtered
+    stability: development
+    brief: "Rows dropped by transform drop_row rules, per source and rule"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: io.m7kni.exporter.collector.name
+        requirement_level: required
+      - ref: rule
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_egress_budget_used_bytes
+    type: metric
+    metric_name: sf2loki_egress_budget_used_bytes
+    stability: development
+    brief: "Pre-compression bytes counted against the daily egress budget (current UTC day)"
+    instrument: gauge
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_egress_paused
+    type: metric
+    metric_name: sf2loki_egress_paused
+    stability: development
+    brief: "1 while pushes are paused by the daily byte budget, else 0"
+    instrument: gauge
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_eventlogfile_cycle_seconds
+    type: metric
+    metric_name: sf2loki_eventlogfile_cycle_seconds
+    stability: development
+    brief: "Wall-clock duration of the last EventLogFile poll cycle"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_leader
+    type: metric
+    metric_name: sf2loki_leader
+    stability: development
+    brief: "1 while this instance holds leadership (or runs standalone), else 0"
+    instrument: gauge
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_salesforce_limit_max
+    type: metric
+    metric_name: sf2loki_salesforce_limit_max
+    stability: development
+    brief: "Salesforce org limit maximum, per limit_name"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: limit_name
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_salesforce_limit_remaining
+    type: metric
+    metric_name: sf2loki_salesforce_limit_remaining
+    stability: development
+    brief: "Salesforce org limit remaining, per limit_name"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: limit_name
+        requirement_level: required
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_salesforce_limits_poll_errors
+    type: metric
+    metric_name: sf2loki_salesforce_limits_poll_errors
+    stability: development
+    brief: "Total Salesforce /limits poll errors"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: org
+        requirement_level:
+          conditionally_required: "with multi-org ingestion, on per-org components"
+  - id: metric.sf2loki_build_info
+    type: metric
+    metric_name: sf2loki_build_info
+    stability: development
+    brief: "Build metadata; value is always 1"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: version
+        requirement_level: required
+  - id: metric.sf2loki_archive_objects
+    type: metric
+    metric_name: sf2loki_archive_objects
+    stability: development
+    brief: "Archive object writes by outcome"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: outcome
+        requirement_level: required
+  - id: metric.sf2loki_archive_bytes
+    type: metric
+    metric_name: sf2loki_archive_bytes
+    stability: development
+    brief: "Stored bytes of confirmed archive objects"
+    instrument: counter
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_archive_write_duration
+    type: metric
+    metric_name: sf2loki_archive_write_duration
+    stability: development
+    brief: "Archive object write time in seconds"
+    instrument: histogram
+    unit: ""
+    attributes: []
+  - id: metric.sf2loki_archive_entries_dropped
+    type: metric
+    metric_name: sf2loki_archive_entries_dropped
+    stability: development
+    brief: "Entries sent to Loki with no confirmed archive write, by reason"
+    instrument: counter
+    unit: ""
+    attributes:
+      - ref: reason
+        requirement_level: required
+  - id: metric.sf2loki_archive_failing
+    type: metric
+    metric_name: sf2loki_archive_failing
+    stability: development
+    brief: "1 if archive delivery last failed in this lane, otherwise 0"
+    instrument: gauge
+    unit: ""
+    attributes:
+      - ref: lane
+        requirement_level: required

@@ -85,6 +85,7 @@ from sf2loki.config import (
     EventLogFileTypeConfig,
 )
 from sf2loki.model import CheckpointToken, LogEntry
+from sf2loki.obs.collection import Collection, collect
 from sf2loki.obs.metrics import Metrics
 from sf2loki.obs.tracing import Tracing, child_context
 from sf2loki.salesforce.eventlogfile_client import (
@@ -305,6 +306,8 @@ class EventLogFileSource:
         self._client = client
         self._sm_fields = sm_fields
         self._metrics = metrics if metrics is not None else Metrics()
+        # Replaced for each poll cycle by ``events``.
+        self._collection = Collection(self._metrics, self.name)
         self._label_guard = LabelCardinalityGuard(label_value_limit, metrics=self._metrics)
         self._poll_once = poll_once
         # Precompiled redaction/filter pipeline (empty when no transforms).
@@ -338,7 +341,10 @@ class EventLogFileSource:
             if stop.is_set():
                 return
 
-            with self._tracing.span("elf.poll_cycle") as span:
+            with (
+                collect(self._metrics, self.name, stop) as self._collection,
+                self._tracing.span("elf.poll_cycle") as span,
+            ):
                 self._cycle_throttled = False
                 type_cfgs = await self._resolve_event_types(span)
                 span.set_attribute("type_count", len(type_cfgs))
@@ -477,7 +483,10 @@ class EventLogFileSource:
         except EventLogFileError as exc:
             if cycle is not None:
                 cycle.set_status(StatusCode.ERROR)
-            self._metrics.soql_poll_errors.labels(source="eventlogfile", object="discovery").inc()
+            self._collection.error(exc)
+            self._metrics.soql_poll_errors.labels(
+                collector="eventlogfile", object="discovery"
+            ).inc()
             if isinstance(exc, EventLogFileThrottledError):
                 self._cycle_throttled = True
                 _log.warning(
@@ -546,6 +555,7 @@ class EventLogFileSource:
 
     def _record_cycle_failure(self, event_type: str, what: str, exc: Exception) -> None:
         """Log a contained per-cycle failure, escalating after repeated ones."""
+        self._collection.error(exc)
         count = self._consecutive_failures.get(event_type, 0) + 1
         self._consecutive_failures[event_type] = count
         if isinstance(exc, EventLogFileThrottledError):
@@ -604,7 +614,8 @@ class EventLogFileSource:
                 "without carried ids. If this repeats, inspect the key with state show",
                 key,
             )
-            self._metrics.soql_poll_errors.labels(source="eventlogfile", object=event_type).inc()
+            self._collection.error("invalid_checkpoint", failed=False)
+            self._metrics.soql_poll_errors.labels(collector="eventlogfile", object=event_type).inc()
 
         # "current" is the carried checkpoint in effect BEFORE the next file is
         # processed; it starts as the pre-cycle checkpoint loaded above.
@@ -626,7 +637,7 @@ class EventLogFileSource:
             span.set_status(StatusCode.ERROR)
             # Listing failure (SOQL/HTTP/transport) is contained: skip this
             # type for the cycle; the unchanged checkpoint retries it next poll.
-            self._metrics.soql_poll_errors.labels(source="eventlogfile", object=event_type).inc()
+            self._metrics.soql_poll_errors.labels(collector="eventlogfile", object=event_type).inc()
             self._record_cycle_failure(event_type, "listing", exc)
             return
 
@@ -679,6 +690,7 @@ class EventLogFileSource:
                     if age is not None and age > download_max_age:
                         # Abandon: advance past it so it can't wedge the watermark
                         # forever, then keep going with the later files.
+                        self._collection.error(exc, failed=False)
                         _log.warning(
                             "eventlogfile: abandoning file %s after download failure "
                             "(created %s, older than download_max_age %s): %s",
@@ -761,6 +773,7 @@ class EventLogFileSource:
                             # processed (advanced_last_created/advanced_ids,
                             # already computed above) via the tail assignment
                             # below, so it can't wedge the EventType forever.
+                            self._collection.error(exc, failed=False)
                             _log.warning(
                                 "eventlogfile: abandoning file %s after mid-file download "
                                 "failure (created %s, older than download_max_age %s): %s",
@@ -853,7 +866,9 @@ class EventLogFileSource:
         if sample < 1.0 and not should_keep(
             row.get("REQUEST_ID") or json.dumps(row, sort_keys=True), sample
         ):
-            self._metrics.entries_sampled_out.labels(source=self.name, event_type=event_type).inc()
+            self._metrics.entries_sampled_out.labels(
+                collector=self.name, event_type=event_type
+            ).inc()
             return None
 
         # An unparseable row timestamp falls back to the FILE's CreatedDate
@@ -866,7 +881,7 @@ class EventLogFileSource:
             fallback=ts_fallback,
         )
         if used_fallback:
-            self._metrics.timestamp_fallbacks.labels(source="eventlogfile").inc()
+            self._metrics.timestamp_fallbacks.labels(collector="eventlogfile").inc()
         line, sm = route_fields(row, sm_fields)
         promoted, demoted = self._label_guard.filter(event_type, promote_labels(row, label_fields))
         sm.update(demoted)

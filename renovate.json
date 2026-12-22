@@ -1,5 +1,20 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track the digest-pinned Weaver image in semconv.just.",
+      "managerFilePatterns": ["/^semconv\\.just$/"],
+      "matchStrings": ["# renovate: datasource=(?<datasource>[^\\s]+) depName=(?<depName>[^\\s]+)\\s*\\n[a-z_]+_version := \"(?<currentValue>[^\"@]+)(?:@(?<currentDigest>sha256:[a-f0-9]+))?\""]
+    },
+    {
+      "customType": "regex",
+      "description": "Track the shared exporter registry in rknightion/.github.",
+      "managerFilePatterns": ["/^telemetry/registry/manifest\\.yaml$/"],
+      "matchStrings": ["https://github\\.com/(?<depName>rknightion/\\.github)\\.git@(?<currentValue>v[^\\[]+)\\["],
+      "datasourceTemplate": "github-tags"
+    }
+  ],
   "packageRules": [
     {
       "description": "Rebase GitHub Actions PRs only when conflicted (override the fleet default)",

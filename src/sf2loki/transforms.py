@@ -118,7 +118,9 @@ def _make_drop_row(
     matchers = tuple(match.items())
     # Bind the rows_filtered counter once at compile time (cheap per-row inc()).
     counter = (
-        metrics.rows_filtered.labels(source=source, rule=rule_name) if metrics is not None else None
+        metrics.rows_filtered.labels(collector=source, rule=rule_name)
+        if metrics is not None
+        else None
     )
 
     def _apply(payload: Payload) -> bool:

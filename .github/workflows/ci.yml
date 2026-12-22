@@ -81,6 +81,9 @@ jobs:
       - name: Generated artifact drift
         run: just gen-check
 
+      - name: Telemetry registry drift
+        run: just semconv-check
+
   docker-build-test:
     name: build image (amd64 smoke)
     needs: [changes]

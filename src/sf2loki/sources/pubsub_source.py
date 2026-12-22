@@ -626,12 +626,13 @@ class PubSubSource:
         limit_backoff = self._delivery_limit_backoff
         attempt = 0
         stream_up = self._metrics.pubsub_stream_up.labels(topic=topic)
-        last_healthy_ts = self._metrics.source_last_healthy_ts.labels(source=self.name, topic=topic)
-        # Emit both gauges on task start so a topic failing from startup (before
-        # any event or keepalive arrives) still exports series for alerts rather
-        # than staying absent in OTel's synchronous gauge state (#692).
+        last_healthy_ts = self._metrics.collector_last_success.labels(
+            collector=self.name, topic=topic
+        )
+        # Set stream_up on task start so a topic failing from startup still exports a
+        # series for alerts (#692). The last success stays absent until the first
+        # event or keepalive.
         stream_up.set(0)
-        last_healthy_ts.set(0)
         replay_id = b""
         preset: int = preset_for("LATEST")
         position_loaded = False
@@ -665,7 +666,7 @@ class PubSubSource:
                                 topic=topic,
                                 error=repr(exc),
                             )
-                            self._metrics.checkpoint_load_errors.labels(source=self.name).inc()
+                            self._metrics.checkpoint_load_errors.labels(collector=self.name).inc()
                             replay_id = b""
                             preset = (
                                 preset_for("LATEST")
@@ -864,9 +865,10 @@ class PubSubSource:
         hold_delay = self._hold_reconnect_delay
         attempt = 0
         stream_up = self._metrics.pubsub_stream_up.labels(topic=topic)
-        last_healthy_ts = self._metrics.source_last_healthy_ts.labels(source=self.name, topic=topic)
+        last_healthy_ts = self._metrics.collector_last_success.labels(
+            collector=self.name, topic=topic
+        )
         stream_up.set(0)
-        last_healthy_ts.set(0)
         log.info("pubsub managed subscribing", topic=topic, subscription=sub.name)
         try:
             while not stop.is_set():
@@ -1146,7 +1148,7 @@ class PubSubSource:
             return self._keepalive_entry(topic, ev.replay_id)
         if not should_keep(ev.replay_id.hex(), self._sample_rate(topic)):
             self._metrics.entries_sampled_out.labels(
-                source=self.name, event_type=self._event_type(topic)
+                collector=self.name, event_type=self._event_type(topic)
             ).inc()
             return self._keepalive_entry(topic, ev.replay_id)
         return self._to_log_entry(topic, ev)
@@ -1199,7 +1201,7 @@ class PubSubSource:
             fallback=self._last_good_ts.get(topic),
         )
         if used_fallback:
-            self._metrics.timestamp_fallbacks.labels(source=self.name).inc()
+            self._metrics.timestamp_fallbacks.labels(collector=self.name).inc()
         else:
             self._last_good_ts[topic] = ts
         return ts

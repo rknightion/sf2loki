@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 
 from sf2loki.config import ApexLogConfig
 from sf2loki.model import CheckpointToken, LogEntry
+from sf2loki.obs.collection import Collection, collect
 from sf2loki.obs.metrics import Metrics
 from sf2loki.salesforce.apexlog_client import (
     ApexLogClient,
@@ -127,6 +128,8 @@ class ApexLogSource:
         self._client = client
         self._sm_fields = sm_fields
         self._metrics = metrics if metrics is not None else Metrics()
+        # Replaced for each poll cycle by ``events``.
+        self._collection = Collection(self._metrics, self.name)
         self._poll_once = poll_once
         self._consecutive_failures = 0
         self._deferred_lookback: str | None = None
@@ -147,8 +150,9 @@ class ApexLogSource:
         while True:
             if stop.is_set():
                 return
-            async for entry in self._poll(state, stop):
-                yield entry
+            with collect(self._metrics, self.name, stop) as self._collection:
+                async for entry in self._poll(state, stop):
+                    yield entry
             if self._poll_once:
                 return
             interval = self._cfg.poll_interval.total_seconds()
@@ -203,12 +207,14 @@ class ApexLogSource:
                     since=query_ts, users=self._cfg.users, page_size=_PAGE_LIMIT, since_id=query_id
                 )
             except ApexLogThrottledError as exc:
-                self._metrics.soql_poll_errors.labels(source="apexlog", object="apexlog").inc()
+                self._collection.error(exc)
+                self._metrics.soql_poll_errors.labels(collector="apexlog", object="apexlog").inc()
                 _log.error("apexlog: API request limit exceeded; backing off: %s", exc)
                 return
             except ApexLogError as exc:
                 self._consecutive_failures += 1
-                self._metrics.soql_poll_errors.labels(source="apexlog", object="apexlog").inc()
+                self._collection.error(exc)
+                self._metrics.soql_poll_errors.labels(collector="apexlog", object="apexlog").inc()
                 level = (
                     logging.ERROR
                     if self._consecutive_failures >= _ERROR_LOG_THRESHOLD
@@ -252,7 +258,7 @@ class ApexLogSource:
                     self._consecutive_stalls += 1
                     if self._consecutive_stalls >= 2:
                         self._metrics.watermark_stalls.labels(
-                            source="apexlog", object="apexlog"
+                            collector="apexlog", object="apexlog"
                         ).inc()
                         _log.error(
                             "apexlog: full page at watermark %s all already-seen for "
@@ -294,7 +300,7 @@ class ApexLogSource:
                     continue
                 if self._cfg.sample < 1.0 and not should_keep(m.id, self._cfg.sample):
                     self._metrics.entries_sampled_out.labels(
-                        source="apexlog", event_type="apexlog"
+                        collector="apexlog", event_type="apexlog"
                     ).inc()
                     continue
 
@@ -306,8 +312,9 @@ class ApexLogSource:
                     try:
                         body = await self._client.download_body(m.id)
                     except ApexLogThrottledError as exc:
+                        self._collection.error(exc)
                         self._metrics.soql_poll_errors.labels(
-                            source="apexlog", object="apexlog"
+                            collector="apexlog", object="apexlog"
                         ).inc()
                         _log.error("apexlog: body download throttled; backing off: %s", exc)
                         return
@@ -316,6 +323,7 @@ class ApexLogSource:
                             start_time is not None
                             and datetime.now(UTC) - start_time <= self._cfg.download_max_age
                         ):
+                            self._collection.error(exc)
                             _log.warning(
                                 "apexlog: body download failed for %s; deferring to next poll: %s",
                                 m.id,
@@ -333,6 +341,7 @@ class ApexLogSource:
                             m.id,
                             exc,
                         )
+                        self._collection.error(exc, failed=False)
                         skip_reason = "download_error"
 
                 ckpt = json.dumps({"ids": list(window), "last_ts": watermark}, sort_keys=True)
@@ -387,7 +396,7 @@ class ApexLogSource:
             payload, field_names=("StartTime",), fallback=_watermark_datetime(watermark)
         )
         if used_fallback:
-            self._metrics.timestamp_fallbacks.labels(source="apexlog").inc()
+            self._metrics.timestamp_fallbacks.labels(collector="apexlog").inc()
 
         return LogEntry(
             timestamp=ts,

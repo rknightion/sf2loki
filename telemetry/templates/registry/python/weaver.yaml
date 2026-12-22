@@ -1,0 +1,13 @@
+templates:
+  - template: semconv.py.j2
+    file_name: semconv.py
+    application_mode: single
+    filter: >-
+      [.groups[] | select(.type == "metric" or .type == "attribute_group")] | {
+        attributes: ([.[].attributes[]?.name] | unique | sort),
+        metrics: (map(select(.type == "metric")) | sort_by(.metric_name))
+      }
+whitespace_control:
+  trim_blocks: true
+  lstrip_blocks: true
+  keep_trailing_newline: true

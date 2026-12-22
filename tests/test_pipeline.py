@@ -158,7 +158,8 @@ async def test_ingest_lag_identifies_source_and_event_type() -> None:
     assert sum(len(batch.entries) for batch in sink.pushed) == 1
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_ingest_lag_seconds_count", {"source": "eventlogfile", "event_type": "Login"}
+            "sf2loki_ingest_lag_seconds_count",
+            {"io.m7kni.exporter.collector.name": "eventlogfile", "event_type": "Login"},
         )
         == 1.0
     )
@@ -178,7 +179,7 @@ async def test_pipeline_metrics_omit_org_in_single_org_mode() -> None:
 
     await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
 
-    expected_labels = {"source": "test", "event_type": "Login"}
+    expected_labels = {"io.m7kni.exporter.collector.name": "test", "event_type": "Login"}
     assert (
         metrics.registry.get_sample_value("sf2loki_events_ingested_total", expected_labels) == 1.0
     )
@@ -214,18 +215,20 @@ async def test_pipeline_metrics_carry_org_in_multiorg_mode() -> None:
     await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
 
     for org in ("prod", "sandbox"):
-        labels = {"source": "test", "event_type": "Login", "org": org}
+        labels = {"io.m7kni.exporter.collector.name": "test", "event_type": "Login", "org": org}
         assert metrics.registry.get_sample_value("sf2loki_events_ingested_total", labels) == 1.0
         assert metrics.registry.get_sample_value("sf2loki_ingest_lag_seconds_count", labels) == 1.0
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_events_ingested_total", {"source": "test", "event_type": "Login"}
+            "sf2loki_events_ingested_total",
+            {"io.m7kni.exporter.collector.name": "test", "event_type": "Login"},
         )
         is None
     )
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_ingest_lag_seconds_count", {"source": "test", "event_type": "Login"}
+            "sf2loki_ingest_lag_seconds_count",
+            {"io.m7kni.exporter.collector.name": "test", "event_type": "Login"},
         )
         is None
     )
@@ -436,14 +439,24 @@ async def test_permanent_error_counts_all_dropped_entries() -> None:
     name = "sf2loki_loki_entries_dropped_total"
     assert (
         metrics.registry.get_sample_value(
-            name, {"reason": "permanent", "source": "test", "event_type": "Thing"}
+            name,
+            {
+                "reason": "permanent",
+                "io.m7kni.exporter.collector.name": "test",
+                "event_type": "Thing",
+            },
         )
         == 2.0
     )
     assert (
         metrics.registry.get_sample_value(
             name,
-            {"reason": "permanent", "source": "test", "event_type": "Other", "org": "example-org"},
+            {
+                "reason": "permanent",
+                "io.m7kni.exporter.collector.name": "test",
+                "event_type": "Other",
+                "org": "example-org",
+            },
         )
         == 1.0
     )
@@ -537,21 +550,21 @@ async def test_no_sources_returns_immediately() -> None:
             "eventlog_objects:LoginEvent",
             "2024-06-01T12:00:00Z",
             "sf2loki_watermark_timestamp_seconds",
-            {"source": "eventlog_objects", "object": "LoginEvent"},
+            {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
             id="eventlog-objects",
         ),
         pytest.param(
             "eventlogfile:Login",
             '{"last_created":"2024-06-01T12:00:00Z","ids":[]}',
             "sf2loki_watermark_timestamp_seconds",
-            {"source": "eventlogfile", "object": "Login"},
+            {"io.m7kni.exporter.collector.name": "eventlogfile", "object": "Login"},
             id="eventlogfile",
         ),
         pytest.param(
             "apexlog",
             '{"last_ts":"2024-06-01T12:00:00Z","ids":[]}',
             "sf2loki_watermark_timestamp_seconds",
-            {"source": "apexlog", "object": "apexlog"},
+            {"io.m7kni.exporter.collector.name": "apexlog", "object": "apexlog"},
             id="apexlog",
         ),
     ],
@@ -647,7 +660,13 @@ async def test_app_checkpoint_metric_series(
     assert samples == {
         (
             "sf2loki_watermark_timestamp_seconds",
-            frozenset({"source": "eventlog_objects", "object": "LoginEvent", **org_label}.items()),
+            frozenset(
+                {
+                    "io.m7kni.exporter.collector.name": "eventlog_objects",
+                    "object": "LoginEvent",
+                    **org_label,
+                }.items()
+            ),
             datetime(2024, 6, 1, hour, tzinfo=UTC).timestamp(),
         )
         for org, hour in expected
@@ -687,7 +706,7 @@ async def test_commit_updates_watermark_ts_for_eventlog_objects_key() -> None:
 
     val = metrics.registry.get_sample_value(
         "sf2loki_watermark_timestamp_seconds",
-        {"source": "eventlog_objects", "object": "LoginEvent"},
+        {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
     )
     expected = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC).timestamp()
     assert val is not None and abs(val - expected) < 1.0
@@ -725,7 +744,7 @@ async def test_commit_updates_watermark_ts_for_eventlog_objects_json_checkpoint(
 
     val = metrics.registry.get_sample_value(
         "sf2loki_watermark_timestamp_seconds",
-        {"source": "eventlog_objects", "object": "LoginEvent"},
+        {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
     )
     expected = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC).timestamp()
     assert val == expected
@@ -762,7 +781,7 @@ async def test_commit_eventlog_objects_watermark_falls_back_to_now_on_invalid_pa
 
     val = metrics.registry.get_sample_value(
         "sf2loki_watermark_timestamp_seconds",
-        {"source": "eventlog_objects", "object": "LoginEvent"},
+        {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
     )
     assert val is not None and before <= val <= after
 
@@ -801,7 +820,7 @@ async def test_commit_updates_watermark_ts_for_eventlogfile_key() -> None:
 
     val = metrics.registry.get_sample_value(
         "sf2loki_watermark_timestamp_seconds",
-        {"source": "eventlogfile", "object": "Login"},
+        {"io.m7kni.exporter.collector.name": "eventlogfile", "object": "Login"},
     )
     expected = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC).timestamp()
     assert val is not None and abs(val - expected) < 1.0
@@ -818,7 +837,7 @@ async def test_commit_eventlogfile_watermark_falls_back_on_bad_json() -> None:
 
     val = metrics.registry.get_sample_value(
         "sf2loki_watermark_timestamp_seconds",
-        {"source": "eventlogfile", "object": "Login"},
+        {"io.m7kni.exporter.collector.name": "eventlogfile", "object": "Login"},
     )
     assert val is not None and val > 0.0
 
@@ -957,7 +976,11 @@ async def test_shutdown_abandonment_blocks_later_batch_checkpoint(later_outcome:
         assert (
             metrics.registry.get_sample_value(
                 "sf2loki_loki_entries_dropped_total",
-                {"reason": later_outcome, "source": "test", "event_type": "Thing"},
+                {
+                    "reason": later_outcome,
+                    "io.m7kni.exporter.collector.name": "test",
+                    "event_type": "Thing",
+                },
             )
             == 2
         )
@@ -1113,7 +1136,8 @@ async def test_keepalive_skips_static_labels_and_ingest_metrics() -> None:
 
     assert keepalive.labels == {}  # static labels not merged
     ingested = metrics.registry.get_sample_value(
-        "sf2loki_events_ingested_total", {"source": "test", "event_type": "unknown"}
+        "sf2loki_events_ingested_total",
+        {"io.m7kni.exporter.collector.name": "test", "event_type": "unknown"},
     )
     assert ingested is None  # not counted as an ingested event
 
@@ -1487,6 +1511,6 @@ async def test_commit_watermark_falls_back_to_now_on_unparseable_value() -> None
 
     val = metrics.registry.get_sample_value(
         "sf2loki_watermark_timestamp_seconds",
-        {"source": "eventlog_objects", "object": "LoginEvent"},
+        {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
     )
     assert val is not None and val > 0.0  # best-effort "now" fallback, not a crash

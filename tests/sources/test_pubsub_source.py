@@ -1731,7 +1731,7 @@ async def test_sampled_out_event_commits_replay_id_via_checkpoint_only() -> None
     assert entry.checkpoint.value == base64.b64encode(rid).decode("ascii")
     val = metrics.registry.get_sample_value(
         "sf2loki_entries_sampled_out_total",
-        {"source": "pubsub", "event_type": "LoginEventStream"},
+        {"io.m7kni.exporter.collector.name": "pubsub", "event_type": "LoginEventStream"},
     )
     assert val == 1.0
 
@@ -1912,7 +1912,8 @@ async def test_drop_row_transform_commits_replay_id_via_checkpoint_only() -> Non
     assert entries[0].checkpoint_only is True
     assert entries[0].checkpoint.value == base64.b64encode(REPLAY_ID_1).decode("ascii")
     val = metrics.registry.get_sample_value(
-        "sf2loki_rows_filtered_total", {"source": "pubsub", "rule": "drop_row-0"}
+        "sf2loki_rows_filtered_total",
+        {"io.m7kni.exporter.collector.name": "pubsub", "rule": "drop_row-0"},
     )
     assert val == 1.0
 
@@ -1980,7 +1981,7 @@ async def test_fieldless_event_gets_stable_timestamp_on_redelivery() -> None:
     assert first_fieldless.timestamp == redelivered_fieldless.timestamp
     assert first_fieldless.timestamp == datetime.fromtimestamp(recent_ms / 1000, tz=UTC)
     val = metrics.registry.get_sample_value(
-        "sf2loki_timestamp_fallbacks_total", {"source": "pubsub"}
+        "sf2loki_timestamp_fallbacks_total", {"io.m7kni.exporter.collector.name": "pubsub"}
     )
     assert val == 2.0
 
@@ -1998,7 +1999,9 @@ async def test_field_derived_timestamp_never_counts_fallback() -> None:
     await collect_n(src, state, stop, n=1)
 
     assert (
-        metrics.registry.get_sample_value("sf2loki_timestamp_fallbacks_total", {"source": "pubsub"})
+        metrics.registry.get_sample_value(
+            "sf2loki_timestamp_fallbacks_total", {"io.m7kni.exporter.collector.name": "pubsub"}
+        )
         is None
     )
 
@@ -2061,7 +2064,7 @@ async def test_corrupt_stored_replay_id_falls_back_with_metric_and_error_log() -
 
     assert len(entries) == 1
     val = metrics.registry.get_sample_value(
-        "sf2loki_checkpoint_load_errors_total", {"source": "pubsub"}
+        "sf2loki_checkpoint_load_errors_total", {"io.m7kni.exporter.collector.name": "pubsub"}
     )
     assert val == 1.0
     errors = [e for e in captured if e["log_level"] == "error" and "corrupt" in e["event"]]
@@ -2965,8 +2968,8 @@ async def test_unchanged_keepalive_advances_freshness_without_enqueuing_checkpoi
 
     def freshness() -> float | None:
         return metrics.registry.get_sample_value(
-            "sf2loki_source_last_healthy_timestamp_seconds",
-            {"source": "pubsub", "topic": TOPIC},
+            "io.m7kni.exporter.collector.last_success.timestamp",
+            {"io.m7kni.exporter.collector.name": "pubsub", "topic": TOPIC},
         )
 
     async def consume() -> None:
@@ -2993,11 +2996,11 @@ async def test_unchanged_keepalive_advances_freshness_without_enqueuing_checkpoi
 
 
 @pytest.mark.asyncio
-async def test_startup_failing_topic_emits_down_and_zero_freshness_from_start(
+async def test_startup_failing_topic_emits_down_and_no_freshness(
     wait_until: WaitUntil,
 ) -> None:
     """A topic that fails from its very first Subscribe emits stream_up=0 and
-    freshness=0 immediately so alerts see the dead topic instead of NoData."""
+    reports no last success, because it has never had one."""
     stop = asyncio.Event()
     client = ScriptedClient([_delivery_limit_error()])
     metrics = Metrics()
@@ -3033,10 +3036,10 @@ async def test_startup_failing_topic_emits_down_and_zero_freshness_from_start(
         )
         assert (
             metrics.registry.get_sample_value(
-                "sf2loki_source_last_healthy_timestamp_seconds",
-                {"source": "pubsub", "topic": TOPIC, "org": "emea"},
+                "io.m7kni.exporter.collector.last_success.timestamp",
+                {"io.m7kni.exporter.collector.name": "pubsub", "topic": TOPIC, "org": "emea"},
             )
-            == 0.0
+            is None
         )
     finally:
         stop.set()

@@ -1,6 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
+import 'semconv.just'
+
 # Committed generated artifacts. `gen-check` compares exactly these paths.
 generated := "src/sf2loki/salesforce/_generated src/sf2loki/sinks/loki/_generated config.example.yaml docs/config-reference.md deploy/helm/values.yaml"
 sf_gen := "src/sf2loki/salesforce/_generated"
@@ -58,9 +60,9 @@ test-cov:
 [group('check')]
 check: fmt-check lint typecheck test gen-check helm-lint dist-check
 
-# CI superset: check plus the image and smoke legs, which require a Docker daemon.
+# CI superset: check plus the image, smoke and registry drift legs, which require a Docker daemon.
 [group('check')]
-ci: check image smoke
+ci: check image smoke semconv-check
 
 # regenerate the committed gRPC/protobuf stubs from proto/
 [group('gen')]

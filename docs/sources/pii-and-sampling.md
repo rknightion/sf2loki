@@ -17,7 +17,7 @@ Configured per source under `sources.<source>.transforms`. Actions:
 | `mask` | Format-aware: emails keep the domain (`alice@corp.com` → `***@corp.com`), IPv4 truncates to /24 (`203.0.113.7` → `203.0.113.x`), anything else → `***`. |
 | `drop_field` | Remove the field entirely. |
 | `regex_replace` | `pattern` → `replacement` (backreferences allowed); the pattern is validated to compile at config load. |
-| `drop_row` | Drop the whole row/event when every `match` entry matches (`fnmatch` glob; a plain string is exact match). Counted in `sf2loki_rows_filtered{source, rule}`. |
+| `drop_row` | Drop the whole row/event when every `match` entry matches (`fnmatch` glob; a plain string is exact match). Counted in `sf2loki_rows_filtered{io_m7kni_exporter_collector_name, rule}`. |
 
 Worked example — hash IPs, mask usernames, drop free-text SOQL, and drop a monitoring user's own
 noise:
@@ -56,7 +56,7 @@ silently drop the label. Use `hash`/`mask` instead; a pseudonymised label is fin
 Keep-fraction in `(0, 1]`, deterministic by a stable per-row key (`replay_id` / record Id /
 canonical JSON), so a **replay samples identically** and Loki's byte-identical dedup stays
 intact. Sampling is applied *after* transforms. A sampled-out row is counted in
-`sf2loki_entries_sampled_out{source, event_type}`.
+`sf2loki_entries_sampled_out{io_m7kni_exporter_collector_name, event_type}`.
 
 | Where | Shape |
 |---|---|

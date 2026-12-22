@@ -49,6 +49,7 @@ from datetime import UTC, datetime
 
 from sf2loki.config import EventLogObjectConfig, EventLogObjectsConfig
 from sf2loki.model import CheckpointToken, LogEntry
+from sf2loki.obs.collection import Collection, collect
 from sf2loki.obs.metrics import Metrics
 from sf2loki.obs.tracing import Tracing
 from sf2loki.salesforce.soql_client import (
@@ -178,6 +179,8 @@ class EventLogObjectsSource:
         self._soql = soql
         self._sm_fields = sm_fields
         self._metrics = metrics if metrics is not None else Metrics()
+        # Replaced for each poll cycle by ``events``.
+        self._collection = Collection(self._metrics, self.name)
         # poll_once=True runs a single cycle and returns (useful in tests to avoid
         # an infinite polling loop).
         self._poll_once = poll_once
@@ -239,28 +242,29 @@ class EventLogObjectsSource:
             if stop.is_set():
                 return
 
-            self._cycle_throttled = False
-            wake = loop.time()
-            for obj in self._cfg.objects:
-                if next_due[obj.name] > wake:
-                    continue  # not due yet: its own interval hasn't elapsed
-                if stop.is_set():
-                    return
+            with collect(self._metrics, self.name, stop) as self._collection:
+                self._cycle_throttled = False
+                wake = loop.time()
+                for obj in self._cfg.objects:
+                    if next_due[obj.name] > wake:
+                        continue  # not due yet: its own interval hasn't elapsed
+                    if stop.is_set():
+                        return
 
-                async for entry in self._process_object(obj, state, stop):
-                    yield entry
+                    async for entry in self._process_object(obj, state, stop):
+                        yield entry
 
-                next_due[obj.name] = loop.time() + self._jittered_interval(obj)
+                    next_due[obj.name] = loop.time() + self._jittered_interval(obj)
 
-                if self._cycle_throttled:
-                    # API budget exhausted: defer every still-due object a full
-                    # interval — polling them now would burn more of the
-                    # exhausted budget.
-                    now = loop.time()
-                    for other in self._cfg.objects:
-                        if next_due[other.name] <= now:
-                            next_due[other.name] = now + self._jittered_interval(other)
-                    break
+                    if self._cycle_throttled:
+                        # API budget exhausted: defer every still-due object a full
+                        # interval — polling them now would burn more of the
+                        # exhausted budget.
+                        now = loop.time()
+                        for other in self._cfg.objects:
+                            if next_due[other.name] <= now:
+                                next_due[other.name] = now + self._jittered_interval(other)
+                        break
 
             if self._poll_once:
                 return
@@ -337,8 +341,9 @@ class EventLogObjectsSource:
                     span.set_attribute("record_count", len(records))
             except SoqlThrottledError as exc:
                 self._cycle_throttled = True
+                self._collection.error(exc)
                 self._metrics.soql_poll_errors.labels(
-                    source="eventlog_objects", object=obj.name
+                    collector="eventlog_objects", object=obj.name
                 ).inc()
                 _log.error(
                     "eventlog_objects[%s]: Salesforce API request limit exceeded; "
@@ -350,8 +355,9 @@ class EventLogObjectsSource:
             except SoqlError as exc:
                 count = self._consecutive_failures.get(obj.name, 0) + 1
                 self._consecutive_failures[obj.name] = count
+                self._collection.error(exc)
                 self._metrics.soql_poll_errors.labels(
-                    source="eventlog_objects", object=obj.name
+                    collector="eventlog_objects", object=obj.name
                 ).inc()
                 level = logging.ERROR if count >= _ERROR_LOG_THRESHOLD else logging.WARNING
                 _log.log(
@@ -409,8 +415,9 @@ class EventLogObjectsSource:
                 page = [record async for record in self._soql.query(soql)]
             except SoqlThrottledError as exc:
                 self._cycle_throttled = True
+                self._collection.error(exc)
                 self._metrics.soql_poll_errors.labels(
-                    source="eventlog_objects", object=obj.name
+                    collector="eventlog_objects", object=obj.name
                 ).inc()
                 _log.error(
                     "eventlog_objects[%s]: Salesforce API request limit exceeded; "
@@ -422,8 +429,9 @@ class EventLogObjectsSource:
             except SoqlError as exc:
                 count = self._consecutive_failures.get(obj.name, 0) + 1
                 self._consecutive_failures[obj.name] = count
+                self._collection.error(exc)
                 self._metrics.soql_poll_errors.labels(
-                    source="eventlog_objects", object=obj.name
+                    collector="eventlog_objects", object=obj.name
                 ).inc()
                 level = logging.ERROR if count >= _ERROR_LOG_THRESHOLD else logging.WARNING
                 _log.log(
@@ -554,7 +562,7 @@ class EventLogObjectsSource:
             record_id or json.dumps(record, sort_keys=True, default=str), obj.sample
         ):
             self._metrics.entries_sampled_out.labels(
-                source="eventlog_objects", event_type=obj.name
+                collector="eventlog_objects", event_type=obj.name
             ).inc()
             return False
         return True
@@ -572,7 +580,7 @@ class EventLogObjectsSource:
             fallback=fallback,
         )
         if used_fallback:
-            self._metrics.timestamp_fallbacks.labels(source="eventlog_objects").inc()
+            self._metrics.timestamp_fallbacks.labels(collector="eventlog_objects").inc()
         line, sm = route_fields(
             record,
             self._sm_fields,
@@ -635,7 +643,9 @@ class EventLogObjectsSource:
         repeat = self._stall_boundaries.get(obj.name) == boundary
         if repeat:
             _log.error(message)
-            self._metrics.watermark_stalls.labels(source="eventlog_objects", object=obj.name).inc()
+            self._metrics.watermark_stalls.labels(
+                collector="eventlog_objects", object=obj.name
+            ).inc()
         else:
             _log.warning(message)
         self._stall_boundaries[obj.name] = boundary

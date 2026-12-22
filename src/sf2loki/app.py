@@ -385,11 +385,11 @@ class Pipeline:
                     org = entry.labels.get("org", "")
                     org_label = {"org": org} if org else {}
                     self._metrics.events_ingested.labels(
-                        source=source.name, event_type=event_type, **org_label
+                        collector=source.name, event_type=event_type, **org_label
                     ).inc()
                     lag = (datetime.now(UTC) - entry.timestamp).total_seconds()
                     self._metrics.ingest_lag.labels(
-                        source=source.name, event_type=event_type, **org_label
+                        collector=source.name, event_type=event_type, **org_label
                     ).observe(lag)
                 await self._charge(lane, entry)
                 await lane.queue.put(entry)
@@ -734,17 +734,17 @@ class Pipeline:
         elif key.startswith("eventlog_objects:"):
             obj = key.removeprefix("eventlog_objects:")
             self._metrics.watermark_ts.labels(
-                source="eventlog_objects", object=obj, **org_label
+                collector="eventlog_objects", object=obj, **org_label
             ).set(_parse_eventlog_objects_watermark(value))
         elif key.startswith("eventlogfile:"):
             event_type = key.removeprefix("eventlogfile:")
             self._metrics.watermark_ts.labels(
-                source="eventlogfile", object=event_type, **org_label
+                collector="eventlogfile", object=event_type, **org_label
             ).set(_parse_eventlogfile_watermark(value))
         elif key == "apexlog":
-            self._metrics.watermark_ts.labels(source="apexlog", object="apexlog", **org_label).set(
-                _parse_apexlog_watermark(value)
-            )
+            self._metrics.watermark_ts.labels(
+                collector="apexlog", object="apexlog", **org_label
+            ).set(_parse_apexlog_watermark(value))
 
 
 def _parse_watermark_seconds(value: str) -> float:

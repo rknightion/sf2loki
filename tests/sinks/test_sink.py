@@ -506,7 +506,11 @@ class TestSplitting:
         name = "sf2loki_loki_entries_dropped_total"
         dropped = metrics.registry.get_sample_value(
             name,
-            {"reason": "oversized_413", "source": "eventlogfile", "event_type": "ApexExecution"},
+            {
+                "reason": "oversized_413",
+                "io.m7kni.exporter.collector.name": "eventlogfile",
+                "event_type": "ApexExecution",
+            },
         )
         assert dropped == 1.0  # exactly the one poison entry counted
         assert metrics.registry.sum_samples(name) == 1.0
@@ -546,7 +550,7 @@ class TestSplitting:
             name,
             {
                 "reason": "bad_request",
-                "source": "pubsub",
+                "io.m7kni.exporter.collector.name": "pubsub",
                 "event_type": "ApiEventStream",
                 "org": "example-org",
             },
@@ -725,7 +729,8 @@ class TestLineCap:
         assert len(entry.line.encode("utf-8")) <= 200
         assert (
             metrics.registry.get_sample_value(
-                "sf2loki_lines_truncated_total", {"source": "eventlogfile"}
+                "sf2loki_lines_truncated_total",
+                {"io.m7kni.exporter.collector.name": "eventlogfile"},
             )
             == 1.0
         )
@@ -776,7 +781,8 @@ class TestLineCap:
         assert route.call_count == 1
         assert (
             metrics.registry.get_sample_value(
-                "sf2loki_lines_truncated_total", {"source": "eventlogfile"}
+                "sf2loki_lines_truncated_total",
+                {"io.m7kni.exporter.collector.name": "eventlogfile"},
             )
             is None
         )

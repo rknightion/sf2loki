@@ -542,7 +542,13 @@ async def test_pipeline_drop_counts_and_commits_checkpoint() -> None:
     assert state.committed["pubsub:/event/X"] == "v2"
     name = "sf2loki_loki_entries_dropped_total"
     dropped = metrics.registry.get_sample_value(
-        name, {"reason": "budget", "source": "test", "event_type": "Thing", "org": "example-org"}
+        name,
+        {
+            "reason": "budget",
+            "io.m7kni.exporter.collector.name": "test",
+            "event_type": "Thing",
+            "org": "example-org",
+        },
     )
     assert dropped == 1
     assert metrics.registry.sum_samples(name) == 1

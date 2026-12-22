@@ -220,10 +220,10 @@ state:
 
 ## Identifying the stuck key from `watermark_ts`
 
-The `sf2loki_watermark_timestamp_seconds` gauge (`source`, `object` labels) tracks
+The `sf2loki_watermark_timestamp_seconds` gauge (`io_m7kni_exporter_collector_name`, `object` labels) tracks
 SOQL-polling progress. Its labels map directly to checkpoint keys:
 
-| `source` label | `object` label | Checkpoint key |
+| `io_m7kni_exporter_collector_name` label | `object` label | Checkpoint key |
 | --- | --- | --- |
 | `eventlog_objects` | the SOQL-polled object name (e.g. `LoginEvent`) | `eventlog_objects:LoginEvent` |
 | `eventlogfile` | the EventLogFile `EventType` (e.g. `ApiTotalUsage`) | `eventlogfile:ApiTotalUsage` |
