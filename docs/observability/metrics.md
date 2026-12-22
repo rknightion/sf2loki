@@ -94,9 +94,11 @@ A collection is one poll cycle. Pub/Sub is a stream, so it has a last success an
 | `io.m7kni.exporter.collector.duration` | `io_m7kni_exporter_collector_duration_seconds` | Histogram | `io.m7kni.exporter.collector.name`, `error.type` (failed only), `org` | How long a poll cycle took, including time blocked on a full pipeline. |
 | `io.m7kni.exporter.collector.errors` | `io_m7kni_exporter_collector_errors_total` | Counter | `io.m7kni.exporter.collector.name`, `error.type`, `org` | Errors met by a polled collector, including those that did not fail the collection. |
 
-A cycle fails when any object or event type in it could not be listed or downloaded and will be retried.
-A file abandoned as too old, a debug log shipped without its body and a corrupt stored checkpoint are
-counted as errors without failing the cycle. A cycle cut short by shutdown records nothing.
+A cycle fails when a limits poll fails, or an object or event type cannot be listed or downloaded and
+will be retried. An EventLogFile abandoned as too old, an ApexLog body abandoned after a download
+error and an invalid EventLogFile checkpoint are counted as errors without failing the cycle. A cycle
+cut short by shutdown records no duration or success, but errors already counted remain. For a failed
+cycle, the duration carries the first failure's `error.type`; Prometheus exposes it as `error_type`.
 
 ## Upgrading from earlier names
 
@@ -105,7 +107,9 @@ counted as errors without failing the cycle. A cycle cut short by shutdown recor
 | `sf2loki_source_last_healthy_timestamp_seconds` | `io.m7kni.exporter.collector.last_success.timestamp` | `sf2loki_source_last_healthy_timestamp_seconds` | `io_m7kni_exporter_collector_last_success_timestamp_seconds` |
 | attribute `source` | attribute `io.m7kni.exporter.collector.name` | label `source` | label `io_m7kni_exporter_collector_name` |
 
-Both old names stop at once: update your own dashboards, rules and silences when you upgrade. The Loki
+Both old names stop at once: update your own dashboards, rules and silences when you upgrade, and apply
+the current bundled dashboard and alert rules. Queries using the old names no longer match new samples,
+so panels can go blank and alerts can miss failures. The Loki
 stream label `source` does not change, so LogQL queries stay as they are. Checkpoints and the daily
 egress budget are unchanged. The last success is absent until the first one, where the old gauge read
 `0`.
@@ -150,7 +154,7 @@ for how the health rules handle missing telemetry.
 | `sf2loki_pubsub_managed_commits` | Counter | `topic`, `outcome` | Managed-subscription replay commits: `sent` (written to the stream), `confirmed` or `failed` (Salesforce's commit response) |
 | `sf2loki_pubsub_managed_held` | Counter | `topic`, `reason` | Records on a managed subscription that were not delivered (`dropped`, `undecodable` or `filtered`) and so hold its server-side cursor until the next reconnect, which sf2loki forces (see [Alerts](alerts.md#managed-subscription-cursor-held)) |
 | `sf2loki_pubsub_decode_stalls` | Counter | per topic | Topics stuck making zero progress — consecutive batches at 100% decode failure, or repeated schema-fetch failures |
-| `sf2loki_checkpoint_load_errors` | Counter | per collector | Stored checkpoint values that failed to load/decode and fell back to a replay preset / lookback |
+| `sf2loki_checkpoint_load_errors` | Counter | per collector | Pub/Sub stored replay IDs that failed to decode and fell back to a replay preset |
 | `sf2loki_auth_refreshes` | Counter | (none) | Total Salesforce OAuth token refreshes |
 | `sf2loki_auth_errors` | Counter | (none) | Total Salesforce auth errors |
 | `sf2loki_schema_cache_size` | Gauge | (none) | Avro schemas in the codec cache |
