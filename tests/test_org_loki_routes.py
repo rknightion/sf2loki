@@ -503,7 +503,7 @@ async def test_app_retries_mixed_routes_before_committing_a_flush(
             {
                 "org": "healthy",
                 "reason": "bad_request",
-                "source": "eventlogfile",
+                "io.m7kni.exporter.collector.name": "eventlogfile",
                 "event_type": "Login",
             },
         )

@@ -1311,7 +1311,7 @@ async def test_backfill_sums_drops_across_event_types_after_split_retry(
             metrics.registry.get_sample_value(
                 name,
                 {
-                    "source": "eventlogfile",
+                    "io.m7kni.exporter.collector.name": "eventlogfile",
                     "event_type": event_type,
                     "reason": reason,
                     "org": "example-org",

@@ -144,7 +144,8 @@ def test_drop_row_equality_match_drops_and_counts() -> None:
     assert pipe.apply({"EVENT_TYPE": "Sites", "X": "1"}) is None
     # default rule name is "<action>-<index>"
     val = metrics.registry.get_sample_value(
-        "sf2loki_rows_filtered_total", {"source": "eventlogfile", "rule": "drop_row-0"}
+        "sf2loki_rows_filtered_total",
+        {"io.m7kni.exporter.collector.name": "eventlogfile", "rule": "drop_row-0"},
     )
     assert val == 1.0
 
@@ -161,7 +162,8 @@ def test_drop_row_non_match_keeps_row() -> None:
     assert out is not None
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_rows_filtered_total", {"source": "eventlogfile", "rule": "drop_row-0"}
+            "sf2loki_rows_filtered_total",
+            {"io.m7kni.exporter.collector.name": "eventlogfile", "rule": "drop_row-0"},
         )
         is None
     )
@@ -198,7 +200,8 @@ def test_drop_row_custom_name_is_metric_label() -> None:
     assert pipe.apply({"K": "v"}) is None
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_rows_filtered_total", {"source": "eventlog_objects", "rule": "soql-noise"}
+            "sf2loki_rows_filtered_total",
+            {"io.m7kni.exporter.collector.name": "eventlog_objects", "rule": "soql-noise"},
         )
         == 1.0
     )

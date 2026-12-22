@@ -18,10 +18,10 @@ def test_counter_inc_injects_org() -> None:
 
 def test_counter_labels_injects_org_alongside_other_labels() -> None:
     m = Metrics()
-    m.for_org("emea").events_ingested.labels(source="pubsub", event_type="Login").inc()
+    m.for_org("emea").events_ingested.labels(collector="pubsub", event_type="Login").inc()
     got = m.registry.get_sample_value(
         "sf2loki_events_ingested_total",
-        {"source": "pubsub", "event_type": "Login", "org": "emea"},
+        {"io.m7kni.exporter.collector.name": "pubsub", "event_type": "Login", "org": "emea"},
     )
     assert got == 1.0
 
