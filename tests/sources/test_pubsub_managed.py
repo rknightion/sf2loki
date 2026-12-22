@@ -733,8 +733,8 @@ async def test_managed_unchanged_keepalive_advances_freshness_without_committing
 
         def freshness() -> float | None:
             return harness.metrics.registry.get_sample_value(
-                "sf2loki_source_last_healthy_timestamp_seconds",
-                {"source": "pubsub", "topic": MANAGED},
+                "io.m7kni.exporter.collector.last_success.timestamp",
+                {"io.m7kni.exporter.collector.name": "pubsub", "topic": MANAGED},
             )
 
         await wait_until(lambda: client.connections and client.connections[0].commits == [K])
@@ -748,10 +748,10 @@ async def test_managed_unchanged_keepalive_advances_freshness_without_committing
 
 
 @pytest.mark.asyncio
-async def test_managed_startup_failure_emits_down_and_zero_freshness(
+async def test_managed_startup_failure_emits_down_and_no_freshness(
     wait_until: WaitUntil,
 ) -> None:
-    """A managed topic failing from startup emits stream_up=0 and freshness=0."""
+    """A managed topic failing from startup emits stream_up=0 and no last success."""
     client = FakeManagedClient([[_delivery_limit_error()]])
     sink = GatedSink()
     async with Harness(client, sink) as harness:
@@ -772,8 +772,8 @@ async def test_managed_startup_failure_emits_down_and_zero_freshness(
         )
         assert (
             harness.metrics.registry.get_sample_value(
-                "sf2loki_source_last_healthy_timestamp_seconds",
-                {"source": "pubsub", "topic": MANAGED},
+                "io.m7kni.exporter.collector.last_success.timestamp",
+                {"io.m7kni.exporter.collector.name": "pubsub", "topic": MANAGED},
             )
-            == 0.0
+            is None
         )

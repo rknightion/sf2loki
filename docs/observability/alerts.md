@@ -44,10 +44,10 @@ updated files replaces existing rules rather than installing duplicate evaluatio
 | `sf2loki-managed-cursor-held` | warning | A managed subscription's cursor (`topic`, `org`) has been held with no confirmed commit for an hour (30m pending) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-no-recent-push` | critical | Per-instance last successful Loki push is more than 10m old, or no push gauge is available in the 30m lookback | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-leader-anomaly` | critical | Latest states in the last 5m per deployment show other than one active leader, or no leader gauge is available | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-soql-poll-errors` | warning | SOQL poll errors in 15m per `(instance, org, source, object)` (`sf2loki_soql_poll_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-soql-poll-errors` | warning | SOQL poll errors in 15m per `(instance, org, io_m7kni_exporter_collector_name, object)` (`sf2loki_soql_poll_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-limits-poll-errors` | warning | Salesforce `/limits` poll errors in 15m per `(instance, org)` (`sf2loki_salesforce_limits_poll_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-watermark-stalls` | warning | Polling watermark stalled in 15m per `(instance, org, source, object)` (`sf2loki_watermark_stalls_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
-| `sf2loki-pubsub-topic-stale` | warning | No Pub/Sub event or keepalive on `(org, source, topic)` for over 10m, sustained 10m (`sf2loki_source_last_healthy_timestamp_seconds`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-watermark-stalls` | warning | Polling watermark stalled in 15m per `(instance, org, io_m7kni_exporter_collector_name, object)` (`sf2loki_watermark_stalls_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
+| `sf2loki-pubsub-topic-stale` | warning | No Pub/Sub event or keepalive on `(org, io_m7kni_exporter_collector_name, topic)` for over 10m, sustained 10m (`io_m7kni_exporter_collector_last_success_timestamp_seconds`) | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-pubsub-stream-down` | critical | Pub/Sub stream down (`sf2loki_pubsub_stream_up < 1`) per `(org, topic)` for 10m | Prometheus/OTLP (`grafanacloud-prom`) |
 | `sf2loki-pubsub-delivery-limit` | critical | Salesforce rejected Pub/Sub delivery with `delivery_limit_exceeded` in 1h while the stream stays down (`sf2loki_pubsub_stream_errors_total`) | Prometheus/OTLP (`grafanacloud-prom`) |
 
@@ -106,13 +106,14 @@ not an all-series No Data event. Traffic-based alerts keep their own No Data pol
   gauge stays static after failover does not false-alert.
 - **Pub/Sub topic health (`sf2loki-pubsub-topic-stale`, `sf2loki-pubsub-stream-down`, and
   `sf2loki-pubsub-delivery-limit`)**: these rules group by deployment labels plus `org` and
-  `topic` (and `source` on `sf2loki-pubsub-topic-stale`) and intentionally omit `instance`.
+  `topic` (and `io_m7kni_exporter_collector_name` on `sf2loki-pubsub-topic-stale`) and intentionally omit `instance`.
   Because OpenTelemetry synchronous gauges keep exporting their last written value on a demoted HA
   standby, taking `max by (...)` across replicas lets the active leader's healthy stream override
-  a standby's frozen `0` or old timestamp after failover. Both `sf2loki-pubsub-topic-stale` and
+  a standby's frozen old value after failover. Both `sf2loki-pubsub-topic-stale` and
   `sf2loki-pubsub-stream-down` use `for: 10m`, clearing Salesforce's 270s keepalive interval
-  during startup and routine session refreshes while still firing on topics that fail from startup
-  (both gauges initialize to `0` at task start).
+  during startup and routine session refreshes while still firing on topics that fail from startup.
+  `sf2loki_pubsub_stream_up` initialises to `0` at task start and covers a topic that never connects,
+  which has no last success yet.
 - **Operational limits filter (`sf2loki-api-limit-low`)**: Salesforce `/limits` returns
   40 to 60 quotas, many of which are unused or have `Max == 0`. The rule filters
   `sf2loki_salesforce_limit_max > 0` and scopes `limit_name` to operational quotas

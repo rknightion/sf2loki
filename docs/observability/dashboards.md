@@ -56,7 +56,8 @@ datasources — they embed the Grafana Cloud UIDs `grafanacloud-logs` /
   `Max > 0` per `(limit_name, org)`, graphs SOQL poll errors, watermark
   stalls, and `/limits` poll errors by `(org, instance)`, and graphs Pub/Sub
   stream up, topic freshness age, stream errors (by `reason`), reconnects,
-  stream stalls, and decode stalls per `(topic, org)`.
+  stream stalls, and decode stalls per `(topic, org)`. It also graphs time since the last successful
+  collection, collection duration and collection errors by collector.
 
 ## Applying with gcx
 

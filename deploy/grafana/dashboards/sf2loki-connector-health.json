@@ -212,8 +212,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "histogram_quantile(0.95, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",source!=\"\"}[$__rate_interval])))",
-                        "legendFormat": "{{source}}",
+                        "expr": "histogram_quantile(0.95, sum by (le, io_m7kni_exporter_collector_name)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",io_m7kni_exporter_collector_name!=\"\"}[$__rate_interval])))",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -465,7 +465,7 @@
         "kind": "Panel",
         "spec": {
           "id": 505,
-          "title": "Events ingested by source",
+          "title": "Events ingested by collector",
           "description": "",
           "links": [],
           "data": {
@@ -482,8 +482,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "sum by (source)(rate(sf2loki_events_ingested_total{job=\"$job\"}[$__rate_interval]))",
-                        "legendFormat": "{{source}}",
+                        "expr": "sum by (io_m7kni_exporter_collector_name)(rate(sf2loki_events_ingested_total{job=\"$job\"}[$__rate_interval]))",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -569,8 +569,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "histogram_quantile(0.50, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",source!=\"\"}[$__rate_interval])))",
-                        "legendFormat": "p50 {{source}}",
+                        "expr": "histogram_quantile(0.50, sum by (le, io_m7kni_exporter_collector_name)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",io_m7kni_exporter_collector_name!=\"\"}[$__rate_interval])))",
+                        "legendFormat": "p50 {{io_m7kni_exporter_collector_name}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -591,8 +591,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "histogram_quantile(0.95, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",source!=\"\"}[$__rate_interval])))",
-                        "legendFormat": "p95 {{source}}",
+                        "expr": "histogram_quantile(0.95, sum by (le, io_m7kni_exporter_collector_name)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",io_m7kni_exporter_collector_name!=\"\"}[$__rate_interval])))",
+                        "legendFormat": "p95 {{io_m7kni_exporter_collector_name}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -613,8 +613,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "histogram_quantile(0.99, sum by (le, source)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",source!=\"\"}[$__rate_interval])))",
-                        "legendFormat": "p99 {{source}}",
+                        "expr": "histogram_quantile(0.99, sum by (le, io_m7kni_exporter_collector_name)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",io_m7kni_exporter_collector_name!=\"\"}[$__rate_interval])))",
+                        "legendFormat": "p99 {{io_m7kni_exporter_collector_name}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -759,7 +759,7 @@
         "spec": {
           "id": 515,
           "title": "Loki entry drops",
-          "description": "Rows dropped per second, by source, event type, reason and configured org. No series is not proof of zero loss.",
+          "description": "Rows dropped per second, by collector, event type, reason and configured org. No series is not proof of zero loss.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -775,8 +775,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "sum by (source, event_type, reason, org) (rate(sf2loki_loki_entries_dropped_total{job=\"$job\"}[$__rate_interval]))",
-                        "legendFormat": "{{source}} {{event_type}} {{reason}} {{org}}",
+                        "expr": "sum by (io_m7kni_exporter_collector_name, event_type, reason, org) (rate(sf2loki_loki_entries_dropped_total{job=\"$job\"}[$__rate_interval]))",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}} {{event_type}} {{reason}} {{org}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -1397,7 +1397,7 @@
         "spec": {
           "id": 516,
           "title": "SOQL poll errors",
-          "description": "Failed SOQL poll cycles per second, by source, object, org and instance.",
+          "description": "Failed SOQL poll cycles per second, by collector, object, org and instance.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1413,8 +1413,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "sum by (source, object, org, instance)(rate(sf2loki_soql_poll_errors_total{job=\"$job\"}[$__rate_interval]))",
-                        "legendFormat": "{{source}} {{object}} {{org}} {{instance}}",
+                        "expr": "sum by (io_m7kni_exporter_collector_name, object, org, instance)(rate(sf2loki_soql_poll_errors_total{job=\"$job\"}[$__rate_interval]))",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}} {{object}} {{org}} {{instance}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -1478,7 +1478,7 @@
         "spec": {
           "id": 517,
           "title": "Watermark stalls",
-          "description": "Poll cycles that made no progress because a full page shared one timestamp boundary, by source, object, org and instance.",
+          "description": "Poll cycles that made no progress because a full page shared one timestamp boundary, by collector, object, org and instance.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1494,8 +1494,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "sum by (source, object, org, instance)(rate(sf2loki_watermark_stalls_total{job=\"$job\"}[$__rate_interval]))",
-                        "legendFormat": "{{source}} {{object}} {{org}} {{instance}}",
+                        "expr": "sum by (io_m7kni_exporter_collector_name, object, org, instance)(rate(sf2loki_watermark_stalls_total{job=\"$job\"}[$__rate_interval]))",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}} {{object}} {{org}} {{instance}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -1723,7 +1723,7 @@
         "spec": {
           "id": 520,
           "title": "Pub/Sub topic freshness age",
-          "description": "Seconds since the last event or keepalive received per topic (excludes 0-initialized never-connected topics; check Pub/Sub stream up alongside).",
+          "description": "Seconds since the last event or keepalive received per topic. A topic that has never connected has no series; check Pub/Sub stream up.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1739,8 +1739,8 @@
                       "kind": "DataQuery",
                       "version": "v0",
                       "spec": {
-                        "expr": "time() - max by (source, topic, org)(sf2loki_source_last_healthy_timestamp_seconds{job=\"$job\"} > 0)",
-                        "legendFormat": "{{source}} {{topic}} {{org}}",
+                        "expr": "time() - max by (io_m7kni_exporter_collector_name, topic, org)(io_m7kni_exporter_collector_last_success_timestamp_seconds{job=\"$job\", io_m7kni_exporter_collector_name=\"pubsub\"})",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}} {{topic}} {{org}}",
                         "range": true,
                         "instant": false,
                         "datasource": {
@@ -2122,6 +2122,249 @@
             }
           }
         }
+      },
+      "hlth-coll-age": {
+        "kind": "Panel",
+        "spec": {
+          "id": 525,
+          "title": "Time since last successful collection",
+          "description": "Seconds since each collector last finished without failing. Pub/Sub is per topic. No series before the first success.",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "refId": "A",
+                    "query": {
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "version": "v0",
+                      "spec": {
+                        "expr": "time() - max by (io_m7kni_exporter_collector_name, topic, org)(io_m7kni_exporter_collector_last_success_timestamp_seconds{job=\"$job\"})",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}} {{topic}} {{org}}",
+                        "range": true,
+                        "instant": false,
+                        "datasource": {
+                          "type": "prometheus",
+                          "uid": "${ds_prom}"
+                        }
+                      }
+                    }
+                  }
+                }
+              ],
+              "queryOptions": {},
+              "transformations": []
+            }
+          },
+          "vizConfig": {
+            "group": "timeseries",
+            "kind": "VizConfig",
+            "version": "",
+            "spec": {
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "s",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "smooth",
+                    "lineWidth": 1,
+                    "fillOpacity": 15,
+                    "gradientMode": "opacity",
+                    "showPoints": "never",
+                    "spanNulls": false,
+                    "axisPlacement": "auto",
+                    "scaleDistribution": {
+                      "type": "linear"
+                    }
+                  }
+                },
+                "overrides": []
+              },
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              }
+            }
+          }
+        }
+      },
+      "hlth-coll-duration": {
+        "kind": "Panel",
+        "spec": {
+          "id": 526,
+          "title": "Collection duration p95",
+          "description": "Time one poll cycle took, including time blocked on a full pipeline. Pub/Sub streams and has no collections.",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "refId": "A",
+                    "query": {
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "version": "v0",
+                      "spec": {
+                        "expr": "histogram_quantile(0.95, sum by (le, io_m7kni_exporter_collector_name, org)(rate(io_m7kni_exporter_collector_duration_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}} {{org}}",
+                        "range": true,
+                        "instant": false,
+                        "datasource": {
+                          "type": "prometheus",
+                          "uid": "${ds_prom}"
+                        }
+                      }
+                    }
+                  }
+                }
+              ],
+              "queryOptions": {},
+              "transformations": []
+            }
+          },
+          "vizConfig": {
+            "group": "timeseries",
+            "kind": "VizConfig",
+            "version": "",
+            "spec": {
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "s",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "smooth",
+                    "lineWidth": 1,
+                    "fillOpacity": 15,
+                    "gradientMode": "opacity",
+                    "showPoints": "never",
+                    "spanNulls": false,
+                    "axisPlacement": "auto",
+                    "scaleDistribution": {
+                      "type": "linear"
+                    }
+                  }
+                },
+                "overrides": []
+              },
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              }
+            }
+          }
+        }
+      },
+      "hlth-coll-errors": {
+        "kind": "Panel",
+        "spec": {
+          "id": 527,
+          "title": "Collection errors",
+          "description": "Errors per second met by polled collectors, by error type.",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "refId": "A",
+                    "query": {
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "version": "v0",
+                      "spec": {
+                        "expr": "sum by (io_m7kni_exporter_collector_name, error_type, org)(rate(io_m7kni_exporter_collector_errors_total{job=\"$job\"}[$__rate_interval]))",
+                        "legendFormat": "{{io_m7kni_exporter_collector_name}} {{error_type}} {{org}}",
+                        "range": true,
+                        "instant": false,
+                        "datasource": {
+                          "type": "prometheus",
+                          "uid": "${ds_prom}"
+                        }
+                      }
+                    }
+                  }
+                }
+              ],
+              "queryOptions": {},
+              "transformations": []
+            }
+          },
+          "vizConfig": {
+            "group": "timeseries",
+            "kind": "VizConfig",
+            "version": "",
+            "spec": {
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "short",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "smooth",
+                    "lineWidth": 1,
+                    "fillOpacity": 15,
+                    "gradientMode": "opacity",
+                    "showPoints": "never",
+                    "spanNulls": false,
+                    "axisPlacement": "auto",
+                    "scaleDistribution": {
+                      "type": "linear"
+                    }
+                  }
+                },
+                "overrides": []
+              },
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "layout": {
@@ -2449,6 +2692,45 @@
               },
               "x": 16,
               "y": 65,
+              "width": 8,
+              "height": 8
+            }
+          },
+          {
+            "kind": "GridLayoutItem",
+            "spec": {
+              "element": {
+                "kind": "ElementReference",
+                "name": "hlth-coll-age"
+              },
+              "x": 0,
+              "y": 73,
+              "width": 8,
+              "height": 8
+            }
+          },
+          {
+            "kind": "GridLayoutItem",
+            "spec": {
+              "element": {
+                "kind": "ElementReference",
+                "name": "hlth-coll-duration"
+              },
+              "x": 8,
+              "y": 73,
+              "width": 8,
+              "height": 8
+            }
+          },
+          {
+            "kind": "GridLayoutItem",
+            "spec": {
+              "element": {
+                "kind": "ElementReference",
+                "name": "hlth-coll-errors"
+              },
+              "x": 16,
+              "y": 73,
               "width": 8,
               "height": 8
             }

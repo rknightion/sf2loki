@@ -134,7 +134,7 @@ so there's no data loss, just reconnect churn. See
 ### A source's checkpoint looks stuck - how do I unstick it?
 
 Find the key with `sf2loki --config config.yaml state show` (checkpoint keys map from the
-`source`/`object` labels on `sf2loki_watermark_timestamp_seconds`, e.g.
+`io_m7kni_exporter_collector_name`/`object` labels on `sf2loki_watermark_timestamp_seconds`, e.g.
 `eventlog_objects:LoginEvent`), then use `state set` or `state delete` to move it past a poison
 record (or `state export`/`import` to migrate backends). With any HA coordinator configured, stop
 all replicas first and pass `--force`. Treat manual edits as a last resort once logs and

@@ -202,7 +202,7 @@ async def test_retry_attempts_all_orgs_and_defers_nested_and_singleton_drop_coun
             name,
             {
                 "reason": "bad_request",
-                "source": "eventlog_objects",
+                "io.m7kni.exporter.collector.name": "eventlog_objects",
                 "event_type": "ApiEvent",
                 "org": "a",
             },
@@ -214,7 +214,7 @@ async def test_retry_attempts_all_orgs_and_defers_nested_and_singleton_drop_coun
             name,
             {
                 "reason": "oversized_413",
-                "source": "eventlog_objects",
+                "io.m7kni.exporter.collector.name": "eventlog_objects",
                 "event_type": "LoginEvent",
                 "org": "b",
             },

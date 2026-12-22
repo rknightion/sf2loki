@@ -29,7 +29,7 @@ from sf2loki.state.file_store import FileCheckpointStore
 _PAGE_LIMIT = 200  # mirrors apexlog_source._PAGE_LIMIT
 _INSTANCE = "https://salesforce.example.com"
 _TOOLING = "/services/data/v60.0/tooling"
-_POLL_ERROR_LABELS = {"source": "apexlog", "object": "apexlog"}
+_POLL_ERROR_LABELS = {"io.m7kni.exporter.collector.name": "apexlog", "object": "apexlog"}
 
 
 class StaticApexToken:
@@ -619,7 +619,8 @@ async def test_repeated_full_page_stall_escalates_to_error_and_metric(
     assert "consecutive cycles" in caplog.text
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_watermark_stalls_total", {"source": "apexlog", "object": "apexlog"}
+            "sf2loki_watermark_stalls_total",
+            {"io.m7kni.exporter.collector.name": "apexlog", "object": "apexlog"},
         )
         == 1.0
     )

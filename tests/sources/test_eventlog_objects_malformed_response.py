@@ -91,7 +91,7 @@ async def test_malformed_soql_response_recovers_next_poll_from_same_checkpoint(
     assert (
         metrics.registry.get_sample_value(
             "sf2loki_soql_poll_errors_total",
-            {"source": "eventlog_objects", "object": "LoginHistory"},
+            {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginHistory"},
         )
         == 1.0
     )

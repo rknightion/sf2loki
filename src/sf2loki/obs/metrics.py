@@ -24,6 +24,7 @@ from opentelemetry.sdk.metrics.export import (
 )
 
 from sf2loki import __version__
+from sf2loki.obs._generated import semconv
 from sf2loki.obs.resource import build_resource
 
 if TYPE_CHECKING:
@@ -48,7 +49,22 @@ def record_entries_dropped(metrics: Metrics, entries: Sequence[LogEntry], reason
         )
         groups[key] += 1
     for key, count in groups.items():
-        metrics.loki_entries_dropped.labels(reason=reason, **dict(key)).inc(count)
+        attrs = {"collector" if name == "source" else name: value for name, value in key}
+        metrics.loki_entries_dropped.labels(reason=reason, **attrs).inc(count)
+
+
+# Bucket boundaries for a collection's duration. The SDK defaults suit milliseconds.
+_DURATION_BUCKETS = [0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800]
+
+
+def _attributes(kwargs: dict[str, str]) -> dict[str, str]:
+    """Spell the ``collector`` keyword as the shared attribute name."""
+    collector = kwargs.pop("collector", None)
+    if collector is not None:
+        kwargs[semconv.ATTR_IO_M7KNI_EXPORTER_COLLECTOR_NAME] = collector
+    if "error_type" in kwargs:
+        kwargs[semconv.ATTR_ERROR_TYPE] = kwargs.pop("error_type")
+    return kwargs
 
 
 # Empty attribute mapping reused for unlabelled instruments.
@@ -91,7 +107,7 @@ class _Counter:
         self._instr = instr
 
     def labels(self, **kwargs: str) -> _BoundCounter:
-        return _BoundCounter(self._instr, kwargs)
+        return _BoundCounter(self._instr, _attributes(kwargs))
 
     def inc(self, amount: float = 1) -> None:
         self._instr.add(amount, _NO_ATTRS)
@@ -115,7 +131,7 @@ class _Gauge:
         self._instr = instr
 
     def labels(self, **kwargs: str) -> _BoundGauge:
-        return _BoundGauge(self._instr, kwargs)
+        return _BoundGauge(self._instr, _attributes(kwargs))
 
     def set(self, value: float) -> None:
         self._instr.set(value, _NO_ATTRS)
@@ -139,10 +155,31 @@ class _Histogram:
         self._instr = instr
 
     def labels(self, **kwargs: str) -> _BoundHistogram:
-        return _BoundHistogram(self._instr, kwargs)
+        return _BoundHistogram(self._instr, _attributes(kwargs))
 
     def observe(self, value: float) -> None:
         self._instr.record(value, _NO_ATTRS)
+
+
+def _counter(meter: Meter, spec: semconv.Metric) -> _Counter:
+    return _Counter(meter.create_counter(spec.name, unit=spec.unit, description=spec.description))
+
+
+def _gauge(meter: Meter, spec: semconv.Metric) -> _Gauge:
+    return _Gauge(meter.create_gauge(spec.name, unit=spec.unit, description=spec.description))
+
+
+def _histogram(
+    meter: Meter, spec: semconv.Metric, buckets: list[float] | None = None
+) -> _Histogram:
+    return _Histogram(
+        meter.create_histogram(
+            spec.name,
+            unit=spec.unit,
+            description=spec.description,
+            explicit_bucket_boundaries_advisory=buckets,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -289,33 +326,11 @@ class ArchiveMetrics:
     """Deployment-wide archive signals, registered only when the archive is configured."""
 
     def __init__(self, meter: Meter) -> None:
-        self.objects = _Counter(
-            meter.create_counter(
-                "sf2loki_archive_objects", description="Archive object writes by outcome"
-            )
-        )
-        self.bytes = _Counter(
-            meter.create_counter(
-                "sf2loki_archive_bytes", description="Stored bytes of confirmed archive objects"
-            )
-        )
-        self.write_duration = _Histogram(
-            meter.create_histogram(
-                "sf2loki_archive_write_duration", description="Archive object write time in seconds"
-            )
-        )
-        self.entries_dropped = _Counter(
-            meter.create_counter(
-                "sf2loki_archive_entries_dropped",
-                description="Entries sent to Loki with no confirmed archive write, by reason",
-            )
-        )
-        self.failing = _Gauge(
-            meter.create_gauge(
-                "sf2loki_archive_failing",
-                description="1 if archive delivery last failed in this lane, otherwise 0",
-            )
-        )
+        self.objects = _counter(meter, semconv.SF2LOKI_ARCHIVE_OBJECTS)
+        self.bytes = _counter(meter, semconv.SF2LOKI_ARCHIVE_BYTES)
+        self.write_duration = _histogram(meter, semconv.SF2LOKI_ARCHIVE_WRITE_DURATION)
+        self.entries_dropped = _counter(meter, semconv.SF2LOKI_ARCHIVE_ENTRIES_DROPPED)
+        self.failing = _gauge(meter, semconv.SF2LOKI_ARCHIVE_FAILING)
 
 
 class Metrics:
@@ -365,384 +380,119 @@ class Metrics:
         meter = self._provider.get_meter("sf2loki")
         self.registry = _MetricsView(self._in_memory)
 
-        self.events_ingested = _Counter(
-            meter.create_counter(
-                "sf2loki_events_ingested",
-                description="Total events ingested from Salesforce sources",
-            )
+        # --- Shared with other exporters (io.m7kni.exporter registry) ---
+        self.collector_last_success = _gauge(
+            meter, semconv.IO_M7KNI_EXPORTER_COLLECTOR_LAST_SUCCESS_TIMESTAMP
         )
-        self.decode_errors = _Counter(
-            meter.create_counter(
-                "sf2loki_decode_errors", description="Total Avro/payload decode errors"
-            )
+        self.collector_duration = _histogram(
+            meter, semconv.IO_M7KNI_EXPORTER_COLLECTOR_DURATION, buckets=_DURATION_BUCKETS
         )
-        self.loki_push = _Counter(
-            meter.create_counter("sf2loki_loki_push", description="Total Loki push attempts")
+        self.collector_errors = _counter(meter, semconv.IO_M7KNI_EXPORTER_COLLECTOR_ERRORS)
+
+        self.events_ingested = _counter(meter, semconv.SF2LOKI_EVENTS_INGESTED)
+        self.decode_errors = _counter(meter, semconv.SF2LOKI_DECODE_ERRORS)
+        self.loki_push = _counter(meter, semconv.SF2LOKI_LOKI_PUSH)
+        self.loki_entries_dropped = _counter(meter, semconv.SF2LOKI_LOKI_ENTRIES_DROPPED)
+        self.deadletter_entries_written = _counter(
+            meter, semconv.SF2LOKI_DEADLETTER_ENTRIES_WRITTEN
         )
-        self.loki_entries_dropped = _Counter(
-            meter.create_counter(
-                "sf2loki_loki_entries_dropped",
-                description="Loki entries dropped by rejection or budget, by stream and reason",
-            )
+        self.deadletter_bytes_written = _counter(meter, semconv.SF2LOKI_DEADLETTER_BYTES_WRITTEN)
+        self.deadletter_write_errors = _counter(meter, semconv.SF2LOKI_DEADLETTER_WRITE_ERRORS)
+        self.pipeline_entries_abandoned = _counter(
+            meter, semconv.SF2LOKI_PIPELINE_ENTRIES_ABANDONED
         )
-        self.deadletter_entries_written = _Counter(
-            meter.create_counter(
-                "sf2loki_deadletter_entries_written",
-                description="Dead-letter rows captured by reason",
-            )
-        )
-        self.deadletter_bytes_written = _Counter(
-            meter.create_counter(
-                "sf2loki_deadletter_bytes_written",
-                description="Dead-letter NDJSON row bytes captured",
-            )
-        )
-        self.deadletter_write_errors = _Counter(
-            meter.create_counter(
-                "sf2loki_deadletter_write_errors",
-                description="Dropped rows not captured to dead letter",
-            )
-        )
-        self.pipeline_entries_abandoned = _Counter(
-            meter.create_counter(
-                "sf2loki_pipeline_entries_abandoned",
-                description="Log entries abandoned during shutdown and left for replay",
-            )
-        )
-        self.loki_push_duration = _Histogram(
-            meter.create_histogram(
-                "sf2loki_loki_push_duration_seconds",
-                description="Duration of Loki push requests in seconds",
-            )
-        )
-        self.loki_bytes_pushed = _Counter(
-            meter.create_counter(
-                "sf2loki_loki_bytes_pushed", description="Total bytes pushed to Loki"
-            )
-        )
-        self.last_push_success_ts = _Gauge(
-            meter.create_gauge(
-                "sf2loki_last_push_success_timestamp_seconds",
-                description="Unix ts of the last successful Loki push",
-            )
+        self.loki_push_duration = _histogram(meter, semconv.SF2LOKI_LOKI_PUSH_DURATION_SECONDS)
+        self.loki_bytes_pushed = _counter(meter, semconv.SF2LOKI_LOKI_BYTES_PUSHED)
+        self.last_push_success_ts = _gauge(
+            meter, semconv.SF2LOKI_LAST_PUSH_SUCCESS_TIMESTAMP_SECONDS
         )
         # EventLogFile routinely arrives hours late. Keep the Hourly alert
         # threshold on a bucket boundary so interpolation cannot move an
         # entirely below-threshold drain above the alert cutoff.
-        self.ingest_lag = _Histogram(
-            meter.create_histogram(
-                "sf2loki_ingest_lag_seconds",
-                description="now - event timestamp, per source and event type (SLI)",
-                explicit_bucket_boundaries_advisory=[
-                    1,
-                    5,
-                    15,
-                    60,
-                    300,
-                    900,
-                    1800,
-                    3600,
-                    7200,
-                    14400,
-                    28800,
-                    43200,
-                    86400,
-                ],
-            )
+        self.ingest_lag = _histogram(
+            meter,
+            semconv.SF2LOKI_INGEST_LAG_SECONDS,
+            buckets=[
+                1,
+                5,
+                15,
+                60,
+                300,
+                900,
+                1800,
+                3600,
+                7200,
+                14400,
+                28800,
+                43200,
+                86400,
+            ],
         )
-        self.last_replay_commit_ts = _Gauge(
-            meter.create_gauge(
-                "sf2loki_last_replay_commit_timestamp_seconds",
-                description="Unix ts of the last committed replay_id, per topic",
-            )
+        self.last_replay_commit_ts = _gauge(
+            meter, semconv.SF2LOKI_LAST_REPLAY_COMMIT_TIMESTAMP_SECONDS
         )
-        self.pubsub_pending_credits = _Gauge(
-            meter.create_gauge(
-                "sf2loki_pubsub_pending_credits",
-                description="Pending Pub/Sub flow-control credits, per topic",
-            )
-        )
-        self.pubsub_reconnects = _Counter(
-            meter.create_counter(
-                "sf2loki_pubsub_reconnects",
-                description="Total Pub/Sub stream reconnects, per topic",
-            )
-        )
-        self.pubsub_replay_fallbacks = _Counter(
-            meter.create_counter(
-                "sf2loki_pubsub_replay_fallbacks",
-                description=(
-                    "Subscriptions restarted with a fallback replay preset after an "
-                    "invalid/expired replay id, per topic"
-                ),
-            )
-        )
-        self.pubsub_stream_stalls = _Counter(
-            meter.create_counter(
-                "sf2loki_pubsub_stream_stalls",
-                description=(
-                    "Pub/Sub streams force-reconnected by the keepalive watchdog, per topic"
-                ),
-            )
-        )
-        self.salesforce_api_throttled = _Counter(
-            meter.create_counter(
-                "sf2loki_salesforce_api_throttled",
-                description=("Salesforce REST calls rejected with REQUEST_LIMIT_EXCEEDED, per api"),
-            )
-        )
-        self.pubsub_stream_up = _Gauge(
-            meter.create_gauge(
-                "sf2loki_pubsub_stream_up",
-                description=(
-                    "1 while a topic's subscribe stream is connected and healthy, "
-                    "0 while erroring/reconnecting, per topic"
-                ),
-            )
-        )
-        self.pubsub_stream_errors = _Counter(
-            meter.create_counter(
-                "sf2loki_pubsub_stream_errors",
-                description=(
-                    "Pub/Sub subscribe stream errors, per topic and bounded reason "
-                    "(e.g. delivery_limit_exceeded)"
-                ),
-            )
-        )
-        self.source_last_healthy_ts = _Gauge(
-            meter.create_gauge(
-                "sf2loki_source_last_healthy_timestamp_seconds",
-                description=(
-                    "Unix ts of the last healthy event or keepalive received, "
-                    "per source and topic (0 until the first signal arrives)"
-                ),
-            )
-        )
-        self.watermark_ts = _Gauge(
-            meter.create_gauge(
-                "sf2loki_watermark_timestamp_seconds",
-                description="Unix ts of the current polling watermark, per source/object",
-            )
-        )
-        self.watermark_stalls = _Counter(
-            meter.create_counter(
-                "sf2loki_watermark_stalls",
-                description=(
-                    "Poll cycles that made no progress because a full page shared one "
-                    "timestamp boundary (a compound-cursor stall would silently drop "
-                    "newer data), per source/object"
-                ),
-            )
-        )
-        self.pubsub_managed_commits = _Counter(
-            meter.create_counter(
-                "sf2loki_pubsub_managed_commits",
-                description=(
-                    "Managed-subscription replay commits, per topic and outcome: sent "
-                    "(written to the stream), confirmed or failed (Salesforce's commit "
-                    "response)"
-                ),
-            )
-        )
-        self.pubsub_managed_held = _Counter(
-            meter.create_counter(
-                "sf2loki_pubsub_managed_held",
-                description=(
-                    "Records on a managed subscription that were not delivered (dropped, "
-                    "undecodable or filtered) and so hold its server-side cursor until the "
-                    "next reconnect, per topic and reason"
-                ),
-            )
-        )
-        self.pubsub_decode_stalls = _Counter(
-            meter.create_counter(
-                "sf2loki_pubsub_decode_stalls",
-                description=(
-                    "Topics stuck making zero progress — consecutive batches at 100% "
-                    "decode failure, or repeated schema-fetch failures — per topic"
-                ),
-            )
-        )
-        self.checkpoint_load_errors = _Counter(
-            meter.create_counter(
-                "sf2loki_checkpoint_load_errors",
-                description=(
-                    "Stored checkpoint values that failed to load/decode and fell back "
-                    "to a replay preset / lookback, per source"
-                ),
-            )
-        )
-        self.auth_refreshes = _Counter(
-            meter.create_counter(
-                "sf2loki_auth_refreshes", description="Total Salesforce OAuth token refreshes"
-            )
-        )
-        self.auth_errors = _Counter(
-            meter.create_counter("sf2loki_auth_errors", description="Total Salesforce auth errors")
-        )
-        self.schema_cache_size = _Gauge(
-            meter.create_gauge(
-                "sf2loki_schema_cache_size", description="Avro schemas in the codec cache"
-            )
-        )
-        self.queue_depth = _Gauge(
-            meter.create_gauge(
-                "sf2loki_queue_depth", description="Depth of the internal event queue"
-            )
-        )
+        self.pubsub_pending_credits = _gauge(meter, semconv.SF2LOKI_PUBSUB_PENDING_CREDITS)
+        self.pubsub_reconnects = _counter(meter, semconv.SF2LOKI_PUBSUB_RECONNECTS)
+        self.pubsub_replay_fallbacks = _counter(meter, semconv.SF2LOKI_PUBSUB_REPLAY_FALLBACKS)
+        self.pubsub_stream_stalls = _counter(meter, semconv.SF2LOKI_PUBSUB_STREAM_STALLS)
+        self.salesforce_api_throttled = _counter(meter, semconv.SF2LOKI_SALESFORCE_API_THROTTLED)
+        self.pubsub_stream_up = _gauge(meter, semconv.SF2LOKI_PUBSUB_STREAM_UP)
+        self.pubsub_stream_errors = _counter(meter, semconv.SF2LOKI_PUBSUB_STREAM_ERRORS)
+        self.watermark_ts = _gauge(meter, semconv.SF2LOKI_WATERMARK_TIMESTAMP_SECONDS)
+        self.watermark_stalls = _counter(meter, semconv.SF2LOKI_WATERMARK_STALLS)
+        self.pubsub_managed_commits = _counter(meter, semconv.SF2LOKI_PUBSUB_MANAGED_COMMITS)
+        self.pubsub_managed_held = _counter(meter, semconv.SF2LOKI_PUBSUB_MANAGED_HELD)
+        self.pubsub_decode_stalls = _counter(meter, semconv.SF2LOKI_PUBSUB_DECODE_STALLS)
+        self.checkpoint_load_errors = _counter(meter, semconv.SF2LOKI_CHECKPOINT_LOAD_ERRORS)
+        self.auth_refreshes = _counter(meter, semconv.SF2LOKI_AUTH_REFRESHES)
+        self.auth_errors = _counter(meter, semconv.SF2LOKI_AUTH_ERRORS)
+        self.schema_cache_size = _gauge(meter, semconv.SF2LOKI_SCHEMA_CACHE_SIZE)
+        self.queue_depth = _gauge(meter, semconv.SF2LOKI_QUEUE_DEPTH)
 
         # --- EventLogFile source (Phase 3) ---
-        self.eventlogfile_files_processed = _Counter(
-            meter.create_counter(
-                "sf2loki_eventlogfile_files_processed",
-                description="EventLogFile records downloaded+parsed, per event type",
-            )
+        self.eventlogfile_files_processed = _counter(
+            meter, semconv.SF2LOKI_EVENTLOGFILE_FILES_PROCESSED
         )
-        self.eventlogfile_rows_ingested = _Counter(
-            meter.create_counter(
-                "sf2loki_eventlogfile_rows_ingested",
-                description="CSV rows ingested from EventLogFiles, per event type",
-            )
+        self.eventlogfile_rows_ingested = _counter(
+            meter, semconv.SF2LOKI_EVENTLOGFILE_ROWS_INGESTED
         )
-        self.label_cardinality_exceeded = _Counter(
-            meter.create_counter(
-                "sf2loki_label_cardinality_exceeded",
-                description="EventLogFile columns demoted after exceeding the label value limit",
-            )
+        self.label_cardinality_exceeded = _counter(
+            meter, semconv.SF2LOKI_LABEL_CARDINALITY_EXCEEDED
         )
-        self.eventlogfile_download_bytes = _Counter(
-            meter.create_counter(
-                "sf2loki_eventlogfile_download_bytes",
-                description="Bytes downloaded from EventLogFile LogFile endpoints",
-            )
+        self.eventlogfile_download_bytes = _counter(
+            meter, semconv.SF2LOKI_EVENTLOGFILE_DOWNLOAD_BYTES
         )
-        self.eventlogfile_download_errors = _Counter(
-            meter.create_counter(
-                "sf2loki_eventlogfile_download_errors",
-                description="EventLogFile listing/download errors, per reason",
-            )
+        self.eventlogfile_download_errors = _counter(
+            meter, semconv.SF2LOKI_EVENTLOGFILE_DOWNLOAD_ERRORS
         )
-        self.soql_poll_errors = _Counter(
-            meter.create_counter(
-                "sf2loki_soql_poll_errors",
-                description="Failed SOQL poll cycles, per source and object/event type",
-            )
-        )
-        self.apexlog_logs_ingested = _Counter(
-            meter.create_counter(
-                "sf2loki_apexlog_logs_ingested",
-                description="ApexLog debug logs ingested",
-            )
-        )
-        self.apexlog_download_bytes = _Counter(
-            meter.create_counter(
-                "sf2loki_apexlog_download_bytes",
-                description="Bytes downloaded from ApexLog Body endpoints",
-            )
-        )
-        self.apexlog_bodies_skipped = _Counter(
-            meter.create_counter(
-                "sf2loki_apexlog_bodies_skipped",
-                description=(
-                    "ApexLog bodies not shipped (over max_body_bytes or download error), per reason"
-                ),
-            )
-        )
-        self.apexlog_download_errors = _Counter(
-            meter.create_counter(
-                "sf2loki_apexlog_download_errors",
-                description="ApexLog body download errors, per reason",
-            )
-        )
-        self.timestamp_fallbacks = _Counter(
-            meter.create_counter(
-                "sf2loki_timestamp_fallbacks",
-                description=(
-                    "Entries whose event timestamp was missing/unparseable and a "
-                    "fallback was used, per source"
-                ),
-            )
-        )
-        self.lines_truncated = _Counter(
-            meter.create_counter(
-                "sf2loki_lines_truncated",
-                description="Log lines truncated to max_line_bytes, per source",
-            )
-        )
+        self.soql_poll_errors = _counter(meter, semconv.SF2LOKI_SOQL_POLL_ERRORS)
+        self.apexlog_logs_ingested = _counter(meter, semconv.SF2LOKI_APEXLOG_LOGS_INGESTED)
+        self.apexlog_download_bytes = _counter(meter, semconv.SF2LOKI_APEXLOG_DOWNLOAD_BYTES)
+        self.apexlog_bodies_skipped = _counter(meter, semconv.SF2LOKI_APEXLOG_BODIES_SKIPPED)
+        self.apexlog_download_errors = _counter(meter, semconv.SF2LOKI_APEXLOG_DOWNLOAD_ERRORS)
+        self.timestamp_fallbacks = _counter(meter, semconv.SF2LOKI_TIMESTAMP_FALLBACKS)
+        self.lines_truncated = _counter(meter, semconv.SF2LOKI_LINES_TRUNCATED)
 
         # --- Egress guardrails (sampling / rate cap / daily byte budget) ---
-        self.entries_sampled_out = _Counter(
-            meter.create_counter(
-                "sf2loki_entries_sampled_out",
-                description=(
-                    "Rows/events dropped by deterministic per-type sampling, "
-                    "per source and event type"
-                ),
-            )
-        )
-        self.rows_filtered = _Counter(
-            meter.create_counter(
-                "sf2loki_rows_filtered",
-                description="Rows dropped by transform drop_row rules, per source and rule",
-            )
-        )
-        self.egress_budget_used_bytes = _Gauge(
-            meter.create_gauge(
-                "sf2loki_egress_budget_used_bytes",
-                description=(
-                    "Pre-compression bytes counted against the daily egress budget "
-                    "(current UTC day)"
-                ),
-            )
-        )
-        self.egress_paused = _Gauge(
-            meter.create_gauge(
-                "sf2loki_egress_paused",
-                description="1 while pushes are paused by the daily byte budget, else 0",
-            )
-        )
+        self.entries_sampled_out = _counter(meter, semconv.SF2LOKI_ENTRIES_SAMPLED_OUT)
+        self.rows_filtered = _counter(meter, semconv.SF2LOKI_ROWS_FILTERED)
+        self.egress_budget_used_bytes = _gauge(meter, semconv.SF2LOKI_EGRESS_BUDGET_USED_BYTES)
+        self.egress_paused = _gauge(meter, semconv.SF2LOKI_EGRESS_PAUSED)
 
         # --- EventLogFile cycle timing (concurrent per-type processing) ---
-        self.eventlogfile_cycle_seconds = _Gauge(
-            meter.create_gauge(
-                "sf2loki_eventlogfile_cycle_seconds",
-                description="Wall-clock duration of the last EventLogFile poll cycle",
-            )
-        )
+        self.eventlogfile_cycle_seconds = _gauge(meter, semconv.SF2LOKI_EVENTLOGFILE_CYCLE_SECONDS)
 
         # --- HA / leadership ---
-        self.leader = _Gauge(
-            meter.create_gauge(
-                "sf2loki_leader",
-                description="1 while this instance holds leadership (or runs standalone), else 0",
-            )
-        )
+        self.leader = _gauge(meter, semconv.SF2LOKI_LEADER)
 
         # --- Salesforce org limits (API usage, storage, streaming events, ...) ---
-        self.salesforce_limit_max = _Gauge(
-            meter.create_gauge(
-                "sf2loki_salesforce_limit_max",
-                description="Salesforce org limit maximum, per limit_name",
-            )
-        )
-        self.salesforce_limit_remaining = _Gauge(
-            meter.create_gauge(
-                "sf2loki_salesforce_limit_remaining",
-                description="Salesforce org limit remaining, per limit_name",
-            )
-        )
-        self.salesforce_limits_poll_errors = _Counter(
-            meter.create_counter(
-                "sf2loki_salesforce_limits_poll_errors",
-                description="Total Salesforce /limits poll errors",
-            )
+        self.salesforce_limit_max = _gauge(meter, semconv.SF2LOKI_SALESFORCE_LIMIT_MAX)
+        self.salesforce_limit_remaining = _gauge(meter, semconv.SF2LOKI_SALESFORCE_LIMIT_REMAINING)
+        self.salesforce_limits_poll_errors = _counter(
+            meter, semconv.SF2LOKI_SALESFORCE_LIMITS_POLL_ERRORS
         )
 
-        self.build_info = _Gauge(
-            meter.create_gauge(
-                "sf2loki_build_info", description="Build metadata; value is always 1"
-            )
-        )
+        self.build_info = _gauge(meter, semconv.SF2LOKI_BUILD_INFO)
         self.build_info.labels(version=version).set(1)
 
     @cached_property

@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 from typing import TYPE_CHECKING, Protocol
 
+from sf2loki.obs.collection import collect
 from sf2loki.obs.logging import get_logger
 
 if TYPE_CHECKING:
@@ -47,18 +48,20 @@ class LimitsPoller:
         while True:
             if stop.is_set():
                 return
-            try:
-                limits = await self._client.fetch()
-            # Any failed probe is counted and retried next tick, not fatal to ingestion.
-            except Exception as exc:  # noqa: BLE001
-                self._metrics.salesforce_limits_poll_errors.inc()
-                log.warning("salesforce limits poll failed", error=str(exc))
-            else:
-                for name, info in limits.items():
-                    self._metrics.salesforce_limit_max.labels(limit_name=name).set(info["Max"])
-                    self._metrics.salesforce_limit_remaining.labels(limit_name=name).set(
-                        info["Remaining"]
-                    )
+            with collect(self._metrics, "limits", stop) as run:
+                try:
+                    limits = await self._client.fetch()
+                # Any failed probe is counted and retried next tick, not fatal to ingestion.
+                except Exception as exc:  # noqa: BLE001
+                    self._metrics.salesforce_limits_poll_errors.inc()
+                    run.error(exc)
+                    log.warning("salesforce limits poll failed", error=str(exc))
+                else:
+                    for name, info in limits.items():
+                        self._metrics.salesforce_limit_max.labels(limit_name=name).set(info["Max"])
+                        self._metrics.salesforce_limit_remaining.labels(limit_name=name).set(
+                            info["Remaining"]
+                        )
 
             if self._poll_once:
                 return

@@ -1516,7 +1516,8 @@ async def test_listing_failure_increments_poll_error_counter(tmp_path) -> None:
 
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_soql_poll_errors_total", {"source": "eventlogfile", "object": "Login"}
+            "sf2loki_soql_poll_errors_total",
+            {"io.m7kni.exporter.collector.name": "eventlogfile", "object": "Login"},
         )
         == 1.0
     )
@@ -1534,7 +1535,8 @@ async def test_discovery_failure_increments_poll_error_counter(tmp_path) -> None
 
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_soql_poll_errors_total", {"source": "eventlogfile", "object": "discovery"}
+            "sf2loki_soql_poll_errors_total",
+            {"io.m7kni.exporter.collector.name": "eventlogfile", "object": "discovery"},
         )
         == 1.0
     )
@@ -1559,7 +1561,8 @@ async def test_download_failure_does_not_increment_poll_error_counter(tmp_path) 
 
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_soql_poll_errors_total", {"source": "eventlogfile", "object": "Login"}
+            "sf2loki_soql_poll_errors_total",
+            {"io.m7kni.exporter.collector.name": "eventlogfile", "object": "Login"},
         )
         is None
     )
@@ -1594,7 +1597,8 @@ async def test_unparseable_row_timestamp_falls_back_to_file_created_date(tmp_pat
     # Only the unparseable row counted.
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_timestamp_fallbacks_total", {"source": "eventlogfile"}
+            "sf2loki_timestamp_fallbacks_total",
+            {"io.m7kni.exporter.collector.name": "eventlogfile"},
         )
         == 1.0
     )
@@ -1619,7 +1623,8 @@ async def test_old_created_date_fallback_is_clamped_near_now(tmp_path) -> None:
     assert timedelta(0) <= age < timedelta(minutes=10)
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_timestamp_fallbacks_total", {"source": "eventlogfile"}
+            "sf2loki_timestamp_fallbacks_total",
+            {"io.m7kni.exporter.collector.name": "eventlogfile"},
         )
         == 1.0
     )
@@ -1748,7 +1753,7 @@ async def test_transform_redacting_timestamp_column_triggers_fallback(
     assert len(entries) == 1
     assert "TIMESTAMP_DERIVED" not in entries[0].line
     fallbacks = metrics.registry.get_sample_value(
-        "sf2loki_timestamp_fallbacks_total", {"source": "eventlogfile"}
+        "sf2loki_timestamp_fallbacks_total", {"io.m7kni.exporter.collector.name": "eventlogfile"}
     )
     assert fallbacks == 1.0
 
@@ -1778,7 +1783,8 @@ async def test_sampled_out_row_not_emitted_but_others_flow(
     assert len(entries) == 1
     assert entries[0].line.find(kept_req) != -1
     sampled = metrics.registry.get_sample_value(
-        "sf2loki_entries_sampled_out_total", {"source": "eventlogfile", "event_type": "Login"}
+        "sf2loki_entries_sampled_out_total",
+        {"io.m7kni.exporter.collector.name": "eventlogfile", "event_type": "Login"},
     )
     assert sampled == 1.0
 

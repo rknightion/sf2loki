@@ -12,10 +12,10 @@ def make_metrics(**kwargs: object) -> Metrics:
 
 def test_events_ingested_counter() -> None:
     m = make_metrics()
-    m.events_ingested.labels(source="pubsub", event_type="LoginEventStream").inc()
+    m.events_ingested.labels(collector="pubsub", event_type="LoginEventStream").inc()
     val = m.registry.get_sample_value(
         "sf2loki_events_ingested_total",
-        {"source": "pubsub", "event_type": "LoginEventStream"},
+        {"io.m7kni.exporter.collector.name": "pubsub", "event_type": "LoginEventStream"},
     )
     assert val == 1.0
 
@@ -56,7 +56,7 @@ def test_loki_bytes_pushed_counter() -> None:
 
 def test_ingest_lag_histogram() -> None:
     m = make_metrics()
-    labels = {"source": "pubsub", "event_type": "LoginEventStream"}
+    labels = {"io.m7kni.exporter.collector.name": "pubsub", "event_type": "LoginEventStream"}
     m.ingest_lag.labels(**labels).observe(42.0)
     count = m.registry.get_sample_value("sf2loki_ingest_lag_seconds_count", labels)
     total = m.registry.get_sample_value("sf2loki_ingest_lag_seconds_sum", labels)
@@ -96,10 +96,10 @@ def test_pubsub_reconnects_counter() -> None:
 
 def test_watermark_ts_gauge() -> None:
     m = make_metrics()
-    m.watermark_ts.labels(source="eventlog_objects", object="LoginEvent").set(1_700_000_000.0)
+    m.watermark_ts.labels(collector="eventlog_objects", object="LoginEvent").set(1_700_000_000.0)
     val = m.registry.get_sample_value(
         "sf2loki_watermark_timestamp_seconds",
-        {"source": "eventlog_objects", "object": "LoginEvent"},
+        {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
     )
     assert val == 1_700_000_000.0
 
@@ -142,8 +142,8 @@ def test_separate_registries_no_collision() -> None:
     """Two Metrics instances with separate registries must not raise."""
     m1 = make_metrics()
     m2 = make_metrics()
-    m1.events_ingested.labels(source="a", event_type="X").inc()
-    m2.events_ingested.labels(source="b", event_type="Y").inc()
+    m1.events_ingested.labels(collector="a", event_type="X").inc()
+    m2.events_ingested.labels(collector="b", event_type="Y").inc()
     # No exception == pass
 
 
@@ -201,13 +201,17 @@ def test_pubsub_stream_errors_counter_and_org_proxy() -> None:
     assert val == 1.0
 
 
-def test_source_last_healthy_ts_gauge_and_org_proxy() -> None:
+def test_collector_last_success_gauge_and_org_proxy() -> None:
     m = make_metrics()
-    m.for_org("prod").source_last_healthy_ts.labels(
-        source="pubsub", topic="/event/LoginEventStream"
+    m.for_org("prod").collector_last_success.labels(
+        collector="pubsub", topic="/event/LoginEventStream"
     ).set(1_700_000_000.0)
     val = m.registry.get_sample_value(
-        "sf2loki_source_last_healthy_timestamp_seconds",
-        {"source": "pubsub", "topic": "/event/LoginEventStream", "org": "prod"},
+        "io.m7kni.exporter.collector.last_success.timestamp",
+        {
+            "io.m7kni.exporter.collector.name": "pubsub",
+            "topic": "/event/LoginEventStream",
+            "org": "prod",
+        },
     )
     assert val == 1_700_000_000.0

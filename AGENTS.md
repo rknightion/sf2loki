@@ -79,6 +79,11 @@ and `tests/test_config_artifacts_drift.py` both fail on drift. `just proto` rege
 alone when only `proto/` changed. `ruff` and `mypy` deliberately skip `**/_generated/**`, so lint
 and type errors there are invisible.
 
+Metric names, units, descriptions and attributes are defined in `telemetry/registry`, which imports the
+shared exporter names from `rknightion/.github`. `just semconv` regenerates
+`src/sf2loki/obs/_generated/semconv.py` with a digest-pinned Weaver image, and `just semconv-check`
+(part of `just ci` and of CI) fails on drift. Both need Docker.
+
 ## Grafana dashboards and rules - hand-authored, NOT generated
 
 - `deploy/grafana/dashboards/*.json` are dashboard-schema-v2 (`dashboard.grafana.app/v2`).

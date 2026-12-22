@@ -747,7 +747,7 @@ async def test_soql_error_increments_poll_error_counter(
     assert (
         metrics.registry.get_sample_value(
             "sf2loki_soql_poll_errors_total",
-            {"source": "eventlog_objects", "object": "LoginEvent"},
+            {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
         )
         == 1.0
     )
@@ -777,7 +777,7 @@ async def test_throttled_cycle_increments_poll_error_counter(
     assert (
         metrics.registry.get_sample_value(
             "sf2loki_soql_poll_errors_total",
-            {"source": "eventlog_objects", "object": "LoginEvent"},
+            {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
         )
         == 1.0
     )
@@ -821,7 +821,8 @@ async def test_null_timestamp_uses_previous_watermark_and_counts_fallback(
     assert entries[0].timestamp == wm_dt
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_timestamp_fallbacks_total", {"source": "eventlog_objects"}
+            "sf2loki_timestamp_fallbacks_total",
+            {"io.m7kni.exporter.collector.name": "eventlog_objects"},
         )
         == 1.0
     )
@@ -855,7 +856,8 @@ async def test_parseable_timestamps_never_count_fallback(
     assert len(entries) == 1
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_timestamp_fallbacks_total", {"source": "eventlog_objects"}
+            "sf2loki_timestamp_fallbacks_total",
+            {"io.m7kni.exporter.collector.name": "eventlog_objects"},
         )
         is None
     )
@@ -915,7 +917,7 @@ async def test_sampled_out_record_enters_id_window(tmp_path: pytest.TempPathFact
     assert kept_id in window
     sampled = metrics.registry.get_sample_value(
         "sf2loki_entries_sampled_out_total",
-        {"source": "eventlog_objects", "event_type": "LoginEvent"},
+        {"io.m7kni.exporter.collector.name": "eventlog_objects", "event_type": "LoginEvent"},
     )
     assert sampled == 1.0
 
@@ -1179,7 +1181,7 @@ async def test_big_object_transient_desc_error_is_isolated_and_retried(tmp_path:
     cfg = make_big_object_cfg()
     cfg.objects.extend(make_elo_cfg(name="LoginHistory").objects)
     metrics = Metrics()
-    labels = {"source": "eventlog_objects", "object": "LoginEvent"}
+    labels = {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"}
     stop = asyncio.Event()
     async with httpx.AsyncClient() as client:
         soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client, metrics=metrics)
@@ -1476,7 +1478,7 @@ async def test_asc_settle_window_captures_late_rows_across_pages(
             assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
             assert metrics.registry.get_sample_value(
                 "sf2loki_watermark_stalls_total",
-                {"source": "eventlog_objects", "object": "LoginEvent"},
+                {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
             ) in (None, 0.0)
         else:
             assert [json.loads(e.line) for e in first] == rows[-1:]
@@ -1732,7 +1734,8 @@ async def test_big_object_bounded_ranges_omit_observed_key(tmp_path: Path) -> No
     assert await store.load(key) == floor
     assert (
         metrics.registry.get_sample_value(
-            "sf2loki_soql_poll_errors_total", {"source": "eventlog_objects", "object": "LoginEvent"}
+            "sf2loki_soql_poll_errors_total",
+            {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
         )
         == 1
     )
@@ -1861,7 +1864,7 @@ async def test_asc_repeated_stall_at_same_boundary_escalates_to_error_and_counts
         assert entries1 == []
         assert metrics.registry.get_sample_value(
             "sf2loki_watermark_stalls_total",
-            {"source": "eventlog_objects", "object": "LoginEvent"},
+            {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
         ) in (None, 0.0)
 
         caplog.clear()
@@ -1873,7 +1876,7 @@ async def test_asc_repeated_stall_at_same_boundary_escalates_to_error_and_counts
     assert (
         metrics.registry.get_sample_value(
             "sf2loki_watermark_stalls_total",
-            {"source": "eventlog_objects", "object": "LoginEvent"},
+            {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
         )
         == 1.0
     )
