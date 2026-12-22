@@ -128,7 +128,7 @@ def test_leader_anomaly_groups_by_deployment_without_instance() -> None:
         (
             "sf2loki-soql-poll-errors",
             "sf2loki_soql_poll_errors_total",
-            {"org", "source", "object", "instance"},
+            {"org", "io_m7kni_exporter_collector_name", "object", "instance"},
         ),
         (
             "sf2loki-limits-poll-errors",
@@ -138,7 +138,7 @@ def test_leader_anomaly_groups_by_deployment_without_instance() -> None:
         (
             "sf2loki-watermark-stalls",
             "sf2loki_watermark_stalls_total",
-            {"org", "source", "object", "instance"},
+            {"org", "io_m7kni_exporter_collector_name", "object", "instance"},
         ),
     ],
 )
@@ -162,7 +162,13 @@ def test_ingest_lag_alerts_preserve_org_and_deployment(rule_name: str) -> None:
     rule = yaml.safe_load((_ALERTS / f"{rule_name}.yaml").read_text())["spec"]
     expr = rule["expressions"]["A"]["model"]["expr"]
     grouped = _group_labels(expr, "sum")
-    assert {"le", "source", "org", "deployment_environment_name", "k8s_cluster_name"} <= grouped
+    assert {
+        "le",
+        "io_m7kni_exporter_collector_name",
+        "org",
+        "deployment_environment_name",
+        "k8s_cluster_name",
+    } <= grouped
 
 
 def test_connector_health_dashboard_includes_poller_and_stall_panels() -> None:
@@ -191,12 +197,12 @@ def _duration_seconds(value: str) -> int:
     [
         (
             "sf2loki-pubsub-topic-stale",
-            "sf2loki_source_last_healthy_timestamp_seconds",
+            "io_m7kni_exporter_collector_last_success_timestamp_seconds",
             "max",
             {
                 "job",
                 "org",
-                "source",
+                "io_m7kni_exporter_collector_name",
                 "topic",
                 "deployment_environment_name",
                 "deployment_environment",
@@ -289,7 +295,7 @@ def test_connector_health_dashboard_includes_pubsub_health_panels() -> None:
     joined = "\n".join(exprs)
     for metric in (
         "sf2loki_pubsub_stream_up",
-        "sf2loki_source_last_healthy_timestamp_seconds",
+        "io_m7kni_exporter_collector_last_success_timestamp_seconds",
         "sf2loki_pubsub_stream_errors_total",
         "sf2loki_pubsub_reconnects_total",
         "sf2loki_pubsub_stream_stalls_total",
