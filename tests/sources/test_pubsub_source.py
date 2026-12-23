@@ -484,7 +484,8 @@ async def test_replay_fallback_when_custom_preset_no_stored_id() -> None:
     state = FakeCheckpointStore()  # empty - no stored id
     stop = asyncio.Event()
     client = FakePubSubClient({TOPIC: [make_event()]}, stop_after_first=stop)
-    src = make_source(cfg=cfg, client=client)
+    metrics = Metrics()
+    src = make_source(cfg=cfg, client=client, metrics=metrics)
 
     await collect_n(src, state, stop, n=1)
 
@@ -492,6 +493,12 @@ async def test_replay_fallback_when_custom_preset_no_stored_id() -> None:
     call = client.calls[0]
     assert call["replay_preset"] == preset_for("LATEST")
     assert call["replay_id"] == b""
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_checkpoint_load_errors_total", {"io.m7kni.exporter.collector.name": "pubsub"}
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -2049,29 +2056,42 @@ async def test_transient_checkpoint_load_error_retries_without_wedging() -> None
 
 
 @pytest.mark.asyncio
-async def test_corrupt_stored_replay_id_falls_back_with_metric_and_error_log() -> None:
-    """A corrupt (non-base64) stored checkpoint value is NOT retried forever —
-    it falls back to the configured replay_preset immediately, with an ERROR
-    log and the checkpoint_load_errors metric (#45)."""
+@pytest.mark.parametrize(
+    ("stored", "configured_preset", "expected_preset"),
+    [
+        pytest.param("not-valid-base64!!!", "LATEST", "LATEST", id="invalid-padding"),
+        pytest.param("!!!!", "LATEST", "LATEST", id="all-invalid-characters"),
+        pytest.param("CQ!k=", "EARLIEST", "EARLIEST", id="embedded-invalid-character"),
+        pytest.param("", "CUSTOM", "LATEST", id="empty-position"),
+    ],
+)
+async def test_corrupt_stored_replay_id_falls_back_with_metric_and_error_log(
+    stored: str, configured_preset: str, expected_preset: str
+) -> None:
+    """An invalid or empty stored replay position falls back immediately,
+    with an ERROR log and the checkpoint_load_errors metric (#45)."""
     stop = asyncio.Event()
-    state = FakeCheckpointStore({f"pubsub:{TOPIC}": "not-valid-base64!!!"})
+    state = FakeCheckpointStore({f"pubsub:{TOPIC}": stored})
     client = FakePubSubClient({TOPIC: [make_event()]}, stop_after_first=stop)
     metrics = Metrics()
-    src = make_source(cfg=make_cfg(topics=[TOPIC]), client=client, metrics=metrics)
+    src = make_source(
+        cfg=make_cfg(topics=[TOPIC], replay_preset=configured_preset),
+        client=client,
+        metrics=metrics,
+    )
 
     with structlog.testing.capture_logs() as captured:
         entries = await collect_n(src, state, stop, n=1)
 
     assert len(entries) == 1
+    assert client.calls[0]["replay_preset"] == preset_for(expected_preset)
+    assert client.calls[0]["replay_id"] == b""
     val = metrics.registry.get_sample_value(
         "sf2loki_checkpoint_load_errors_total", {"io.m7kni.exporter.collector.name": "pubsub"}
     )
     assert val == 1.0
     errors = [e for e in captured if e["log_level"] == "error" and "corrupt" in e["event"]]
     assert errors, "corrupt checkpoint value was not logged at ERROR"
-    # Falls back to configured preset (LATEST, make_cfg's default) — not CUSTOM.
-    assert client.calls[0]["replay_preset"] == preset_for("LATEST")
-    assert client.calls[0]["replay_id"] == b""
 
 
 @pytest.mark.asyncio
