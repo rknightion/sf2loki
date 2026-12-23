@@ -11,10 +11,11 @@ import httpx
 
 from sf2loki.auth.jwt_auth import TokenProvider
 from sf2loki.config import SalesforceConfig
+from sf2loki.salesforce._rest import get_with_token_refresh
 
 
 class LimitsError(Exception):
-    """Raised when the limits endpoint returns a non-2xx (non-401) or misshapen response."""
+    """Raised on a final non-2xx response or a JSON response that is not an object."""
 
 
 class LimitsClient:
@@ -38,14 +39,7 @@ class LimitsClient:
         """
         tok = await self._tokens.token()
         url = f"{tok.instance_url}/services/data/v{self._cfg.api_version}/limits"
-        headers = {"Authorization": f"Bearer {tok.value}"}
-        response = await self._client.get(url, headers=headers)
-
-        if response.status_code == 401:
-            self._tokens.invalidate(tok)
-            tok = await self._tokens.token()
-            headers = {"Authorization": f"Bearer {tok.value}"}
-            response = await self._client.get(url, headers=headers)
+        response, _ = await get_with_token_refresh(self._client, self._tokens, tok, url)
 
         if not response.is_success:
             raise LimitsError(f"limits query failed: HTTP {response.status_code} — {response.text}")

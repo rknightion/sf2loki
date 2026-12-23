@@ -15,6 +15,7 @@ import httpx
 from sf2loki.auth.jwt_auth import TokenProvider
 from sf2loki.config import SalesforceConfig
 from sf2loki.obs.metrics import Metrics
+from sf2loki.salesforce._rest import get_with_token_refresh
 
 # Salesforce REST errorCode signalling the org's rolling 24h API request limit
 # was exhausted (HTTP 403). There is no Retry-After header on SF responses.
@@ -134,8 +135,8 @@ class SoqlClient:
         """Execute *soql* and yield each record, following pagination.
 
         Yields records as-is (Salesforce ``attributes`` key included if present).
-        Raises :class:`SoqlError` (or :class:`SoqlThrottledError`) on failures
-        other than 401 (which triggers a single retry with a fresh token).
+        Retries each page once on 401 with a fresh token. A failed query raises
+        :class:`SoqlError` (or :class:`SoqlThrottledError`).
         """
         tok = await self._tokens.token()
         base_url = tok.instance_url
@@ -144,16 +145,10 @@ class SoqlClient:
         params: dict[str, str] | None = {"q": soql}
 
         while url is not None:
-            headers = {"Authorization": f"Bearer {tok.value}"}
             try:
-                response = await self._client.get(url, params=params, headers=headers)
-
-                if response.status_code == 401:
-                    # Retry once without discarding another caller's replacement token.
-                    self._tokens.invalidate(tok)
-                    tok = await self._tokens.token()
-                    headers = {"Authorization": f"Bearer {tok.value}"}
-                    response = await self._client.get(url, params=params, headers=headers)
+                response, tok = await get_with_token_refresh(
+                    self._client, self._tokens, tok, url, params=params
+                )
             except httpx.HTTPError as exc:
                 # Normalize transport errors (connect/read/timeout/...) into the
                 # SoqlError family so callers have ONE exception type to handle.
