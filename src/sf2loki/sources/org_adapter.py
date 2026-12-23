@@ -6,7 +6,7 @@ category. :class:`OrgSource` wraps each inner source to:
 1. merge the ``org`` stream label (plus the org's own ``sf_org_id`` and
    ``environment``) into every real entry — ``sf_org_id``/``environment`` move
    from deployment-wide static labels to per-entry here, since they differ per
-   org (see :func:`sf2loki.app.build_static_labels`, single-org path, unchanged);
+   org (see :func:`sf2loki.sinks.loki.labels.build_static_labels`, single-org path, unchanged);
 2. rewrite each entry's checkpoint key to the ``org=<name>:`` prefix so the
    shared state store namespaces cleanly; and
 3. hand the inner source an :class:`~sf2loki.state.org_view.OrgCheckpointView`

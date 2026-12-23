@@ -15,10 +15,10 @@ import csv
 import email.utils
 import io
 import tempfile
-from collections.abc import AsyncIterator, Buffer
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, SupportsFloat, SupportsIndex, cast
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -30,6 +30,7 @@ from sf2loki.salesforce.soql_client import (
     SoqlClient,
     SoqlError,
     SoqlThrottledError,
+    as_int,
     is_salesforce_id,
     to_soql_datetime_literal,
 )
@@ -57,22 +58,6 @@ _REQUEST_LIMIT_ERROR_CODE = "REQUEST_LIMIT_EXCEEDED"
 # csv.field_size_limit is process-global, so this is set once at import time.
 _CSV_FIELD_SIZE_LIMIT = 4 * 262_144
 csv.field_size_limit(_CSV_FIELD_SIZE_LIMIT)
-
-
-def _as_int(value: object) -> int:
-    """Coerce a Salesforce numeric field to int, tolerating floats / float-strings.
-
-    Salesforce serialises ``Sequence``/``LogFileLength`` as JSON numbers that decode
-    to floats (e.g. ``12899.0``), so a naive ``int(str(v))`` raises on the ``.0``.
-    Missing/unparseable values map to 0.
-    """
-    if value is None:
-        return 0
-    try:
-        # Attempt the conversion without changing which types float() accepts at runtime.
-        return int(float(cast("str | Buffer | SupportsFloat | SupportsIndex", value)))
-    except TypeError, ValueError:
-        return 0
 
 
 class EventLogFileError(Exception):
@@ -202,8 +187,8 @@ class EventLogFileClient:
                         # Salesforce returns Sequence/LogFileLength as JSON numbers that
                         # decode to floats (e.g. 12899.0); go via float() so int() doesn't
                         # choke on the ".0" (int("12899.0") raises).
-                        sequence=_as_int(record.get("Sequence")),
-                        length=_as_int(record.get("LogFileLength")),
+                        sequence=as_int(record.get("Sequence")),
+                        length=as_int(record.get("LogFileLength")),
                     )
                 )
         except SoqlError as exc:

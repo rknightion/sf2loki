@@ -58,6 +58,41 @@ def guard_static_labels(
         )
 
 
+def build_static_labels(
+    *, environment: str, org_id: str, operator_labels: Mapping[str, str]
+) -> dict[str, str]:
+    """Deployment-wide stream labels applied to every emitted entry.
+
+    Always sets ``job`` + ``service_name`` (so these streams surface under the
+    sf2loki exporter in Grafana rather than as ``unknown_service``) and derives
+    ``environment`` from the Salesforce ``environment`` toggle. Operator-supplied
+    ``sink.loki.labels`` are merged last, so they win over these defaults (e.g. to
+    point ``service_name`` at the monitored system or override ``environment``).
+    All keys must be in :data:`ALLOWED_LABELS`; the per-entry identity keys in
+    :data:`RESERVED_STATIC_LABELS` (``source``, ``event_type``) are rejected at
+    startup by the sink's label guard.
+    """
+    return {
+        "job": "sf2loki",
+        "service_name": "sf2loki",
+        "environment": environment,
+        "sf_org_id": org_id,
+        **operator_labels,
+    }
+
+
+def deployment_static_labels(operator_labels: Mapping[str, str]) -> dict[str, str]:
+    """Deployment-wide labels for MULTI-org mode (``sf_org_id``/``environment`` are per-org).
+
+    In multi-org mode each org's :class:`~sf2loki.sources.org_adapter.OrgSource`
+    injects ``org`` + ``sf_org_id`` + ``environment`` per entry (they differ per
+    org), so the shared pipeline sets only ``job``/``service_name`` plus the
+    operator's ``sink.loki.labels``. (Single-org keeps :func:`build_static_labels`
+    unchanged.)
+    """
+    return {"job": "sf2loki", "service_name": "sf2loki", **operator_labels}
+
+
 def _escape_value(value: str) -> str:
     """Escape special characters in a Loki label value."""
     # Order matters: escape backslashes first, then quotes, then newlines.

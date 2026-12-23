@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from sf2loki.app import App, build_static_labels, deployment_static_labels
+from sf2loki.app import App
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
@@ -64,6 +64,7 @@ from sf2loki.coordinate._object_lease import _AccessDenied, _Adapter, _Conflict
 from sf2loki.coordinate.gcs_lease import _gcs_client, _GcsAdapter
 from sf2loki.coordinate.s3_lease import _s3_client, _S3Adapter
 from sf2loki.deadletter import ReplayScope, check_spool
+from sf2loki.http_timeout import HTTP_TIMEOUT
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import redact_url_userinfo, url_userinfo_warnings
 from sf2loki.obs.metrics import Metrics
@@ -75,6 +76,7 @@ from sf2loki.salesforce.pubsub_client import PubSubClient
 from sf2loki.salesforce.soql_client import SoqlClient, SoqlError, escape_soql_string
 from sf2loki.sinks.archive import build_archive
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
+from sf2loki.sinks.loki.labels import build_static_labels, deployment_static_labels
 from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.eventlog_objects_source import select_clause
 from sf2loki.sources.pubsub_source import TOPIC_WILDCARD, filter_topics
@@ -87,13 +89,6 @@ from sf2loki.transforms import unsalted_hash_warnings
 
 if TYPE_CHECKING:
     from sf2loki.sinks.archive.s3_archive import ClientFactory
-
-# Explicit HTTP timeouts for the shared clients this command owns — mirrors
-# App.build's _HTTP_TIMEOUT (httpx's 5s-everywhere default churns on slow
-# Salesforce responses / large-ish Loki test pushes). Kept as an independent
-# constant rather than importing app.py's private one so this file has no
-# coupling to App's internals beyond the App.build() call itself.
-_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
 
 _STATE_OBJECT_PROBE_KEY = "doctor"
 
@@ -513,7 +508,7 @@ async def _check_loki(
     cfg: LokiConfig, labels: dict[str, str], *, include_metadata: bool, org: str | None = None
 ) -> CheckResult:
     """Push a synthetic line using the resolved Loki destination and credentials."""
-    loki_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+    loki_http = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
     try:
         sink = LokiSink(cfg, loki_http, metrics=Metrics(), org=org)
         now = datetime.now(UTC)
@@ -627,7 +622,7 @@ async def _check_telemetry(cfg: Config) -> CheckResult:
     show_raw_detail = endpoint == telemetry.endpoint
     headers = telemetry_headers(telemetry, cfg.sink.loki)
     headers.setdefault("Content-Type", "application/x-protobuf")
-    otlp_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+    otlp_http = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
     try:
         try:
             resp = await otlp_http.post(telemetry.endpoint, content=b"", headers=headers)
@@ -675,7 +670,7 @@ async def _check_traces(cfg: Config) -> CheckResult:
     }
     headers["content-type"] = "application/x-protobuf"
     try:
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
             response = await client.post(endpoint, content=b"", headers=headers)
     except httpx.HTTPError, httpx.InvalidURL:
         return CheckResult("traces", "FAIL", "OTLP traces endpoint unreachable")
@@ -1456,7 +1451,7 @@ async def _check_org(cfg: Config, org: OrgConfig) -> _OrgChecks:
     view = as_single_org_view(cfg, org)
     sf = org.salesforce
     metrics = Metrics()
-    async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as sf_http:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as sf_http:
         tokens = TokenProvider(sf, sf_http, metrics=metrics)
         tok, org_id, auth_result = await _check_auth(sf, tokens)
         salesforce = [auth_result]

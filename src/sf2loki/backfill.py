@@ -46,8 +46,6 @@ from typing import Any, cast
 
 import httpx
 
-# Reuse the daemon's label policy rather than duplicating it. app does not import backfill.
-from sf2loki.app import build_static_labels, deployment_static_labels
 from sf2loki.auth.jwt_auth import AuthError, TokenProvider
 from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
@@ -58,6 +56,7 @@ from sf2loki.config import (
     StateConfig,
 )
 from sf2loki.deadletter import build_writer
+from sf2loki.http_timeout import HTTP_TIMEOUT
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
 from sf2loki.obs.metrics import Metrics, record_entries_dropped
@@ -73,6 +72,7 @@ from sf2loki.shaping import (
     route_fields,
 )
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
+from sf2loki.sinks.loki.labels import build_static_labels, deployment_static_labels
 from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
 from sf2loki.sources.eventlogfile_source import _parse_checkpoint
 from sf2loki.state import build_store
@@ -85,10 +85,6 @@ _LOG_PREFIX = "sf2loki backfill"
 
 # Same bad-config exit code as the CLI's other entry points.
 _CONFIG_ERROR_EXIT_CODE = 2
-
-# Same shared-client timeout as the daemon (app.py._HTTP_TIMEOUT) — large ELF
-# blobs and slow Loki pushes churn as transport errors under httpx's 5s default.
-_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
 
 # Our own retry loop on top of LokiSink's internal (tenacity) retries — this is
 # a foreground CLI, not a daemon, so a persistently-failing sink aborts the
@@ -943,7 +939,7 @@ async def run_backfill(
                 return _CONFIG_ERROR_EXIT_CODE
 
         _warn_retention(since, ingest_timestamps)
-        sf_http = await stack.enter_async_context(httpx.AsyncClient(timeout=_HTTP_TIMEOUT))
+        sf_http = await stack.enter_async_context(httpx.AsyncClient(timeout=HTTP_TIMEOUT))
         metrics = Metrics()
         tokens = TokenProvider(cfg.salesforce, sf_http, metrics=metrics)
         client = EventLogFileClient(cfg.salesforce, tokens, sf_http, metrics=metrics)
@@ -971,7 +967,7 @@ async def run_backfill(
 
         sink = LokiSink(
             cfg.sink.loki if loki_route is None else loki_route,
-            httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
+            httpx.AsyncClient(timeout=HTTP_TIMEOUT),
             metrics=metrics,
             org=org_name if loki_route is not None else None,
             dead_letter=build_writer(cfg.sink.loki.dead_letter),

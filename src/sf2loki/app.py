@@ -44,6 +44,7 @@ from sf2loki.coordinate.base import Coordinator, NoopCoordinator, StateFenceErro
 from sf2loki.coordinate.file_lease import FileLeaseCoordinator
 from sf2loki.deadletter import DeadLetterWriter, ReplayScope, build_writer
 from sf2loki.egress import EgressGovernor
+from sf2loki.http_timeout import HTTP_TIMEOUT
 from sf2loki.model import Batch, LogEntry
 from sf2loki.obs.health import Health, StatusCheckpoint, StatusLane, StatusLanes, StatusSnapshot
 from sf2loki.obs.logging import (
@@ -58,6 +59,7 @@ from sf2loki.sinks.archive import build_archive
 from sf2loki.sinks.archive.s3_archive import ArchiveWriteError
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.fanout import FanOutSink, route_key
+from sf2loki.sinks.loki.labels import build_static_labels, deployment_static_labels
 from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
 from sf2loki.sinks.outcome import collect_dropped, require_collection
 from sf2loki.sources._lifecycle import closing_events
@@ -140,39 +142,10 @@ class _LaneState:
     abandoned_keys: set[str] = field(default_factory=set)
 
 
-def build_static_labels(
-    *, environment: str, org_id: str, operator_labels: Mapping[str, str]
-) -> dict[str, str]:
-    """Deployment-wide stream labels applied to every emitted entry.
-
-    Always sets ``job`` + ``service_name`` (so these streams surface under the
-    sf2loki exporter in Grafana rather than as ``unknown_service``) and derives
-    ``environment`` from the Salesforce ``environment`` toggle. Operator-supplied
-    ``sink.loki.labels`` are merged last, so they win over these defaults (e.g. to
-    point ``service_name`` at the monitored system or override ``environment``).
-    All keys must be in :data:`~sf2loki.sinks.loki.labels.ALLOWED_LABELS`; the
-    per-entry identity keys in
-    :data:`~sf2loki.sinks.loki.labels.RESERVED_STATIC_LABELS` (``source``,
-    ``event_type``) are rejected at startup by the sink's label guard.
-    """
-    return {
-        "job": "sf2loki",
-        "service_name": "sf2loki",
-        "environment": environment,
-        "sf_org_id": org_id,
-        **operator_labels,
-    }
-
-
 # Fixed budget for closing resources (http/grpc clients) during shutdown — kept
 # short and separate from shutdown_grace (which bounds the pipeline drain) so
 # the two don't stack past the container runtime's stop timeout.
 _CLOSE_TIMEOUT: float = 5.0
-
-# Explicit timeouts for the shared HTTP clients: httpx defaults to 5s for
-# everything, which makes large Loki pushes / slow Salesforce responses churn
-# as transport errors.
-_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
 
 
 class Pipeline:
@@ -871,18 +844,6 @@ def _composite_degraded_check(
     return check
 
 
-def deployment_static_labels(operator_labels: Mapping[str, str]) -> dict[str, str]:
-    """Deployment-wide labels for MULTI-org mode (``sf_org_id``/``environment`` are per-org).
-
-    In multi-org mode each org's :class:`~sf2loki.sources.org_adapter.OrgSource`
-    injects ``org`` + ``sf_org_id`` + ``environment`` per entry (they differ per
-    org), so the shared pipeline sets only ``job``/``service_name`` plus the
-    operator's ``sink.loki.labels``. (Single-org keeps :func:`build_static_labels`
-    unchanged.)
-    """
-    return {"job": "sf2loki", "service_name": "sf2loki", **operator_labels}
-
-
 @dataclass(frozen=True, slots=True)
 class _OrgAuth:
     """Per-org auth handle used by the startup probe and the degraded-org check."""
@@ -1312,13 +1273,13 @@ class App:
             route = cfg.sink.loki if alias is None else routes[alias]
             return ReplayScope.from_loki(route)
 
-        sf_http = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+        sf_http = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
         sink: Sink
         if routes:
             sink = FanOutSink(
                 cfg.sink.loki,
                 routes,
-                client_factory=lambda _url: httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
+                client_factory=lambda _url: httpx.AsyncClient(timeout=HTTP_TIMEOUT),
                 metrics=metrics,
                 tracing=tracing,
                 dead_letter=dead_letter,
@@ -1326,7 +1287,7 @@ class App:
         else:
             sink = LokiSink(
                 cfg.sink.loki,
-                httpx.AsyncClient(timeout=_HTTP_TIMEOUT),
+                httpx.AsyncClient(timeout=HTTP_TIMEOUT),
                 metrics=metrics,
                 tracing=tracing,
                 dead_letter=dead_letter,

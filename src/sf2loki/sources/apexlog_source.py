@@ -54,6 +54,7 @@ from sf2loki.salesforce.apexlog_client import (
 )
 from sf2loki.salesforce.soql_client import is_salesforce_id
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
+from sf2loki.sources._watermark import watermark_datetime
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
 
@@ -63,21 +64,6 @@ _ERROR_LOG_THRESHOLD = 3
 _CHECKPOINT_KEY = "apexlog"
 
 _log = logging.getLogger(__name__)
-
-
-def _watermark_datetime(value: str) -> datetime | None:
-    if not value:
-        return None
-    try:
-        # Do not widen parsing to accept Z as a date/time separator.
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
-    except ValueError:
-        return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-
-
-def _is_valid_watermark(value: str) -> bool:
-    return _watermark_datetime(value) is not None
 
 
 def _parse_checkpoint(raw: str) -> tuple[str, list[str]]:
@@ -170,7 +156,7 @@ class ApexLogSource:
         window = window[-_MAX_CARRIED_IDS:]
 
         lookback_start = None
-        if _is_valid_watermark(watermark):
+        if watermark_datetime(watermark) is not None:
             self._deferred_lookback = None
         else:
             if raw is not None:
@@ -236,8 +222,8 @@ class ApexLogSource:
                         # The inclusive replay can start with a whole page of
                         # already committed rows. Page over them without emitting.
                         tail = page[-1]
-                        tail_ts = _watermark_datetime(tail.start_time)
-                        query_dt = _watermark_datetime(query_ts)
+                        tail_ts = watermark_datetime(tail.start_time)
+                        query_dt = watermark_datetime(query_ts)
                         if (
                             is_salesforce_id(tail.id)
                             and tail_ts is not None
@@ -282,7 +268,7 @@ class ApexLogSource:
             for m in new_logs:
                 if stop.is_set():
                     return
-                start_time = _watermark_datetime(m.start_time)
+                start_time = watermark_datetime(m.start_time)
                 if start_time is not None:
                     watermark = m.start_time
                 # Mutate in place (append + trim) rather than rebuilding the
@@ -393,7 +379,7 @@ class ApexLogSource:
             line = json.dumps(payload, sort_keys=True, default=str)
 
         ts, used_fallback = extract_timestamp_checked(
-            payload, field_names=("StartTime",), fallback=_watermark_datetime(watermark)
+            payload, field_names=("StartTime",), fallback=watermark_datetime(watermark)
         )
         if used_fallback:
             self._metrics.timestamp_fallbacks.labels(collector="apexlog").inc()

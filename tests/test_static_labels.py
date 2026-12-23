@@ -1,8 +1,8 @@
-"""Tests for the deployment-wide static label set (sf2loki.app.build_static_labels)."""
+"""Tests for the deployment-wide static label set (``build_static_labels``)."""
 
 from __future__ import annotations
 
-from sf2loki.app import build_static_labels
+from sf2loki.sinks.loki.labels import build_static_labels
 
 
 def test_always_sets_job_service_name_environment_and_org() -> None:
