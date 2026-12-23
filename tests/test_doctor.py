@@ -346,7 +346,14 @@ async def test_permissions_403_fails(
     _mock_limits_ok()
     _mock_loki_ok()
     respx.get(DESCRIBE_URL).mock(return_value=httpx.Response(403, text="INSUFFICIENT_ACCESS"))
-    cfg = base_config()
+    _mock_soql_default()  # Entitlement discovery also runs with EventLogFile enabled.
+    cfg = base_config(
+        sources={
+            "pubsub": {"enabled": False},
+            "eventlog_objects": {"enabled": False},
+            "eventlogfile": {"enabled": True, "event_types": [{"name": "Login"}]},
+        }
+    )
 
     rc = await run_doctor(_write_yaml(cfg))
     out = capsys.readouterr().out
@@ -357,16 +364,31 @@ async def test_permissions_403_fails(
     assert "View Event Log Files" in line
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("soql_status", "expected_exit", "expected_status"),
+    [(200, 0, "PASS"), (403, 1, "FAIL")],
+    ids=["allowed", "denied"],
+)
 @respx.mock
-async def test_permissions_probes_configured_eventlog_object(
-    base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
+def test_permissions_probes_configured_eventlog_object(
+    base_config: Callable[..., Config],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    soql_status: int,
+    expected_exit: int,
+    expected_status: str,
 ) -> None:
     _mock_token_ok()
-    _mock_describe_ok()
     _mock_limits_ok()
     _mock_loki_ok()
-    _mock_soql_default()
+    describe = respx.get(DESCRIBE_URL).respond(403, text="INSUFFICIENT_ACCESS")
+    query = respx.get(QUERY_URL).mock(
+        return_value=(
+            httpx.Response(200, json={"records": [], "done": True})
+            if soql_status == 200
+            else httpx.Response(403, json=[{"errorCode": "INSUFFICIENT_ACCESS"}])
+        )
+    )
     cfg = base_config(
         sources={
             "pubsub": {"enabled": False},
@@ -375,13 +397,18 @@ async def test_permissions_probes_configured_eventlog_object(
         }
     )
 
-    rc = await run_doctor(_write_yaml(cfg))
-    out = capsys.readouterr().out
-    line = next(ln for ln in out.splitlines() if ln.startswith("permissions"))
+    path = tmp_path / "config.yaml"
+    path.write_text(cfg.model_dump_json())
+    rc = main(["--config", str(path), "doctor", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    (permissions,) = [row for row in payload["checks"] if row["name"] == "permissions"]
 
-    assert rc == 0
-    assert "PASS" in line
-    assert "LoginEvent" in line
+    assert not describe.called, "EventLogFile describe ran while disabled"
+    (call,) = query.calls
+    assert call.request.url.params["q"] == "SELECT Id FROM LoginEvent LIMIT 1"
+    assert rc == payload["exit_code"] == expected_exit
+    assert permissions["status"] == expected_status
+    assert "LoginEvent" in permissions["detail"]
 
 
 @pytest.mark.asyncio
