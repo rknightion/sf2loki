@@ -1,6 +1,8 @@
 ---
 title: Installation
 description: Install sf2loki with its container image, Docker Compose or a uv source checkout, and understand how configuration is loaded.
+kind: guide
+reader: operator
 ---
 
 # Installation
@@ -103,7 +105,7 @@ uv run --locked python -m sf2loki --config config.example.yaml --check
 ```
 
 `just setup` is a thin wrapper over `uv sync --locked`; use `uv sync --locked` directly if you don't
-have `just` installed. See [Development](development/contributing.md) for the full contribution
+have `just` installed. See [Development](https://github.com/rknightion/sf2loki/blob/main/development/contributing.md) for the full contribution
 workflow.
 
 ## Configuration loading

@@ -1,3 +1,8 @@
+---
+kind: guide
+reader: operator
+---
+
 # State & Checkpoints
 
 sf2loki resumes rather than replays from the beginning: per-topic `replay_id` and

@@ -28,7 +28,7 @@ bump or tag step.
 
    An ordinary push to `main` that does not trigger a release publishes a rolling `:main` edge
    image and a `0.0.0-main.<ts>.<sha>` Helm chart snapshot instead (see
-   [Installation](../installation.md#docker-docker-compose)); `merge_group` runs build-only
+   [Installation](../docs/installation.md#docker-docker-compose)); `merge_group` runs build-only
    validation. Nothing is published to PyPI.
 
 5. **Release candidates are automatic.** Every push to `main` that passes `ci-success` also cuts a
@@ -86,5 +86,5 @@ rebuild and deploy `https://m7kni.io/sf2loki/`. A daily 06:00 UTC hub rebuild ac
 - Configuration lives in `release-please-config.json`; the manifest tracking the current released
   version is `.release-please-manifest.json`. Avoid hand-editing either — let the release-please
   flow keep tags, the manifest, and the changelog consistent.
-- See [Security](../security.md) for how release artifacts (container image) relate
+- See [Security](../docs/security.md) for how release artifacts (container image) relate
   to the project's supported-versions policy.

@@ -1,3 +1,8 @@
+---
+kind: guide
+reader: operator
+---
+
 # Stage traces
 
 Enable traces when metrics show slow or failing ingestion but do not show which stage is waiting.

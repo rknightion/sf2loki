@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # Presets
 
 [`examples/presets/`](https://github.com/rknightion/sf2loki/tree/main/examples/presets)
@@ -134,5 +139,5 @@ filtered Custom Event Channel alternative over `sources.pubsub`.
 **How to use:** assign Nebula Logger's `LoggerLogViewer` permission set to the integration user
 (so field-level security covers custom fields), merge the fragment, and prefix object/field names
 with `Nebula__` if you run the managed package instead of the Core unlocked package. See
-[Nebula Logger](../sources/eventlog-objects.md#nebula-logger) for the SOQL vs filtered channel
+[Nebula Logger](../sources/nebula-logger.md) for the SOQL vs filtered channel
 trade-offs.

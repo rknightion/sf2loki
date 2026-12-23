@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # Pub/Sub streaming
 
 `sources.pubsub` subscribes to the Salesforce Pub/Sub API — a gRPC bidirectional stream carrying

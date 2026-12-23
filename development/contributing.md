@@ -54,12 +54,12 @@ For fresh cloud dev machines, `scripts/cloud-environment-setup.sh` installs the 
 - **No DCO / CLA.** No sign-off dance - by contributing you agree your work is licensed under the
   project licence (Apache-2.0).
 - **Label discipline is a feature.** Anything that adds Loki stream labels or otherwise touches
-  cardinality gets extra review scrutiny — see the [architecture docs](../architecture.md).
+  cardinality gets extra review scrutiny — see the [architecture docs](../docs/architecture.md).
 
 ## Reporting issues
 
 Use [GitHub issues](https://github.com/rknightion/sf2loki/issues) for bugs and feature requests.
-For security problems, use the private process in [Security](../security.md) instead — never a
+For security problems, use the private process in [Security](../docs/security.md) instead — never a
 public issue.
 
 Work is tracked in the repository's GitHub issues. Contributors link a pull request with

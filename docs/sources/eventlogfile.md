@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # EventLogFile
 
 `sources.eventlogfile` ingests Salesforce's `EventLogFile` CSV exports — the workhorse source:

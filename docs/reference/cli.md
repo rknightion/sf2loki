@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # CLI Reference
 
 The `sf2loki` executable has one top-level command that runs the daemon, plus subcommands for

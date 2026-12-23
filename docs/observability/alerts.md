@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # Alerts
 
 sf2loki ships a hand-authored **Grafana-managed** alert + recording rule

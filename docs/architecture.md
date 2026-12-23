@@ -1,6 +1,8 @@
 ---
 title: Architecture
 description: How sf2loki is put together — the frozen seams, the pipeline, lanes, multi-org, checkpoint stores, and HA.
+kind: explanation
+reader: operator
 ---
 
 # Architecture

@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # ApexLog
 
 `sources.apexlog` is an **opt-in, developer-focused** source that streams Apex debug logs

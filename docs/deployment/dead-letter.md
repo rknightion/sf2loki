@@ -1,3 +1,8 @@
+---
+kind: guide
+reader: operator
+---
+
 # Recover dropped Loki entries
 
 A permanent Loki rejection can advance a source checkpoint. Dead-letter capture keeps the rejected

@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # PII redaction & sampling
 
 Every source (`pubsub`, `eventlog_objects`, `eventlogfile`, `apexlog`) can redact or filter each decoded
