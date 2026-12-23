@@ -30,6 +30,13 @@ sources:
 4. **Emit.** One Loki entry per CSV row (`LogEntry`), timestamped from `timestamp_column`
    (default `TIMESTAMP_DERIVED`).
 
+Live ingestion and backfill use the same timestamp selection. If the configured column cannot be
+parsed, they try `TIMESTAMP`, then the file's `CreatedDate`. A `CreatedDate` without an offset is
+read as UTC. If that fallback is more than `1h` old, the timestamp is set to `5m` before the
+current time; if `CreatedDate` cannot be parsed, the current time is used. These time-based
+fallbacks can give replayed rows different timestamps, so Loki may not deduplicate them. Check
+the CSV timestamp fields and any transforms that change them if you need the original event time.
+
 Checkpointing is per file: `{last_created, ids}`. Non-last rows carry the pre-file
 checkpoint and only the file's final row carries the advanced checkpoint, so a crash
 mid-file re-processes that file from the start (relying on Loki's byte-identical dedup
