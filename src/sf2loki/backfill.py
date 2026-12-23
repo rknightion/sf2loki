@@ -38,11 +38,11 @@ import os
 import sys
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, cast
+from typing import cast
 
 import httpx
 
@@ -77,7 +77,7 @@ from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
 from sf2loki.sources.eventlogfile_source import _parse_checkpoint
 from sf2loki.state import build_store
 from sf2loki.state.base import CheckpointStore
-from sf2loki.transforms import compile_rules
+from sf2loki.transforms import TransformPipeline, compile_rules
 
 log = get_logger(__name__)
 
@@ -105,17 +105,6 @@ def parse_backfill_date(value: str) -> datetime:
     except ValueError:
         raise ValueError(f"invalid date {value!r} (expected YYYY-MM-DD)") from None
     return datetime(d.year, d.month, d.day, tzinfo=UTC)
-
-
-# A row filter takes a downloaded CSV row and returns the (possibly mutated)
-# row to ship, or None to skip it entirely. run_backfill wires this to the
-# same transforms engine the daemon's EventLogFile source uses.
-RowFilter = Callable[[dict[str, str]], dict[str, Any] | None]
-
-
-def _apply_row_filters(row: dict[str, str]) -> dict[str, Any] | None:
-    """Default row filter: identity (used when no transforms are configured)."""
-    return row
 
 
 def _parse_created(created_date: str) -> datetime | None:
@@ -202,6 +191,40 @@ class _TypeCursor:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _Run:
+    """What every step of one backfill run shares: the options, the clients and the counters."""
+
+    cfg: Config
+    client: EventLogFileClient
+    sink: LokiSink
+    store: CheckpointStore
+    metrics: Metrics
+    since: datetime
+    until: datetime | None
+    interval: str
+    ingest_timestamps: bool
+    concurrency: int
+    org_name: str
+    legacy_fallback: bool
+    static_labels: Mapping[str, str]
+    transforms: TransformPipeline
+    label_guard: LabelCardinalityGuard
+    ingest_clock: _IngestClock
+    stats: _RunStats
+
+
+@dataclass(frozen=True, slots=True)
+class _EventType:
+    """One EventType of a run, with its checkpoint and field overrides."""
+
+    name: str
+    key: str
+    cursor: _TypeCursor
+    sm_fields: Sequence[str]
+    label_fields: Sequence[str]
+
+
 def _dropped_from_metrics(metrics: Metrics) -> int:
     """Sum all drop series from this run's private metrics instance.
 
@@ -266,39 +289,33 @@ def _resolve_type_overrides(cfg: Config, event_type: str) -> tuple[Sequence[str]
 
 
 def _shape_row(
-    raw_row: dict[str, str],
-    *,
-    event_type: str,
-    key: str,
-    created: datetime | None,
-    timestamp_column: str,
-    sm_fields: Sequence[str],
-    label_fields: Sequence[str],
-    static_labels: Mapping[str, str],
-    ingest_timestamps: bool,
-    ingest_clock: _IngestClock,
-    row_filter: RowFilter,
-    label_guard: LabelCardinalityGuard,
+    run: _Run, event_type: _EventType, raw_row: dict[str, str], created: datetime | None
 ) -> LogEntry | None:
     """Filter and shape a single CSV row, preserving true event time in either mode."""
-    row = row_filter(dict(raw_row))
+    # The same redaction and filter rules the daemon's EventLogFile source applies:
+    # backfilled history must not leak fields the live path redacts.
+    row = run.transforms.apply(dict(raw_row))
     if row is None:
         return None
-    line, sm = route_fields(row, sm_fields)
-    promoted, demoted = label_guard.filter(event_type, promote_labels(row, label_fields))
+    line, sm = route_fields(row, event_type.sm_fields)
+    promoted, demoted = run.label_guard.filter(
+        event_type.name, promote_labels(row, event_type.label_fields)
+    )
     sm.update(demoted)
     labels: dict[str, str] = {
         **promoted,
-        **static_labels,
+        **run.static_labels,
         "source": "eventlogfile",
-        "event_type": event_type,
+        "event_type": event_type.name,
     }
     ts, _ = extract_timestamp_checked(
-        row, field_names=(timestamp_column, "TIMESTAMP"), fallback=created
+        row,
+        field_names=(run.cfg.sources.eventlogfile.timestamp_column, "TIMESTAMP"),
+        fallback=created,
     )
-    if ingest_timestamps:
+    if run.ingest_timestamps:
         sm = {**sm, "event_time": ts.isoformat()}
-        ts = ingest_clock.next()
+        ts = run.ingest_clock.next()
     else:
         labels["backfill"] = "true"
     return LogEntry(
@@ -306,7 +323,7 @@ def _shape_row(
         labels=labels,
         line=line,
         structured_metadata=sm,
-        checkpoint=CheckpointToken(key=key, value=""),
+        checkpoint=CheckpointToken(key=event_type.key, value=""),
     )
 
 
@@ -364,25 +381,11 @@ async def _prime_download(
 
 
 async def _process_file(
-    *,
+    run: _Run,
+    event_type: _EventType,
     file_meta: EventLogFileMeta,
     rows: AsyncGenerator[dict[str, str]],
     first_row: dict[str, str] | None,
-    event_type: str,
-    key: str,
-    cfg: Config,
-    sink: LokiSink,
-    store: CheckpointStore,
-    metrics: Metrics,
-    sm_fields: Sequence[str],
-    label_fields: Sequence[str],
-    static_labels: Mapping[str, str],
-    ingest_timestamps: bool,
-    ingest_clock: _IngestClock,
-    stats: _RunStats,
-    cursor: _TypeCursor,
-    label_guard: LabelCardinalityGuard,
-    row_filter: RowFilter = _apply_row_filters,
 ) -> bool:
     """Shape, batch, and push one file's rows; commit its checkpoint on success.
 
@@ -393,17 +396,17 @@ async def _process_file(
     """
 
     async def push_chunk(chunk: list[LogEntry], size: int) -> bool:
-        if not ingest_timestamps:
+        if not run.ingest_timestamps:
             chunk.sort(key=lambda entry: entry.timestamp)
-        stats.rows_attempted += len(chunk)
-        stats.bytes_attempted += size
-        if not await _push_with_retry(sink, Batch(entries=chunk), metrics):
+        run.stats.rows_attempted += len(chunk)
+        run.stats.bytes_attempted += size
+        if not await _push_with_retry(run.sink, Batch(entries=chunk), run.metrics):
             return False
-        stats.rows_disposed += len(chunk)
+        run.stats.rows_disposed += len(chunk)
         return True
 
     created = _parse_created(file_meta.created_date)
-    batch_cfg = cfg.sink.loki.batch
+    batch_cfg = run.cfg.sink.loki.batch
     max_bytes = batch_cfg.max_bytes
     max_entries = batch_cfg.max_entries
     if max_bytes <= 0 and max_entries <= 0:
@@ -414,20 +417,7 @@ async def _process_file(
     size = 0
     pushed = False
     while row is not None:
-        entry = _shape_row(
-            row,
-            event_type=event_type,
-            key=key,
-            created=created,
-            timestamp_column=cfg.sources.eventlogfile.timestamp_column,
-            sm_fields=sm_fields,
-            label_fields=label_fields,
-            static_labels=static_labels,
-            ingest_timestamps=ingest_timestamps,
-            ingest_clock=ingest_clock,
-            row_filter=row_filter,
-            label_guard=label_guard,
-        )
+        entry = _shape_row(run, event_type, row, created)
         if entry is not None:
             entry_bytes = len(entry.line.encode("utf-8"))
             if chunk and max_bytes > 0 and size + entry_bytes > max_bytes:
@@ -447,11 +437,11 @@ async def _process_file(
 
     if chunk and not await push_chunk(chunk, size):
         return False
-    stats.files_processed += 1
+    run.stats.files_processed += 1
     if pushed or chunk:
         # Commit only after the iterator has reached EOF and all batches are disposed of.
-        cursor.advance(file_meta)
-        await store.commit(key, cursor.serialize())
+        event_type.cursor.advance(file_meta)
+        await run.store.commit(event_type.key, event_type.cursor.serialize())
     return True
 
 
@@ -479,27 +469,7 @@ def _backfill_checkpoint_key(interval: str, event_type: str, org_name: str = "")
     return f"backfill:org={org_name}:{interval}:{event_type}"
 
 
-async def _process_files(
-    files: list[EventLogFileMeta],
-    *,
-    event_type: str,
-    key: str,
-    cfg: Config,
-    client: EventLogFileClient,
-    sink: LokiSink,
-    store: CheckpointStore,
-    metrics: Metrics,
-    sm_fields: Sequence[str],
-    label_fields: Sequence[str],
-    static_labels: Mapping[str, str],
-    ingest_timestamps: bool,
-    ingest_clock: _IngestClock,
-    concurrency: int,
-    stats: _RunStats,
-    cursor: _TypeCursor,
-    label_guard: LabelCardinalityGuard,
-    row_filter: RowFilter = _apply_row_filters,
-) -> str:
+async def _process_files(run: _Run, event_type: _EventType, files: list[EventLogFileMeta]) -> str:
     """Download (bounded concurrency) and push *files* in order; return an outcome."""
     remaining = iter(files)
     window: deque[
@@ -508,12 +478,12 @@ async def _process_files(
 
     def start_download(file_meta: EventLogFileMeta) -> None:
         # The concrete client's download is an async generator owning the spool.
-        rows = cast("AsyncGenerator[dict[str, str]]", client.download(file_meta))
-        task = asyncio.create_task(_prime_download(rows, stats))
+        rows = cast("AsyncGenerator[dict[str, str]]", run.client.download(file_meta))
+        task = asyncio.create_task(_prime_download(rows, run.stats))
         window.append((file_meta, rows, task))
 
     try:
-        for _ in range(max(1, concurrency)):
+        for _ in range(max(1, run.concurrency)):
             file_meta = next(remaining, None)
             if file_meta is None:
                 break
@@ -522,28 +492,9 @@ async def _process_files(
         while window:
             file_meta, rows, task = window[0]
             try:
-                ok = await _process_file(
-                    file_meta=file_meta,
-                    rows=rows,
-                    first_row=await task,
-                    event_type=event_type,
-                    key=key,
-                    cfg=cfg,
-                    sink=sink,
-                    store=store,
-                    metrics=metrics,
-                    sm_fields=sm_fields,
-                    label_fields=label_fields,
-                    static_labels=static_labels,
-                    ingest_timestamps=ingest_timestamps,
-                    ingest_clock=ingest_clock,
-                    stats=stats,
-                    cursor=cursor,
-                    label_guard=label_guard,
-                    row_filter=row_filter,
-                )
+                ok = await _process_file(run, event_type, file_meta, rows, await task)
             except EventLogFileError as exc:
-                msg = f"{_LOG_PREFIX}: download of {file_meta.id} ({event_type}) failed: {exc}"
+                msg = f"{_LOG_PREFIX}: download of {file_meta.id} ({event_type.name}) failed: {exc}"
                 log.error(msg)
                 print(msg, file=sys.stderr)
                 return _STOP_TYPE
@@ -653,67 +604,33 @@ async def _list_pages(
         seen = {f.id for created, f in ordered if created == last_date}
 
 
-async def _process_event_type(
-    *,
-    event_type: str,
-    cfg: Config,
-    client: EventLogFileClient,
-    sink: LokiSink,
-    store: CheckpointStore,
-    metrics: Metrics,
-    since: datetime,
-    until: datetime | None,
-    interval: str,
-    ingest_timestamps: bool,
-    concurrency: int,
-    static_labels: Mapping[str, str],
-    ingest_clock: _IngestClock,
-    stats: _RunStats,
-    label_guard: LabelCardinalityGuard,
-    row_filter: RowFilter = _apply_row_filters,
-    org_name: str = "",
-    legacy_fallback: bool = False,
-) -> bool:
+async def _process_event_type(run: _Run, name: str) -> bool:
     """Backfill one EventType; return False only if delivery must abort the run."""
-    key, cursor = await _load_type_cursor(store, interval, event_type, org_name, legacy_fallback)
-    sm_fields, label_fields = _resolve_type_overrides(cfg, event_type)
+    key, cursor = await _load_type_cursor(
+        run.store, run.interval, name, run.org_name, run.legacy_fallback
+    )
+    sm_fields, label_fields = _resolve_type_overrides(run.cfg, name)
+    event_type = _EventType(
+        name=name, key=key, cursor=cursor, sm_fields=sm_fields, label_fields=label_fields
+    )
     try:
         async with aclosing(
             _list_pages(
-                client,
-                event_type,
-                interval,
-                cfg.sources.eventlogfile.page_size,
-                since,
-                until,
+                run.client,
+                name,
+                run.interval,
+                run.cfg.sources.eventlogfile.page_size,
+                run.since,
+                run.until,
                 cursor,
             )
         ) as pages:
             async for files in pages:
-                outcome = await _process_files(
-                    files,
-                    event_type=event_type,
-                    key=key,
-                    cfg=cfg,
-                    client=client,
-                    sink=sink,
-                    store=store,
-                    metrics=metrics,
-                    sm_fields=sm_fields,
-                    label_fields=label_fields,
-                    static_labels=static_labels,
-                    ingest_timestamps=ingest_timestamps,
-                    ingest_clock=ingest_clock,
-                    concurrency=concurrency,
-                    stats=stats,
-                    cursor=cursor,
-                    label_guard=label_guard,
-                    row_filter=row_filter,
-                )
+                outcome = await _process_files(run, event_type, files)
                 if outcome != _CONTINUE:
                     return outcome == _STOP_TYPE
     except EventLogFileError as exc:
-        print(f"{_LOG_PREFIX}: listing {event_type} stopped: {exc}", file=sys.stderr)
+        print(f"{_LOG_PREFIX}: listing {name} stopped: {exc}", file=sys.stderr)
     return True
 
 
@@ -974,7 +891,6 @@ async def run_backfill(
         )
         stack.push_async_callback(sink.aclose)
 
-        stats = _RunStats()
         ingest_clock = _IngestClock(datetime.now(UTC))
         try:
             # TokenProvider uses the configured ID when set, otherwise Salesforce userinfo.
@@ -1008,41 +924,38 @@ async def run_backfill(
                 org_id=org_id,
                 operator_labels=operator_labels,
             )
-        # Same redaction/filter rules the daemon's EventLogFile source applies —
-        # backfilled history must not leak fields the live path redacts.
         salt = cfg.sources.transform_salt.get_secret_value() if cfg.sources.transform_salt else ""
-        pipeline = compile_rules(
-            cfg.sources.eventlogfile.transforms, salt=salt, source="eventlogfile", metrics=metrics
+        run = _Run(
+            cfg=cfg,
+            client=client,
+            sink=sink,
+            store=store,
+            metrics=metrics,
+            since=since,
+            until=until,
+            interval=interval,
+            ingest_timestamps=ingest_timestamps,
+            concurrency=concurrency,
+            org_name=org_name,
+            legacy_fallback=legacy_fallback,
+            static_labels=static_labels,
+            transforms=compile_rules(
+                cfg.sources.eventlogfile.transforms,
+                salt=salt,
+                source="eventlogfile",
+                metrics=metrics,
+            ),
+            label_guard=LabelCardinalityGuard(cfg.sources.label_value_limit, metrics=metrics),
+            ingest_clock=ingest_clock,
+            stats=_RunStats(),
         )
-        row_filter: RowFilter = pipeline.apply if pipeline else _apply_row_filters
-        label_guard = LabelCardinalityGuard(cfg.sources.label_value_limit, metrics=metrics)
         t0 = time.monotonic()
         exit_code = 0
         resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
         for event_type in resolved_types or []:
-            ok = await _process_event_type(
-                event_type=event_type,
-                cfg=cfg,
-                client=client,
-                sink=sink,
-                store=store,
-                metrics=metrics,
-                since=since,
-                until=until,
-                interval=interval,
-                ingest_timestamps=ingest_timestamps,
-                concurrency=concurrency,
-                static_labels=static_labels,
-                ingest_clock=ingest_clock,
-                stats=stats,
-                label_guard=label_guard,
-                row_filter=row_filter,
-                org_name=org_name,
-                legacy_fallback=legacy_fallback,
-            )
-            if not ok:
+            if not await _process_event_type(run, event_type):
                 exit_code = 1
                 break
 
-    _print_summary(stats, metrics, time.monotonic() - t0)
+    _print_summary(run.stats, metrics, time.monotonic() - t0)
     return exit_code
