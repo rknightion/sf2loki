@@ -16,17 +16,16 @@ factory without the extra installed raises ``ImportError``.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from sf2loki.state._object_store import (
     StateObjectCorruptError,
     StateStoreConflictError,
-    _decode_state_object,
-    _encode_state_write,
+    _ObjectCheckpointStore,
     _retry_transient,
 )
 
@@ -34,7 +33,6 @@ if TYPE_CHECKING:
     from sf2loki.config import S3StateConfig
 
 ClientFactory = Callable[[], AbstractAsyncContextManager[Any]]
-log = logging.getLogger(__name__)
 
 __all__ = [
     "ClientFactory",
@@ -127,7 +125,7 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, OSError) or type(exc).__name__ in _TRANSIENT_TRANSPORT_ERRORS
 
 
-class S3CheckpointStore:
+class S3CheckpointStore(_ObjectCheckpointStore):
     """CheckpointStore backed by one S3 object with compare-and-swap commits.
 
     Multi-instance protection: commits are conditional PUTs keyed off the
@@ -152,34 +150,15 @@ class S3CheckpointStore:
         *,
         client_factory: ClientFactory | None = None,
     ) -> None:
+        super().__init__(f"s3://{cfg.bucket}/{cfg.key}", client_factory, is_transient=_is_transient)
         self._cfg = cfg
-        self._client_factory = client_factory
-        self._client: Any | None = None
-        self._client_cm: AbstractAsyncContextManager[Any] | None = None
-        self._lock = asyncio.Lock()
-        self._cache: dict[str, str] | None = None  # None = not yet loaded
-        self._etag: str | None = None  # None + _cache loaded = object absent upstream
-        self._fence: Callable[[], None] | None = None
 
-    def set_fence(self, fence: Callable[[], None]) -> None:
-        """Install a fence callback invoked (and allowed to raise) before every commit.
-
-        Mirrors the file store's lease fence: an independent, cheaper-to-check
-        protection layer ahead of the S3 conditional-write CAS. If the fence
-        raises, the PUT never happens.
-        """
-        self._fence = fence
-
-    def reset(self) -> None:
-        """Invalidate the in-memory cache and cached ETag (issue #48).
-
-        Called on leadership loss so a later re-acquisition re-fetches the
-        object and its current ETag instead of committing against a stale
-        ETag — which would otherwise 412 (StateStoreConflictError) on the
-        first commit after re-promotion.
-        """
-        self._cache = None
-        self._etag = None
+    _log = logging.getLogger(__name__)
+    _recovery_message = "Recovered S3 checkpoint write after losing its acknowledgement"
+    _conflict_detail = (
+        "Two instances sharing S3 checkpoint state would double-ingest and clobber each other's "
+        "checkpoints; point each instance at its own key."
+    )
 
     def _default_client_factory(self) -> AbstractAsyncContextManager[Any]:
         """Build the default aiobotocore S3 client (lazy import; needs ``sf2loki[s3]``)."""
@@ -193,13 +172,6 @@ class S3CheckpointStore:
             kwargs["endpoint_url"] = self._cfg.endpoint_url
         result: AbstractAsyncContextManager[Any] = session.create_client("s3", **kwargs)
         return result
-
-    async def _get_client(self) -> Any:
-        if self._client is None:
-            factory = self._client_factory or self._default_client_factory
-            self._client_cm = factory()
-            self._client = await self._client_cm.__aenter__()
-        return self._client
 
     async def _read_object(self) -> tuple[bytes, str | None] | None:
         client = await self._get_client()
@@ -222,127 +194,46 @@ class S3CheckpointStore:
             return body, resp.get("ETag")
 
         result: tuple[bytes, str | None] | None = await _retry_transient(
-            _do_get, is_transient=_is_transient
+            _do_get, is_transient=self._is_transient
         )
         return result
 
-    async def _ensure_loaded(self) -> None:
-        """Load the JSON document into the in-memory cache if not already loaded."""
-        if self._cache is not None:
-            return
-        result = await self._read_object()
-        if result is None:
-            self._cache = {}
-            self._etag = None
-            return
-        body, etag = result
-        self._cache = _decode_state_object(body, f"s3://{self._cfg.bucket}/{self._cfg.key}")
-        self._etag = etag
-
-    async def load(self, key: str) -> str | None:
-        async with self._lock:
-            await self._ensure_loaded()
-            assert self._cache is not None
-            return self._cache.get(key)
-
-    async def commit(self, key: str, value: str) -> None:
-        await self.commit_many({key: value})
-
-    async def commit_many(self, items: Mapping[str, str]) -> None:
-        """Merge *items* into the state document with exactly one conditional PUT.
-
-        Replaces N per-key commits (N loads + N full-object PUTs) with one
-        load + one PUT for the whole batch — see issue #54.
-        """
-        async with self._lock:
-            if self._fence is not None:
-                self._fence()
-            await self._ensure_loaded()
-            assert self._cache is not None
-            await self._write({**self._cache, **items}, "commit to")
-
-    async def delete(self, key: str) -> None:
-        """Remove *key* from the state document (issue #63: checkpoint repair).
-
-        A missing key is a no-op, not an error (no PUT is issued). Otherwise
-        this is a conditional PUT of the document minus *key* — the same
-        fence-check + CAS discipline as :meth:`commit_many`, so a racing
-        writer against the same object still fails fast with
-        :class:`StateStoreConflictError` instead of the delete silently
-        clobbering it (or vice versa).
-        """
-        async with self._lock:
-            if self._fence is not None:
-                self._fence()
-            await self._ensure_loaded()
-            assert self._cache is not None
-            if key not in self._cache:
-                return
-            await self._write({k: v for k, v in self._cache.items() if k != key}, "delete on")
-
-    async def _write(self, new_cache: dict[str, str], action: str) -> None:
-        client = await self._get_client()
-        body = _encode_state_write(new_cache)
-        previous_etag = self._etag
+    def _prepare_write(
+        self, client: Any, body: bytes, previous: str | None
+    ) -> Callable[[], Awaitable[dict[str, Any]]]:
         put_kwargs: dict[str, Any] = {
             "Bucket": self._cfg.bucket,
             "Key": self._cfg.key,
             "Body": body,
         }
-        if previous_etag is None:
+        if previous is None:
             put_kwargs["IfNoneMatch"] = "*"
         else:
-            put_kwargs["IfMatch"] = previous_etag
-        attempts = 0
+            put_kwargs["IfMatch"] = previous
+        return partial(client.put_object, **put_kwargs)
 
-        async def _do_put() -> dict[str, Any]:
-            nonlocal attempts
-            if attempts and self._fence is not None:
-                self._fence()
-            attempts += 1
-            result: dict[str, Any] = await client.put_object(**put_kwargs)
-            return result
+    @staticmethod
+    def _response_version(response: dict[str, Any]) -> str | None:
+        return response.get("ETag")
 
-        try:
-            resp = await _retry_transient(_do_put, is_transient=_is_transient)
-        except Exception as exc:
-            if (
-                _error_code(exc) not in _PRECONDITION_FAILED_CODES
-                and _response_metadata_int(exc, "HTTPStatusCode") != 412
-            ):
-                raise
-            etag = None
-            if attempts > 1 or _response_metadata_int(exc, "RetryAttempts") > 0:
-                etag = await self._verify_write(body, previous_etag)
-            if etag is None:
-                raise StateStoreConflictError(
-                    f"{action} s3://{self._cfg.bucket}/{self._cfg.key} lost a "
-                    "compare-and-swap race — another sf2loki instance is writing "
-                    "the same state object. Two instances sharing S3 checkpoint "
-                    "state would double-ingest and clobber each other's "
-                    "checkpoints; point each instance at its own key."
-                ) from exc
-            if self._fence is not None:
-                self._fence()
-            log.warning("Recovered S3 checkpoint write after losing its acknowledgement")
-        else:
-            etag = resp.get("ETag")
-        self._cache = new_cache
-        self._etag = etag
+    @staticmethod
+    def _is_conflict(exc: Exception) -> bool:
+        return (
+            _error_code(exc) in _PRECONDITION_FAILED_CODES
+            or _response_metadata_int(exc, "HTTPStatusCode") == 412
+        )
 
-    async def _verify_write(self, intended: bytes, previous_etag: str | None) -> str | None:
+    async def _verify_write(
+        self, intended: bytes, previous: str | None, attempts: int, exc: Exception
+    ) -> str | None:
+        if attempts <= 1 and _response_metadata_int(exc, "RetryAttempts") <= 0:
+            return None
         try:
             result = await self._read_object()
         except Exception:  # noqa: BLE001 - no proof after any failed read; keep the 412
             return None
         if result is not None:
             body, etag = result
-            if body == intended and etag and etag != previous_etag:
+            if body == intended and etag and etag != previous:
                 return etag
         return None
-
-    async def close(self) -> None:
-        if self._client_cm is not None:
-            cm, self._client_cm = self._client_cm, None
-            self._client = None
-            await cm.__aexit__(None, None, None)
