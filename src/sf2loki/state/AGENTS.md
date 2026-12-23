@@ -17,7 +17,7 @@ backends, plus `org_view.py` for multi-org key namespacing.
   `StateStoreConflictError` rather than clobbering.
 - `gcs_store.py` (needs the `sf2loki[gcs]` extra): same whole-document shape, but the CAS is a GCS
   generation precondition (`ifGenerationMatch: "0"` first, then the current generation). It imports
-  `StateStoreConflictError` from `s3_store` rather than redefining it. Load is `download_metadata`
+  `StateStoreConflictError` from `_object_store` rather than redefining it. Load is `download_metadata`
   (for the generation) then `download` (for the body), and the `upload` kwarg is `parameters=`, not
   `params=`.
 - `azure_store.py` (needs the `sf2loki[azure]` extra): same whole-document shape on a single block

@@ -4,7 +4,7 @@ Stores the flat ``{str: str}`` checkpoint document under a single ConfigMap
 data key (``state.json``) using Kubernetes ``resourceVersion`` optimistic
 concurrency (``create`` for the first write, ``replace`` with the cached
 ``resourceVersion`` for updates). A concurrent writer against the same
-ConfigMap gets :class:`~sf2loki.state.s3_store.StateStoreConflictError` rather
+ConfigMap gets :class:`~sf2loki.state._object_store.StateStoreConflictError` rather
 than silently clobbering state.
 
 To keep Kubernetes API and etcd write pressure bounded across multi-org
@@ -34,7 +34,7 @@ from uuid import uuid4
 
 from sf2loki._kubernetes import k8s_status, open_k8s_api
 from sf2loki.config import ConfigError
-from sf2loki.state.s3_store import (
+from sf2loki.state._object_store import (
     StateObjectCorruptError,
     StateStoreConflictError,
     _decode_state_object,
@@ -67,7 +67,7 @@ _TRANSIENT_TRANSPORT_ERRORS = frozenset(
     }
 )
 
-# Module-level retry knobs, matching s3_store / gcs_store.
+# ConfigMap retries also honour Retry-After.
 _MAX_ATTEMPTS: int = 4
 _WAIT_MIN: float = 0.1
 _WAIT_MAX: float = 2.0

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 from sf2loki.config import ConfigError
-from sf2loki.state.s3_store import (
+from sf2loki.state._object_store import (
     StateStoreConflictError,
     _decode_state_object,
     _retry_transient,

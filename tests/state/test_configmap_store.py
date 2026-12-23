@@ -20,6 +20,7 @@ from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.metrics import Metrics
 from sf2loki.sources.org_adapter import OrgSource
 from sf2loki.state import build_store
+from sf2loki.state._object_store import StateObjectCorruptError, StateStoreConflictError
 from sf2loki.state.base import CheckpointStore
 from sf2loki.state.configmap_store import (
     _DATA_KEY,
@@ -27,7 +28,6 @@ from sf2loki.state.configmap_store import (
     ConfigMapCheckpointStore,
     _ConfigMap,
 )
-from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictError
 
 _K8S_DATA_KEY_RE = re.compile(r"^[-._a-zA-Z0-9]+$")
 

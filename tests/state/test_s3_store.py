@@ -18,13 +18,10 @@ from typing import Any, Self
 
 import pytest
 
-import sf2loki.state.s3_store as s3_store_module
 from sf2loki.config import S3StateConfig
-from sf2loki.state.s3_store import (
-    S3CheckpointStore,
-    StateObjectCorruptError,
-    StateStoreConflictError,
-)
+from sf2loki.state import _object_store
+from sf2loki.state._object_store import StateObjectCorruptError, StateStoreConflictError
+from sf2loki.state.s3_store import S3CheckpointStore
 
 
 class FakeClientError(Exception):
@@ -464,9 +461,9 @@ async def test_reset_before_any_load_is_a_noop() -> None:
 async def test_commit_retries_transient_errors(
     monkeypatch: pytest.MonkeyPatch, failure: Exception, failures: int
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 3)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     backend = FakeS3Backend()
     store, _, _ = make_store(backend)
 
@@ -493,8 +490,8 @@ async def test_commit_retries_transient_errors(
 async def test_lost_write_acknowledgement_refreshes_etag(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mutation: str
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     store, backend, _ = make_store()
     if mutation == "delete":
         await store.commit("k1", "v1")
@@ -533,8 +530,8 @@ async def test_lost_write_acknowledgement_refreshes_etag(
 async def test_write_conflict_cannot_adopt_another_writers_etag(
     monkeypatch: pytest.MonkeyPatch, winner_value: str, *, retried: bool
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     loser, backend, _ = make_store()
     winner, _, _ = make_store(backend)
     await loser.load("k1")
@@ -560,8 +557,8 @@ async def test_write_conflict_cannot_adopt_another_writers_etag(
 async def test_retry_checks_fence_before_sending_another_put(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     store, backend, _ = make_store()
     put = backend.put_object
     stale = False
@@ -597,9 +594,9 @@ async def test_retry_checks_fence_before_sending_another_put(
 async def test_load_retries_transient_errors(
     monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 3)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     backend = FakeS3Backend()
     seed, _, _ = make_store(backend)
     await seed.commit("k1", "v1")
@@ -625,9 +622,9 @@ async def test_load_retries_transient_errors(
 async def test_commit_exhausts_retries_and_raises_underlying_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 2)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     backend = FakeS3Backend()
     store, _, _ = make_store(backend)
 
@@ -642,8 +639,8 @@ async def test_commit_exhausts_retries_and_raises_underlying_error(
 
 @pytest.mark.asyncio
 async def test_load_reissues_get_after_stream_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     store, backend, _ = make_store()
     address = ("test-bucket", "sf2loki/state.json")
     backend._objects[address] = (b'{"k1": "old"}', "etag-old")
@@ -669,9 +666,9 @@ async def test_load_reissues_get_after_stream_error(monkeypatch: pytest.MonkeyPa
 async def test_load_surfaces_stream_error_after_retry_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 2)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     store, backend, _ = make_store()
     backend._objects[("test-bucket", "sf2loki/state.json")] = (b'{"k1": "v1"}', "etag-x")
     failure = IncompleteReadError("body did not match Content-Length")
@@ -700,9 +697,9 @@ async def test_load_surfaces_stream_error_after_retry_budget(
 async def test_commit_does_not_retry_forbidden_or_cancelled_write(
     monkeypatch: pytest.MonkeyPatch, failure: BaseException
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 2)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(s3_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     store, backend, _ = make_store()
     calls = 0
 
@@ -723,7 +720,7 @@ async def test_commit_does_not_retry_forbidden_or_cancelled_write(
 async def test_precondition_conflict_is_not_retried(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(s3_store_module, "_MAX_ATTEMPTS", 5)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 5)
     backend = FakeS3Backend()
     store1, _, _ = make_store(backend)
     store2, _, _ = make_store(backend)
@@ -775,11 +772,7 @@ def test_module_imports_without_aiobotocore_installed() -> None:
 
     import sf2loki.state.s3_store as s3_store_module
 
-    # reload() rebinds every class in the module (incl. StateStoreConflictError),
-    # so anything that imported those classes earlier would then mismatch on a
-    # later `pytest.raises(StateStoreConflictError)` (cross-file pollution, e.g.
-    # tests/test_statecmd.py). Snapshot + restore the module namespace so this
-    # reload proves re-importability without leaking new class identities.
+    # Restore the namespace so the reload does not leak a new store class.
     saved = dict(vars(s3_store_module))
     try:
         importlib.reload(s3_store_module)

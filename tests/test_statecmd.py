@@ -25,9 +25,10 @@ from typing import Any, Self
 import pytest
 
 from sf2loki.config import GcsStateConfig, S3StateConfig
+from sf2loki.state._object_store import StateStoreConflictError
 from sf2loki.state.file_store import FileCheckpointStore
 from sf2loki.state.gcs_store import GcsCheckpointStore
-from sf2loki.state.s3_store import S3CheckpointStore, StateStoreConflictError
+from sf2loki.state.s3_store import S3CheckpointStore
 
 # ---------------------------------------------------------------------------
 # Layer 1a: FileCheckpointStore.delete
