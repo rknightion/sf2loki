@@ -56,6 +56,7 @@ from sf2loki.config import (
     StateConfig,
 )
 from sf2loki.deadletter import build_writer
+from sf2loki.eventlogfile import parse_checkpoint, parse_created, shape_row
 from sf2loki.http_timeout import HTTP_TIMEOUT
 from sf2loki.model import Batch, CheckpointToken, LogEntry
 from sf2loki.obs.logging import get_logger
@@ -65,16 +66,10 @@ from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileError,
     EventLogFileMeta,
 )
-from sf2loki.shaping import (
-    LabelCardinalityGuard,
-    extract_timestamp_checked,
-    promote_labels,
-    route_fields,
-)
+from sf2loki.shaping import LabelCardinalityGuard
 from sf2loki.sinks.base import PermanentSinkError, RetryableSinkError
 from sf2loki.sinks.loki.labels import build_static_labels, deployment_static_labels
 from sf2loki.sinks.loki.sink import CappedLokiEntryRejected, LokiSink
-from sf2loki.sources.eventlogfile_source import _parse_checkpoint
 from sf2loki.state import build_store
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import TransformPipeline, compile_rules
@@ -105,28 +100,6 @@ def parse_backfill_date(value: str) -> datetime:
     except ValueError:
         raise ValueError(f"invalid date {value!r} (expected YYYY-MM-DD)") from None
     return datetime(d.year, d.month, d.day, tzinfo=UTC)
-
-
-def _parse_created(created_date: str) -> datetime | None:
-    """Parse a Salesforce CreatedDate literal to an aware datetime, or None.
-
-    Mirrors ``eventlogfile_source._parse_created`` (kept local rather than
-    imported since that module is owned by another lane): handles both the
-    SOQL ``+0000`` offset form and an ISO ``Z`` form (echoed back from a
-    checkpoint).
-    """
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"):
-        try:
-            return datetime.strptime(created_date, fmt)
-        except ValueError:
-            continue
-    try:
-        # Do not widen parsing to accept Z as a date/time separator.
-        parsed = datetime.fromisoformat(created_date.replace("Z", "+00:00"))  # noqa: FURB162
-    except ValueError:
-        return None
-    # Match SOQL literal conversion for operator-entered timestamps with no offset.
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 # Sentinel for an unparseable CreatedDate when sorting/filtering — sorts first
@@ -288,43 +261,30 @@ def _resolve_type_overrides(cfg: Config, event_type: str) -> tuple[Sequence[str]
     return sm_fields, label_fields
 
 
-def _shape_row(
+def _make_backfill_entry(
     run: _Run, event_type: _EventType, raw_row: dict[str, str], created: datetime | None
 ) -> LogEntry | None:
-    """Filter and shape a single CSV row, preserving true event time in either mode."""
-    # The same redaction and filter rules the daemon's EventLogFile source applies:
-    # backfilled history must not leak fields the live path redacts.
     row = run.transforms.apply(dict(raw_row))
     if row is None:
         return None
-    line, sm = route_fields(row, event_type.sm_fields)
-    promoted, demoted = run.label_guard.filter(
-        event_type.name, promote_labels(row, event_type.label_fields)
-    )
-    sm.update(demoted)
-    labels: dict[str, str] = {
-        **promoted,
-        **run.static_labels,
-        "source": "eventlogfile",
-        "event_type": event_type.name,
-    }
-    ts, _ = extract_timestamp_checked(
+    entry, _ = shape_row(
         row,
-        field_names=(run.cfg.sources.eventlogfile.timestamp_column, "TIMESTAMP"),
-        fallback=created,
+        event_type=event_type.name,
+        timestamp_column=run.cfg.sources.eventlogfile.timestamp_column,
+        created=created,
+        sm_fields=event_type.sm_fields,
+        label_fields=event_type.label_fields,
+        label_guard=run.label_guard,
+        checkpoint=CheckpointToken(key=event_type.key, value=""),
+        static_labels=run.static_labels,
     )
     if run.ingest_timestamps:
-        sm = {**sm, "event_time": ts.isoformat()}
-        ts = run.ingest_clock.next()
-    else:
-        labels["backfill"] = "true"
-    return LogEntry(
-        timestamp=ts,
-        labels=labels,
-        line=line,
-        structured_metadata=sm,
-        checkpoint=CheckpointToken(key=event_type.key, value=""),
-    )
+        entry.structured_metadata = {
+            **entry.structured_metadata,
+            "event_time": entry.timestamp.isoformat(),
+        }
+        entry.timestamp = run.ingest_clock.next()
+    return entry
 
 
 async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bool:
@@ -405,7 +365,7 @@ async def _process_file(
         run.stats.rows_disposed += len(chunk)
         return True
 
-    created = _parse_created(file_meta.created_date)
+    created = parse_created(file_meta.created_date)
     batch_cfg = run.cfg.sink.loki.batch
     max_bytes = batch_cfg.max_bytes
     max_entries = batch_cfg.max_entries
@@ -417,7 +377,7 @@ async def _process_file(
     size = 0
     pushed = False
     while row is not None:
-        entry = _shape_row(run, event_type, row, created)
+        entry = _make_backfill_entry(run, event_type, row, created)
         if entry is not None:
             entry_bytes = len(entry.line.encode("utf-8"))
             if chunk and max_bytes > 0 and size + entry_bytes > max_bytes:
@@ -532,7 +492,7 @@ async def _load_type_cursor(
         # gets committed below, so the next commit completes the migration.
         load_key = f"backfill:{interval}:{event_type}"
         raw = await store.load(load_key)
-    checkpoint = _parse_checkpoint(raw) if raw is not None else None
+    checkpoint = parse_checkpoint(raw) if raw is not None else None
     cursor = _TypeCursor(last_created=None)
     if checkpoint is not None:
         last_created, parsed = checkpoint
@@ -566,7 +526,7 @@ async def _list_pages(
     lower_date = since
     seen: set[str] = set()
     if cursor.last_created is not None:
-        saved = _parse_created(cursor.last_created)
+        saved = parse_created(cursor.last_created)
         if saved is not None and saved >= since:
             lower = cursor.last_created
             lower_date = saved
@@ -578,7 +538,7 @@ async def _list_pages(
             return
 
         ordered = sorted(
-            ((_parse_created(f.created_date) or _UNPARSEABLE_SENTINEL, f) for f in raw_files),
+            ((parse_created(f.created_date) or _UNPARSEABLE_SENTINEL, f) for f in raw_files),
             key=lambda item: (item[0], item[1].id),
         )
         if until is not None and ordered[0][0] >= until:
@@ -702,7 +662,7 @@ async def _preview_backfill(
                 client, event_type, interval, page_size, since, until, cursor
             ):
                 for meta in files:
-                    created = _parse_created(meta.created_date)
+                    created = parse_created(meta.created_date)
                     created_utc = created.astimezone(UTC) if created is not None else None
                     estimate.add(1, meta.length, created_utc, created_utc)
         except AuthError:
@@ -924,6 +884,8 @@ async def run_backfill(
                 org_id=org_id,
                 operator_labels=operator_labels,
             )
+        if not ingest_timestamps:
+            static_labels["backfill"] = "true"
         salt = cfg.sources.transform_salt.get_secret_value() if cfg.sources.transform_salt else ""
         run = _Run(
             cfg=cfg,

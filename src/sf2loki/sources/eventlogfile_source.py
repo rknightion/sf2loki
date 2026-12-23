@@ -84,6 +84,7 @@ from sf2loki.config import (
     EventLogFileConfig,
     EventLogFileTypeConfig,
 )
+from sf2loki.eventlogfile import parse_checkpoint, parse_created, shape_row
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.obs.collection import Collection, collect
 from sf2loki.obs.metrics import Metrics
@@ -93,13 +94,7 @@ from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileMeta,
     EventLogFileThrottledError,
 )
-from sf2loki.shaping import (
-    LabelCardinalityGuard,
-    extract_timestamp_checked,
-    promote_labels,
-    route_fields,
-    should_keep,
-)
+from sf2loki.shaping import LabelCardinalityGuard, should_keep
 from sf2loki.sources.overlap import category_of_elf
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
@@ -134,52 +129,6 @@ _SKEW_WARN_THRESHOLD = timedelta(seconds=60)
 _CarriedId = tuple[str, str | None]
 
 _log = logging.getLogger(__name__)
-
-
-def _parse_created(created_date: str) -> datetime | None:
-    """Parse a Salesforce CreatedDate literal to an aware datetime, or None.
-
-    Handles both the SOQL ``+0000`` offset form and an ISO ``Z`` form (a value
-    echoed back from a checkpoint). Returns None on anything unparseable so the
-    caller can fall back to "process it" (never skip/abandon on a parse failure).
-    """
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"):
-        with contextlib.suppress(ValueError):
-            return datetime.strptime(created_date, fmt)
-    with contextlib.suppress(ValueError):
-        # Do not widen parsing to accept Z as a date/time separator.
-        return datetime.fromisoformat(created_date.replace("Z", "+00:00"))  # noqa: FURB162
-    return None
-
-
-def _is_valid_watermark(value: str) -> bool:
-    # Match the parser used by to_soql_datetime_literal, including the UTC
-    # conversion for offset timestamps near datetime's representable bounds.
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
-        if dt.tzinfo is not None:
-            dt.astimezone(UTC)
-    except ValueError, OverflowError:
-        return False
-    return True
-
-
-def _parse_checkpoint(raw: str) -> tuple[str, dict[str, object]] | None:
-    """Validate the shared watermark; callers decode their own id window.
-
-    Keep the original timestamp spelling for CreatedDate boundary comparisons.
-    A bare timestamp (e.g. from ``state set``) carries no ids.
-    """
-    try:
-        parsed = json.loads(raw)
-    except ValueError, RecursionError:
-        return (raw, {}) if _is_valid_watermark(raw) else None
-    if not isinstance(parsed, dict):
-        return None
-    since = parsed.get("last_created")
-    if not isinstance(since, str) or not _is_valid_watermark(since):
-        return None
-    return since, parsed
 
 
 def _parse_carried_ids(raw_ids: object) -> list[_CarriedId]:
@@ -251,8 +200,8 @@ def _is_already_processed(file_meta: EventLogFileMeta, seen: dict[str, str | Non
         return True
     if file_meta.created_date == seen_created:
         return True
-    listed = _parse_created(file_meta.created_date)
-    recorded = _parse_created(seen_created)
+    listed = parse_created(file_meta.created_date)
+    recorded = parse_created(seen_created)
     if listed is not None and recorded is not None:
         return listed <= recorded
     return False
@@ -605,7 +554,7 @@ class EventLogFileSource:
         default_since = (now - self._cfg.lookback).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         raw = await state.load(key)
-        checkpoint = _parse_checkpoint(raw) if raw is not None else None
+        checkpoint = parse_checkpoint(raw) if raw is not None else None
         since = default_since
         ids: list[_CarriedId] = []
         if checkpoint is not None:
@@ -660,7 +609,7 @@ class EventLogFileSource:
             if stop.is_set():
                 return
 
-            created = _parse_created(file_meta.created_date)
+            created = parse_created(file_meta.created_date)
 
             # Settle gate: an Hourly file created within the settle window may still
             # be half-written; skip it this cycle WITHOUT advancing `current` so it
@@ -877,34 +826,17 @@ class EventLogFileSource:
             ).inc()
             return None
 
-        # An unparseable row timestamp falls back to the FILE's CreatedDate
-        # (stable across replays, so re-emitted rows stay byte-identical and
-        # dedup in Loki) rather than now(UTC); extract_timestamp_checked clamps
-        # a >1h-old fallback near now to stay inside Loki's OOO window.
-        ts, used_fallback = extract_timestamp_checked(
+        entry, used_fallback = shape_row(
             row,
-            field_names=(self._cfg.timestamp_column, "TIMESTAMP"),
-            fallback=ts_fallback,
+            event_type=event_type,
+            timestamp_column=self._cfg.timestamp_column,
+            created=ts_fallback,
+            sm_fields=sm_fields,
+            label_fields=label_fields,
+            label_guard=self._label_guard,
+            checkpoint=CheckpointToken(key=key, value=checkpoint_value),
         )
         if used_fallback:
             self._metrics.timestamp_fallbacks.labels(collector="eventlogfile").inc()
-        line, sm = route_fields(row, sm_fields)
-        promoted, demoted = self._label_guard.filter(event_type, promote_labels(row, label_fields))
-        sm.update(demoted)
-        # Promoted labels first, then reserved keys — reserved win so a
-        # promoted column can never clobber source identity.
-        labels: dict[str, str] = {
-            **promoted,
-            "source": "eventlogfile",
-            "event_type": event_type,
-        }
-
         self._metrics.eventlogfile_rows_ingested.labels(event_type=event_type).inc()
-
-        return LogEntry(
-            timestamp=ts,
-            labels=labels,
-            line=line,
-            structured_metadata=sm,
-            checkpoint=CheckpointToken(key=key, value=checkpoint_value),
-        )
+        return entry
