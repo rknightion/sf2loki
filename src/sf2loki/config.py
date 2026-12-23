@@ -1859,6 +1859,13 @@ class TelemetryConfig(StrictModel):
         description="Extra OTel resource attributes merged onto the defaults (service.name, etc.).",
     )
 
+    @model_validator(mode="after")
+    def _export_interval_must_be_usable(self) -> TelemetryConfig:
+        # The exporter takes whole milliseconds and refuses zero.
+        if self.enabled and self.export_interval < timedelta(milliseconds=1):
+            raise ValueError("service.telemetry.export_interval must be at least 1ms")
+        return self
+
     def resolved_traces_endpoint(self) -> str:
         """Return the trace route when enabled, otherwise leave it unused."""
         if not self.traces_enabled:
