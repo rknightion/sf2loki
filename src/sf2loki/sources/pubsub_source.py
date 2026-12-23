@@ -694,8 +694,8 @@ class PubSubSource:
         killing this task without its sentinel (#45) — a missing sentinel
         wedges :meth:`events`'s drain loop forever; force-cancel on shutdown
         then looks like a clean completion and the process exits 0 under
-        docker ``restart: on-failure``. A CORRUPT stored value (failed base64
-        decode) is never retried — the same bytes always fail the same way —
+        docker ``restart: on-failure``. A CORRUPT stored value (malformed base64
+        or an empty replay ID) is never retried — the same bytes always fail the same way —
         it instead falls back to the configured ``replay_preset`` immediately,
         with an ERROR log and the ``checkpoint_load_errors`` metric.
         """
@@ -721,12 +721,13 @@ class PubSubSource:
                             return
                         retry.advance_backoff()
                         continue
-                    if stored:
+                    if stored is not None:
                         try:
-                            replay_id = base64.b64decode(stored)
-                            preset = preset_for("CUSTOM")
+                            replay_id = base64.b64decode(stored, validate=True)
+                            if not replay_id:
+                                raise ValueError("empty replay ID")
                         # Unusable stored positions fall back to the configured preset.
-                        except Exception as exc:  # noqa: BLE001
+                        except ValueError as exc:
                             log.error(
                                 "pubsub stored replay id corrupt; falling back to the "
                                 "configured replay_preset",
@@ -740,6 +741,8 @@ class PubSubSource:
                                 if self._cfg.replay_preset == "CUSTOM"
                                 else preset_for(self._cfg.replay_preset)
                             )
+                        else:
+                            preset = preset_for("CUSTOM")
                     else:
                         # No stored id: CUSTOM with nothing to resume from
                         # falls back to LATEST; otherwise use the configured
