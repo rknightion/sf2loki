@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import respx
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 
 from sf2loki.app import App
 from sf2loki.cli import main
@@ -299,6 +300,33 @@ def test_backfill_reports_unusable_file_state_directory(
 
 def test_check_ok_returns_zero(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     rc = main(["--config", str(_valid_config(tmp_path)), "--check"])
+    assert rc == 0
+    assert "OK" in capsys.readouterr().out
+
+
+def test_check_starts_no_telemetry_exporter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[object] = []
+
+    def record_exporter(*args: object, **kwargs: object) -> None:
+        started.append(args)
+        raise RuntimeError("no exporter in this test")
+
+    monkeypatch.setattr(OTLPMetricExporter, "__init__", record_exporter)
+    path = _valid_config(tmp_path)
+    with path.open("a") as stream:
+        stream.write("""
+service:
+  telemetry:
+    enabled: true
+    endpoint: http://otlp.example/v1/metrics
+    auth: none
+""")
+
+    rc = main(["--config", str(path), "--check"])
+
+    assert started == []
     assert rc == 0
     assert "OK" in capsys.readouterr().out
 
