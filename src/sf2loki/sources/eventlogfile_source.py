@@ -331,6 +331,9 @@ class EventLogFileSource:
         self._cycle_skew = timedelta(0)
         self._skew_warned = False
         self._excluded_logged: set[str] = set()
+        # Keys whose unreadable value is already counted: it stays stored until
+        # a push commits over it, and every poll until then reads it again.
+        self._bad_checkpoints: set[str] = set()
 
     async def events(
         self,
@@ -608,6 +611,7 @@ class EventLogFileSource:
         if checkpoint is not None:
             since, parsed = checkpoint
             ids = _parse_carried_ids(parsed.get("ids"))
+            self._bad_checkpoints.discard(key)
         elif raw is not None:
             _log.warning(
                 "eventlogfile: invalid checkpoint %s; using the configured lookback "
@@ -615,7 +619,9 @@ class EventLogFileSource:
                 key,
             )
             self._collection.error("invalid_checkpoint", failed=False)
-            self._metrics.soql_poll_errors.labels(collector="eventlogfile", object=event_type).inc()
+            if key not in self._bad_checkpoints:
+                self._bad_checkpoints.add(key)
+                self._metrics.checkpoint_load_errors.labels(collector=self.name).inc()
 
         # "current" is the carried checkpoint in effect BEFORE the next file is
         # processed; it starts as the pre-cycle checkpoint loaded above.

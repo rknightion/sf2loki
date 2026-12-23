@@ -317,7 +317,7 @@ groups:
     type: metric
     metric_name: sf2loki_checkpoint_load_errors
     stability: development
-    brief: "Stored checkpoint values that failed to load/decode and fell back to a replay preset / lookback, per source"
+    brief: "Unreadable stored checkpoints that fell back to a replay preset (Pub/Sub) or the lookback (polling sources), per source"
     instrument: counter
     unit: ""
     attributes:

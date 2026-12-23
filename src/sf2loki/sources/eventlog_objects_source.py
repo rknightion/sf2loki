@@ -101,6 +101,9 @@ def _parse_checkpoint(raw: str, *, big_object: bool = False) -> tuple[str, list[
         parsed = json.loads(raw)
     except ValueError:
         return raw, []
+    except RecursionError:
+        # Nested too deeply to decode: no watermark, so the caller takes the lookback.
+        return "", []
     if isinstance(parsed, dict):
         wm = str(parsed.get("last_ts") or "")
         raw_ids = parsed.get("event_identifiers" if big_object else "ids", [])
@@ -165,6 +168,9 @@ class EventLogObjectsSource:
         self._metrics = metrics if metrics is not None else Metrics()
         # Replaced for each poll cycle by ``events``.
         self._collection = Collection(self._metrics, self.name)
+        # Keys whose unreadable value is already counted: it stays stored until
+        # a push commits over it, and every poll until then reads it again.
+        self._bad_checkpoints: set[str] = set()
         # poll_once=True runs a single cycle and returns (useful in tests to avoid
         # an infinite polling loop).
         self._poll_once = poll_once
@@ -289,8 +295,12 @@ class EventLogObjectsSource:
 
         if watermark_datetime(watermark) is not None:
             self._settled_starts.pop(key, None)
+            self._bad_checkpoints.discard(key)
         else:
             if raw is not None:
+                if key not in self._bad_checkpoints:
+                    self._bad_checkpoints.add(key)
+                    self._metrics.checkpoint_load_errors.labels(collector=self.name).inc()
                 # A stored-but-garbage watermark ("", "None", junk) would render a
                 # malformed WHERE clause and crash-loop until hand-edited.
                 _log.warning(

@@ -78,6 +78,9 @@ The command does not validate it, so a value in the wrong shape is read back by 
 corrupt. A Pub/Sub value falls back to the configured `replay_preset`. A SOQL-polled or ApexLog
 value that is not a JSON object is read as a bare timestamp with an empty id window. An
 EventLogFile value that is not a JSON object is logged as invalid and the lookback window applies.
+A SOQL-polled or ApexLog timestamp that cannot be read also falls back to the lookback window.
+`sf2loki_checkpoint_load_errors` counts each of these fallbacks once for each key, not once for each
+poll. A restart counts a value that is still stored again.
 Timestamps are ISO 8601 in UTC, such as `2026-05-01T12:00:00Z`. All ids below are synthetic.
 
 | Key family | Key | Value |
