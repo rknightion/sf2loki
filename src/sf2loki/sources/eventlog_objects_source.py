@@ -430,6 +430,8 @@ class EventLogObjectsSource:
                     )
                 return
 
+            # Any query that worked ends the run of failures, even an empty one.
+            self._consecutive_failures.pop(obj.name, None)
             seen = set(window)
             new_records = [r for r in page if _id_of(r) not in seen]
 
@@ -452,8 +454,6 @@ class EventLogObjectsSource:
                 if entry is not None:
                     emitted_any = True
                     yield entry
-
-            self._consecutive_failures.pop(obj.name, None)
 
             if len(page) < _PAGE_LIMIT:
                 break  # short page: caught up for this cycle
