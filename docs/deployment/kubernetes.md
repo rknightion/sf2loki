@@ -27,7 +27,7 @@ shared container-publish pipeline:
 
 <!-- x-release-please-start-version -->
 ```bash
-helm show values oci://ghcr.io/rknightion/charts/sf2loki --version 3.0.0
+helm show values oci://ghcr.io/rknightion/charts/sf2loki --version 3.0.1
 ```
 <!-- x-release-please-end -->
 
@@ -37,7 +37,7 @@ Write a `my-values.yaml` with your Salesforce/Loki config (see
 <!-- x-release-please-start-version -->
 ```bash
 helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-  --version 3.0.0 \
+  --version 3.0.1 \
   -n sf2loki --create-namespace \
   -f my-values.yaml
 ```
@@ -76,7 +76,7 @@ Values pass through two independent knobs:
   <!-- x-release-please-start-version -->
   ```bash
   helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-    --version 3.0.0 -n sf2loki --create-namespace \
+    --version 3.0.1 -n sf2loki --create-namespace \
     --set-file configOverride=./config.yaml \
     -f my-values.yaml
   ```
@@ -98,7 +98,7 @@ ways to get them there:
    <!-- x-release-please-start-version -->
    ```bash
    helm install sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-     --version 3.0.0 -n sf2loki --create-namespace \
+     --version 3.0.1 -n sf2loki --create-namespace \
      --set secrets.create=true \
      --set-file secrets.data.server\.key=./server.key \
      --set-file secrets.data.loki-token=./loki-token \
@@ -223,7 +223,7 @@ and the Kubernetes API when `ha.enabled` or `state.store: configmap`).
 <!-- x-release-please-start-version -->
 ```bash
 helm upgrade sf2loki oci://ghcr.io/rknightion/charts/sf2loki \
-  --version 3.0.0 -n sf2loki -f my-values.yaml
+  --version 3.0.1 -n sf2loki -f my-values.yaml
 ```
 <!-- x-release-please-end -->
 

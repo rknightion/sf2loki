@@ -1,5 +1,37 @@
 # Changelog
 
+## [3.0.1](https://github.com/rknightion/sf2loki/compare/v3.0.0...v3.0.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **backfill:** report discovery failures and partial progress ([#860](https://github.com/rknightion/sf2loki/issues/860)) ([3de0d96](https://github.com/rknightion/sf2loki/commit/3de0d96edda51cd72add38bcb53a02861e64b55e))
+* **doctor:** skip EventLogFile probe when disabled ([#857](https://github.com/rknightion/sf2loki/issues/857)) ([cd1616c](https://github.com/rknightion/sf2loki/commit/cd1616c65d5e147ddb873be5f07d80bd1dfe197f))
+* **eventlogfile:** share row shaping and read naive dates as UTC ([#844](https://github.com/rknightion/sf2loki/issues/844)) ([62d20d0](https://github.com/rknightion/sf2loki/commit/62d20d0875cf68511f7b5f9cf6257be2f64f76b9))
+* **k8s:** keep client configuration private ([#847](https://github.com/rknightion/sf2loki/issues/847)) ([1b4914e](https://github.com/rknightion/sf2loki/commit/1b4914e41fd6743cd81c2be0b31223c9aff092de))
+* **pubsub:** reject malformed and empty replay checkpoints ([#859](https://github.com/rknightion/sf2loki/issues/859)) ([a90dbe2](https://github.com/rknightion/sf2loki/commit/a90dbe2d56c09ea51b44aec67c6cf2615b4cc9d4))
+* **sources:** default offset-free watermark gauges to UTC ([#858](https://github.com/rknightion/sf2loki/issues/858)) ([9620788](https://github.com/rknightion/sf2loki/commit/96207889b17f5b5bf60d62a8eefdb1889675af85))
+* **sources:** reset checkpoint suppression when a key is absent ([#856](https://github.com/rknightion/sf2loki/issues/856)) ([666f8cf](https://github.com/rknightion/sf2loki/commit/666f8cff95c3826afeb3fc0878595710dcdb7d17))
+
+
+### Code Refactoring
+
+* **pubsub:** share topic retry state ([#853](https://github.com/rknightion/sf2loki/issues/853)) ([e53918c](https://github.com/rknightion/sf2loki/commit/e53918cc645a006ae43e350d8f1dc6bd5115a370))
+* **salesforce:** share the single GET token refresh ([#842](https://github.com/rknightion/sf2loki/issues/842)) ([ace50b3](https://github.com/rknightion/sf2loki/commit/ace50b3d3c64ffb0640bd5d42afaafc87a1d5c6b))
+* **sources:** own checkpoint metrics in each source ([#852](https://github.com/rknightion/sf2loki/issues/852)) ([ce6aa6a](https://github.com/rknightion/sf2loki/commit/ce6aa6a0f6d1de655e48236520efb86c4eaa99e5))
+* **sources:** share polling failure streaks ([#845](https://github.com/rknightion/sf2loki/issues/845)) ([86f5d9e](https://github.com/rknightion/sf2loki/commit/86f5d9e062a7ce1dcdfe07d2afef0038c7a55445))
+* **state:** share checkpoint codecs and transient retries ([#848](https://github.com/rknightion/sf2loki/issues/848)) ([e8fa257](https://github.com/rknightion/sf2loki/commit/e8fa25705f113cdeda9715a438a15000f921ad04))
+* **state:** share the S3 and GCS checkpoint lifecycle ([#851](https://github.com/rknightion/sf2loki/issues/851)) ([f905898](https://github.com/rknightion/sf2loki/commit/f905898a09e98995a75dec75e94b0a5093e8b516))
+
+
+### Documentation
+
+* **metrics:** clarify when a checkpoint error counts again ([#861](https://github.com/rknightion/sf2loki/issues/861)) ([75ee2ed](https://github.com/rknightion/sf2loki/commit/75ee2ed32f5d751bf2e389ed9322b0255dfe484e))
+* refresh documentation for changes since 0ce6aa7d022a ([#863](https://github.com/rknightion/sf2loki/issues/863)) ([bb48499](https://github.com/rknightion/sf2loki/commit/bb484995bf8275f9615ed5628d91938e60268f4a))
+* refresh documentation for changes since 169d0341f135 ([#855](https://github.com/rknightion/sf2loki/issues/855)) ([0ce6aa7](https://github.com/rknightion/sf2loki/commit/0ce6aa7d022a688d780ee0e397d1ef609aa3a7c4))
+* refresh documentation for changes since 8e6dc584c692 ([#850](https://github.com/rknightion/sf2loki/issues/850)) ([169d034](https://github.com/rknightion/sf2loki/commit/169d0341f13510c32bd60be0e186156333821bf1))
+* refresh documentation for changes since v3.0.0 ([#846](https://github.com/rknightion/sf2loki/issues/846)) ([8e6dc58](https://github.com/rknightion/sf2loki/commit/8e6dc584c69256502c985c638b015343575b3b6f))
+
 ## [3.0.0](https://github.com/rknightion/sf2loki/compare/v2.2.1...v3.0.0) (2026-12-23)
 
 
