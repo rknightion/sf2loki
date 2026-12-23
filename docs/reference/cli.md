@@ -120,7 +120,7 @@ or an S3 key, GCS object name or Azure blob name ending in `-backfill`. See the
 | `--until DATE` | now | End of the backfill window, `YYYY-MM-DD` (UTC, exclusive). |
 | `--event-types LIST` | named types in config, or discovery if none | Comma-separated ELF EventType names (ASCII letters, digits and underscores), or `'*'` alone to discover types for the selected interval even if names are configured. |
 | `--interval {Daily,Hourly}` | `Daily` | Which ELF interval to backfill (Daily is complete per Salesforce docs). |
-| `--ingest-timestamps` | off | Push at ingest time instead of true event time (event time preserved in structured metadata key `event_time`); skips the default `backfill="true"` label strategy. |
+| `--ingest-timestamps` | off | Push at ingest time instead of the selected row timestamp (preserved in structured metadata key `event_time`); skips the default `backfill="true"` label strategy. |
 | `--concurrency N` | `2` | Maximum open EventLogFiles, including the file being pushed. Each spool rolls to disk after 8 MiB. |
 | `--org NAME` | first configured org | For a multi-org config, which org to backfill. Ignored for single-org configs. |
 | `--dry-run` | off | List the files remaining in the window without downloading, pushing or writing checkpoints. |
@@ -133,7 +133,9 @@ non-positive, backfill sends one entry per batch.
 
 Files are pushed oldest first. In the default label mode, timestamps are sorted within each
 batch rather than across the file. Loki's out-of-order window must allow any regression between
-batches. Use `--ingest-timestamps` for monotonically increasing timestamps instead.
+batches. Use `--ingest-timestamps` for monotonically increasing timestamps instead. See
+[EventLogFile timestamp selection](../sources/eventlogfile.md#how-it-works) for missing or
+unparseable row timestamps.
 
 ```bash
 sf2loki --config config.yaml backfill --since 2026-05-01 --until 2026-06-01 \
