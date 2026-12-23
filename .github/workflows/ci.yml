@@ -84,6 +84,20 @@ jobs:
       - name: Telemetry registry drift
         run: just semconv-check
 
+  # No `needs: changes`: a documentation-only pull request must run this too.
+  docs-check:
+    name: docs check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the docs
+        uses: rknightion/.github/.github/actions/docs-check@00c7da1ee27cfff6f8b8bf63bb4cec91a99414b1 # v1.63.0
+
   docker-build-test:
     name: build image (amd64 smoke)
     needs: [changes]
@@ -224,7 +238,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [changes, gate, docker-build-test, package, helm-chart, helm-render-guard, privacy-sweep, zizmor]
+    needs: [changes, gate, docs-check, docker-build-test, package, helm-chart, helm-render-guard, privacy-sweep, zizmor]
     # contents/pull-requests read: the folded backlog freeze step below lists the pull request's files.
     permissions:
       contents: read
