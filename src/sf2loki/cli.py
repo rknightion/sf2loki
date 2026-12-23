@@ -14,7 +14,7 @@ import uvloop
 from pydantic import ValidationError
 
 from sf2loki import __version__, configdoc
-from sf2loki.app import App
+from sf2loki.app import App, without_telemetry
 from sf2loki.config import EVENT_TYPE_WILDCARD, ConfigError, EventLogFileTypeConfig, load
 from sf2loki.sinks.loki.labels import (
     ALLOWED_LABELS,
@@ -361,7 +361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.check:
         try:
-            App.build(load(args.config))
+            App.build(without_telemetry(load(args.config)))
         # Even unexpected build failures use the config-check exit code, not a traceback.
         except Exception as exc:  # noqa: BLE001
             print(f"config check FAILED: {exc}", file=sys.stderr)

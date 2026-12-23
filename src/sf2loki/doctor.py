@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from sf2loki.app import App
+from sf2loki.app import App, without_telemetry
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
@@ -124,17 +124,9 @@ async def _check_config(config_path: Path | None) -> tuple[Config | None, CheckR
     except ConfigError as exc:
         return None, CheckResult("config", "FAIL", str(exc))
 
-    # Validate the wiring without starting the periodic OTLP exporter. The
-    # original config stays intact for the explicit metrics and traces probes.
-    wiring_cfg = cfg
-    if cfg.service.telemetry.enabled:
-        telemetry = cfg.service.telemetry.model_copy(
-            update={"enabled": False, "traces_enabled": False}
-        )
-        service = cfg.service.model_copy(update={"telemetry": telemetry})
-        wiring_cfg = cfg.model_copy(update={"service": service})
+    # The original config stays intact for the explicit metrics and traces probes.
     try:
-        app = App.build(wiring_cfg)
+        app = App.build(without_telemetry(cfg))
     # Wiring failures belong to the config report, not an escaped exception.
     except Exception as exc:  # noqa: BLE001
         return None, CheckResult("config", "FAIL", str(exc))

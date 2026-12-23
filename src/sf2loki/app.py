@@ -1085,6 +1085,16 @@ class _Acquisition:
     task: asyncio.Task[None]
 
 
+def without_telemetry(cfg: Config) -> Config:
+    """*cfg* with OTLP export off, to validate the wiring without sending anything.
+
+    ``App.build`` starts the periodic metrics exporter, which also sends on exit.
+    """
+    telemetry = cfg.service.telemetry.model_copy(update={"enabled": False, "traces_enabled": False})
+    service = cfg.service.model_copy(update={"telemetry": telemetry})
+    return cfg.model_copy(update={"service": service})
+
+
 class App:
     """The running service: wires implementations and owns process lifecycle."""
 
