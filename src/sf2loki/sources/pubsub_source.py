@@ -237,6 +237,62 @@ class _Bridge:
             await self.release(self.queue.get_nowait())
 
 
+class _TopicRetry:
+    """Retry delays and stream health across one topic task's connections."""
+
+    def __init__(
+        self,
+        topic: str,
+        collector: str,
+        metrics: Metrics,
+        reconnect_delays: tuple[float, float],
+        delivery_limit_delays: tuple[float, float],
+    ) -> None:
+        self._topic = topic
+        self._base_backoff, self._max_backoff = reconnect_delays
+        self._base_limit_backoff, self._max_limit_backoff = delivery_limit_delays
+        self.reset_backoffs()
+        self._attempt = 0
+        self._reconnects = metrics.pubsub_reconnects.labels(topic=topic)
+        self._stream_up = metrics.pubsub_stream_up.labels(topic=topic)
+        self._last_success = metrics.collector_last_success.labels(collector=collector, topic=topic)
+        # Export a down series even if the first subscribe never succeeds (#692).
+        self.mark_down()
+
+    def connecting(self) -> None:
+        if self._attempt > 0:
+            self._reconnects.inc()
+            log.info(
+                "pubsub reconnecting",
+                topic=self._topic,
+                attempt=self._attempt,
+                backoff=self.backoff,
+            )
+        self._attempt += 1
+
+    def record_response(self) -> None:
+        self._last_success.set(time.time())
+        if not self._up:
+            # Only the first response proves this connection healthy.
+            self.reset_backoffs()
+            self._up = True
+            self._stream_up.set(1)
+
+    def mark_down(self) -> None:
+        self._up = False
+        self._stream_up.set(0)
+
+    def reset_backoffs(self) -> None:
+        self.backoff = self._base_backoff
+        self.limit_backoff = self._base_limit_backoff
+
+    def advance_backoff(self) -> None:
+        self.backoff = min(self.backoff * 2, self._max_backoff)
+
+    def advance_limit_backoff(self) -> None:
+        self.limit_backoff = min(self.limit_backoff * 2, self._max_limit_backoff)
+
+
 class PubSubSource:
     """Streaming source that subscribes to Salesforce Pub/Sub topics.
 
@@ -345,10 +401,11 @@ class PubSubSource:
         self._sm_fields = list(sm_fields)
         self._queue_maxsize = queue_maxsize
         self._bridge_max_bytes = bridge_max_bytes
-        self._reconnect_backoff = reconnect_backoff
-        self._max_backoff = max_backoff
-        self._delivery_limit_backoff = delivery_limit_backoff
-        self._delivery_limit_max_backoff = max(delivery_limit_max_backoff, delivery_limit_backoff)
+        self._reconnect_delays = (reconnect_backoff, max_backoff)
+        self._delivery_limit_delays = (
+            delivery_limit_backoff,
+            max(delivery_limit_max_backoff, delivery_limit_backoff),
+        )
         self._metrics = metrics if metrics is not None else Metrics()
         self._topic_discoverer = topic_discoverer
         self._owned_categories = owned_categories
@@ -431,7 +488,7 @@ class PubSubSource:
         failure logs at ERROR and returns [] (explicit topics still subscribe).
         """
         assert self._topic_discoverer is not None
-        delay = self._reconnect_backoff
+        delay, max_delay = self._reconnect_delays
         for attempt in range(1, _DISCOVERY_ATTEMPTS + 1):
             try:
                 topics = await self._topic_discoverer.list_event_stream_topics()
@@ -453,7 +510,7 @@ class PubSubSource:
                     delay=delay,
                 )
                 await asyncio.sleep(delay + _jitter(delay))
-                delay = min(delay * 2, self._max_backoff)
+                delay = min(delay * 2, max_delay)
             else:
                 log.info(
                     "pubsub wildcard discovery candidates before filtering",
@@ -611,6 +668,11 @@ class PubSubSource:
                 # brief awaited put keeps termination deterministic.
                 await queue.put(None)
 
+    def _new_topic_retry(self, topic: str) -> _TopicRetry:
+        return _TopicRetry(
+            topic, self.name, self._metrics, self._reconnect_delays, self._delivery_limit_delays
+        )
+
     async def _run_topic(
         self,
         topic: str,
@@ -637,17 +699,7 @@ class PubSubSource:
         it instead falls back to the configured ``replay_preset`` immediately,
         with an ERROR log and the ``checkpoint_load_errors`` metric.
         """
-        backoff = self._reconnect_backoff
-        limit_backoff = self._delivery_limit_backoff
-        attempt = 0
-        stream_up = self._metrics.pubsub_stream_up.labels(topic=topic)
-        last_healthy_ts = self._metrics.collector_last_success.labels(
-            collector=self.name, topic=topic
-        )
-        # Set stream_up on task start so a topic failing from startup still exports a
-        # series for alerts (#692). The last success stays absent until the first
-        # event or keepalive.
-        stream_up.set(0)
+        retry = self._new_topic_retry(topic)
         replay_id = b""
         preset: int = preset_for("LATEST")
         position_loaded = False
@@ -663,11 +715,11 @@ class PubSubSource:
                             "pubsub checkpoint load failed; retrying",
                             topic=topic,
                             error=repr(exc),
-                            backoff=backoff,
+                            backoff=retry.backoff,
                         )
-                        if await self._sleep_or_stop(stop, backoff):
+                        if await self._sleep_or_stop(stop, retry.backoff):
                             return
-                        backoff = min(backoff * 2, self._max_backoff)
+                        retry.advance_backoff()
                         continue
                     if stored:
                         try:
@@ -703,11 +755,7 @@ class PubSubSource:
                         "pubsub subscribing", topic=topic, preset=preset, resuming=bool(replay_id)
                     )
 
-                if attempt > 0:
-                    self._metrics.pubsub_reconnects.labels(topic=topic).inc()
-                    log.info("pubsub reconnecting", topic=topic, attempt=attempt, backoff=backoff)
-                attempt += 1
-                received = False  # any event/keepalive seen on THIS connection
+                retry.connecting()
                 try:
                     stream = self._client.subscribe(
                         topic,
@@ -717,16 +765,7 @@ class PubSubSource:
                     )
                     async with aclosing(_receive_until_stop(stream, stop)) as events:
                         async for ev in events:
-                            last_healthy_ts.set(time.time())
-                            if not received:
-                                received = True
-                                # Connection proved healthy: reset the backoff so
-                                # recurring mid-stream failures (e.g. the known
-                                # session-expiry churn every few minutes) don't
-                                # ratchet every topic to max_backoff permanently.
-                                backoff = self._reconnect_backoff
-                                limit_backoff = self._delivery_limit_backoff
-                                stream_up.set(1)
+                            retry.record_response()
                             if isinstance(ev, KeepaliveEvent):
                                 if ev.latest_replay_id == replay_id:
                                     continue  # unchanged — avoid checkpoint churn
@@ -744,26 +783,21 @@ class PubSubSource:
                             await bridge.enqueue(entry)  # blocks when full = backpressure
 
                     # Stream ended normally.
-                    stream_up.set(0)
+                    retry.mark_down()
                     if stop.is_set():
                         return
-                    backoff = self._reconnect_backoff  # reset on clean close
-                    limit_backoff = self._delivery_limit_backoff
+                    retry.reset_backoffs()
                     # Brief pause before reconnecting.
-                    if await self._sleep_or_stop(stop, backoff):
+                    if await self._sleep_or_stop(stop, retry.backoff):
                         return
                 # A stream failure reconnects this topic without taking down siblings.
                 except Exception as exc:  # noqa: BLE001
-                    stream_up.set(0)
+                    retry.mark_down()
                     if stop.is_set():
                         return
                     if self._is_delivery_limit_exceeded(exc):
-                        next_backoff = await self._handle_delivery_limit(
-                            topic, exc, limit_backoff, stop
-                        )
-                        if next_backoff is None:
+                        if await self._handle_delivery_limit(topic, exc, retry, stop):
                             return
-                        limit_backoff = next_backoff
                         continue
                     if self._is_invalid_argument(exc) and preset == preset_for("CUSTOM"):
                         # narrowed by _is_invalid_argument's isinstance check
@@ -787,7 +821,7 @@ class PubSubSource:
                                 "replay position (NOT falling back)",
                                 topic=topic,
                                 error=repr(exc),
-                                backoff=backoff,
+                                backoff=retry.backoff,
                             )
                         else:
                             # Trailer confirms corruption, OR no trailer was
@@ -843,21 +877,24 @@ class PubSubSource:
                             "retrying with backoff",
                             topic=topic,
                             error=repr(exc),
-                            backoff=backoff,
+                            backoff=retry.backoff,
                         )
                     else:
                         self._metrics.pubsub_stream_errors.labels(
                             topic=topic, reason=self._generic_error_reason(exc)
                         ).inc()
                         log.warning(
-                            "pubsub stream error", topic=topic, error=repr(exc), backoff=backoff
+                            "pubsub stream error",
+                            topic=topic,
+                            error=repr(exc),
+                            backoff=retry.backoff,
                         )
                     # Back off then reconnect.
-                    if await self._sleep_or_stop(stop, backoff):
+                    if await self._sleep_or_stop(stop, retry.backoff):
                         return
-                    backoff = min(backoff * 2, self._max_backoff)
+                    retry.advance_backoff()
         finally:
-            stream_up.set(0)  # task exiting: this topic is definitionally down
+            retry.mark_down()
             await self._put_sentinel(bridge.queue)
 
     async def _run_managed_topic(
@@ -875,23 +912,12 @@ class PubSubSource:
         """
         assert self._managed_commits is not None  # enforced in __init__
         topic = sub.topic
-        backoff = self._reconnect_backoff
-        limit_backoff = self._delivery_limit_backoff
+        retry = self._new_topic_retry(topic)
         hold_delay = self._hold_reconnect_delay
-        attempt = 0
-        stream_up = self._metrics.pubsub_stream_up.labels(topic=topic)
-        last_healthy_ts = self._metrics.collector_last_success.labels(
-            collector=self.name, topic=topic
-        )
-        stream_up.set(0)
         log.info("pubsub managed subscribing", topic=topic, subscription=sub.name)
         try:
             while not stop.is_set():
-                if attempt > 0:
-                    self._metrics.pubsub_reconnects.labels(topic=topic).inc()
-                    log.info("pubsub reconnecting", topic=topic, attempt=attempt, backoff=backoff)
-                attempt += 1
-                received = False  # any record or keepalive seen on THIS connection
+                retry.connecting()
                 position = b""  # last replay id seen on THIS connection
                 cursor = self._managed_commits.open(topic, self._metrics)
                 held_end = asyncio.Event()
@@ -907,12 +933,7 @@ class PubSubSource:
                         )
                         async with aclosing(_receive_until_stop(stream, stop, held_end)) as events:
                             async for ev in events:
-                                last_healthy_ts.set(time.time())
-                                if not received:
-                                    received = True
-                                    backoff = self._reconnect_backoff
-                                    limit_backoff = self._delivery_limit_backoff
-                                    stream_up.set(1)
+                                retry.record_response()
                                 if isinstance(ev, KeepaliveEvent):
                                     if ev.latest_replay_id == position:
                                         continue  # unchanged: avoid commit churn
@@ -954,7 +975,7 @@ class PubSubSource:
                             hold_delay = min(hold_delay * 2, self._hold_reconnect_max)
 
                     # Stream ended normally, or was ended because its cursor held.
-                    stream_up.set(0)
+                    retry.mark_down()
                     if stop.is_set():
                         return
                     if held_end.is_set():
@@ -964,22 +985,19 @@ class PubSubSource:
                             topic=topic,
                             next_hold_wait=hold_delay,
                         )
-                    backoff = self._reconnect_backoff  # reset on clean close
-                    limit_backoff = self._delivery_limit_backoff
-                    if await self._sleep_or_stop(stop, backoff):
+                    retry.reset_backoffs()
+                    if await self._sleep_or_stop(stop, retry.backoff):
                         return
                 # A stream failure reconnects this topic without taking down siblings.
                 except Exception as exc:  # noqa: BLE001
-                    stream_up.set(0)
+                    retry.mark_down()
                     if stop.is_set():
                         return
                     if self._is_delivery_limit_exceeded(exc):
-                        next_backoff = await self._handle_delivery_limit(
-                            topic, exc, limit_backoff, stop, subscription=sub.name
-                        )
-                        if next_backoff is None:
+                        if await self._handle_delivery_limit(
+                            topic, exc, retry, stop, subscription=sub.name
+                        ):
                             return
-                        limit_backoff = next_backoff
                         continue
                     code = exc.code() if isinstance(exc, grpc.aio.AioRpcError) else None
                     if code in _MANAGED_CONFIG_ERRORS:
@@ -993,20 +1011,23 @@ class PubSubSource:
                             topic=topic,
                             subscription=sub.name,
                             error=repr(exc),
-                            backoff=backoff,
+                            backoff=retry.backoff,
                         )
                     else:
                         self._metrics.pubsub_stream_errors.labels(
                             topic=topic, reason=self._generic_error_reason(exc)
                         ).inc()
                         log.warning(
-                            "pubsub stream error", topic=topic, error=repr(exc), backoff=backoff
+                            "pubsub stream error",
+                            topic=topic,
+                            error=repr(exc),
+                            backoff=retry.backoff,
                         )
-                    if await self._sleep_or_stop(stop, backoff):
+                    if await self._sleep_or_stop(stop, retry.backoff):
                         return
-                    backoff = min(backoff * 2, self._max_backoff)
+                    retry.advance_backoff()
         finally:
-            stream_up.set(0)
+            retry.mark_down()
             await self._put_sentinel(bridge.queue)
 
     async def _end_after_hold(
@@ -1038,15 +1059,12 @@ class PubSubSource:
         self,
         topic: str,
         exc: BaseException,
-        limit_backoff: float,
+        retry: _TopicRetry,
         stop: asyncio.Event,
         *,
         subscription: str | None = None,
-    ) -> float | None:
-        """Record a delivery-limit error and sleep with delivery-limit backoff.
-
-        Returns the next backoff duration, or ``None`` if *stop* fired meanwhile.
-        """
+    ) -> bool:
+        """Record a delivery-limit error and back off; return True if stopped."""
         self._metrics.pubsub_stream_errors.labels(
             topic=topic, reason="delivery_limit_exceeded"
         ).inc()
@@ -1054,7 +1072,7 @@ class PubSubSource:
             "topic": topic,
             "reason": "delivery_limit_exceeded",
             "error": repr(exc),
-            "backoff": limit_backoff,
+            "backoff": retry.limit_backoff,
         }
         if subscription is not None:
             fields["subscription"] = subscription
@@ -1064,9 +1082,10 @@ class PubSubSource:
             "backing off before retrying",
             **fields,
         )
-        if await self._sleep_or_stop(stop, limit_backoff):
-            return None
-        return min(limit_backoff * 2, self._delivery_limit_max_backoff)
+        if await self._sleep_or_stop(stop, retry.limit_backoff):
+            return True
+        retry.advance_limit_backoff()
+        return False
 
     @staticmethod
     def _is_delivery_limit_exceeded(exc: BaseException) -> bool:
