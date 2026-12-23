@@ -439,6 +439,8 @@ async def test_reset_before_any_load_is_a_noop() -> None:
     ("failure", "failures"),
     [
         pytest.param(FakeGcsError(503), 2, id="service-unavailable"),
+        pytest.param(FakeGcsError(429), 2, id="rate-limited"),
+        pytest.param(FakeGcsError(408), 1, id="request-timeout"),
         pytest.param(ConnectionResetError(), 1, id="connection-reset"),
         pytest.param(ServerDisconnectedError(), 1, id="sdk-disconnect"),
     ],
@@ -578,6 +580,8 @@ async def test_recovery_rejects_generation_change_during_body_read(
     "failure",
     [
         pytest.param(FakeGcsError(500), id="internal-error"),
+        pytest.param(FakeGcsError(429), id="rate-limited"),
+        pytest.param(FakeGcsError(408), id="request-timeout"),
         pytest.param(ConnectionResetError(), id="connection-reset"),
         pytest.param(ClientPayloadError(), id="sdk-payload"),
     ],
