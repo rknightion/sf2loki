@@ -338,7 +338,8 @@ real `Coordinator` with zero changes to sources, sink, or state:
   lost CAS returns HTTP 409 (the race signal itself) and there is no separate pause-then-verify
   step. Staleness is judged on each replica's own monotonic clock against `resourceVersion`
   changes, not the Lease's wall-clock `renewTime` — so cross-host clock skew can't cause a
-  premature or delayed takeover.
+  premature or delayed takeover. The holder ends its own leadership on the same kind of clock,
+  before a standby's wait can finish.
 - **`S3LeaseCoordinator` / `GcsLeaseCoordinator`** - elect a leader on a separate
   object using S3 ETags or GCS generations as conditional-write tokens. The observer
   times how long the version stays unchanged, not when the leader says it expires.

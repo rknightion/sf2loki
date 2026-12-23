@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import respx
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 
 from sf2loki.app import App
 from sf2loki.cli import main
@@ -301,6 +302,54 @@ def test_check_ok_returns_zero(tmp_path: Path, capsys: pytest.CaptureFixture[str
     rc = main(["--config", str(_valid_config(tmp_path)), "--check"])
     assert rc == 0
     assert "OK" in capsys.readouterr().out
+
+
+def test_check_starts_no_telemetry_exporter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[object] = []
+
+    def record_exporter(*args: object, **kwargs: object) -> None:
+        started.append(args)
+        raise RuntimeError("no exporter in this test")
+
+    monkeypatch.setattr(OTLPMetricExporter, "__init__", record_exporter)
+    path = _valid_config(tmp_path)
+    with path.open("a") as stream:
+        stream.write("""
+service:
+  telemetry:
+    enabled: true
+    endpoint: http://otlp.example/v1/metrics
+    auth: none
+""")
+
+    rc = main(["--config", str(path), "--check"])
+
+    assert started == []
+    assert rc == 0
+    assert "OK" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("enabled", "code"), [("true", 2), ("false", 0)])
+def test_check_rejects_a_zero_export_interval_when_telemetry_is_on(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], enabled: str, code: int
+) -> None:
+    """The exporter refuses this value, and --check no longer builds one."""
+    path = _valid_config(tmp_path)
+    with path.open("a") as stream:
+        stream.write(f"""
+service:
+  telemetry:
+    enabled: {enabled}
+    endpoint: http://otlp.example/v1/metrics
+    auth: none
+    export_interval: 0s
+""")
+
+    assert main(["--config", str(path), "--check"]) == code
+    if code:
+        assert "export_interval" in capsys.readouterr().err
 
 
 def test_check_fails_on_missing_secret(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

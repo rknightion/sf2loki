@@ -1073,6 +1073,7 @@ class _StartupInfo:
     pubsub_topics: list[str]
     eventlog_objects: list[str]
     eventlogfile_event_types: list[str]
+    apexlog_enabled: bool
     sink_url: str
     limits_enabled: bool
 
@@ -1083,6 +1084,16 @@ class _Acquisition:
 
     stop: asyncio.Event
     task: asyncio.Task[None]
+
+
+def without_telemetry(cfg: Config) -> Config:
+    """*cfg* with OTLP export off, to validate the wiring without sending anything.
+
+    ``App.build`` starts the periodic metrics exporter, which also sends on exit.
+    """
+    telemetry = cfg.service.telemetry.model_copy(update={"enabled": False, "traces_enabled": False})
+    service = cfg.service.model_copy(update={"telemetry": telemetry})
+    return cfg.model_copy(update={"service": service})
 
 
 class App:
@@ -1452,6 +1463,7 @@ class App:
                 pubsub_topics=agg_topics,
                 eventlog_objects=agg_objects,
                 eventlogfile_event_types=agg_elf,
+                apexlog_enabled=any(o.sources.apexlog.enabled for o in resolved),
                 sink_url=redact_url_userinfo(cfg.sink.loki.url),
                 limits_enabled=any(o.salesforce.limits.enabled for o in resolved),
             ),
@@ -1468,6 +1480,7 @@ class App:
             pubsub_topics=s.pubsub_topics if s else [],
             eventlog_objects=s.eventlog_objects if s else [],
             eventlogfile_event_types=s.eventlogfile_event_types if s else [],
+            apexlog=s.apexlog_enabled if s else False,
             sink=s.sink_url if s else "",
             org_limit_metrics=s.limits_enabled if s else False,
             log_level=self._cfg.service.log_level,

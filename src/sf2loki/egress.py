@@ -143,8 +143,12 @@ class EgressGovernor:
         )
 
     async def start(self) -> None:
-        """Load the persisted day counter; a date mismatch resets to today/0."""
-        self._date = self._utcnow().date()
+        """Load the persisted day counter; a date mismatch resets to today/0.
+
+        Runs on every leadership win, so a day that passed on standby must also
+        re-arm the one-shot warnings.
+        """
+        self._maybe_rollover()
         self._used = 0
         if self._budget > 0:
             raw = await self._state.load(BUDGET_KEY)

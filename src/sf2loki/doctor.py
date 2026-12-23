@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from sf2loki.app import App
+from sf2loki.app import App, without_telemetry
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import (
     EVENT_TYPE_WILDCARD,
@@ -124,17 +124,9 @@ async def _check_config(config_path: Path | None) -> tuple[Config | None, CheckR
     except ConfigError as exc:
         return None, CheckResult("config", "FAIL", str(exc))
 
-    # Validate the wiring without starting the periodic OTLP exporter. The
-    # original config stays intact for the explicit metrics and traces probes.
-    wiring_cfg = cfg
-    if cfg.service.telemetry.enabled:
-        telemetry = cfg.service.telemetry.model_copy(
-            update={"enabled": False, "traces_enabled": False}
-        )
-        service = cfg.service.model_copy(update={"telemetry": telemetry})
-        wiring_cfg = cfg.model_copy(update={"service": service})
+    # The original config stays intact for the explicit metrics and traces probes.
     try:
-        app = App.build(wiring_cfg)
+        app = App.build(without_telemetry(cfg))
     # Wiring failures belong to the config report, not an escaped exception.
     except Exception as exc:  # noqa: BLE001
         return None, CheckResult("config", "FAIL", str(exc))
@@ -816,7 +808,9 @@ def _probe_state_config(state: StateConfig) -> StateConfig:
             update={"blob_name": f"{state.azure.blob_name}{STATE_PROBE_SUFFIX}"}
         )
         return state.model_copy(update={"azure": probe_azure})
-    return state
+    if state.store in {"file", "configmap"}:
+        return state  # checked by their own functions, which never write the document
+    raise ConfigError(f"doctor has no safe probe for state.store {state.store!r}")
 
 
 def _state_object_target(probe: StateConfig) -> str:
@@ -838,9 +832,9 @@ async def _check_state_object(state: StateConfig) -> CheckResult:
     across runs — cheap (a few bytes) and harmless since it never shares a
     key with real checkpoint data; ``commit`` reuses/updates it idempotently.
     """
-    probe_cfg = _probe_state_config(state)
-    target = _state_object_target(probe_cfg)
     try:
+        probe_cfg = _probe_state_config(state)
+        target = _state_object_target(probe_cfg)
         store = build_store(probe_cfg)
     except ConfigError as exc:
         return CheckResult("state", "FAIL", str(exc))
@@ -1351,8 +1345,10 @@ async def _check_limits(
     client = LimitsClient(sf, tokens, http_client)
     try:
         limits = await client.fetch()
-    except LimitsError as exc:
-        return CheckResult("limits", "FAIL", f"org limits fetch failed: {exc}")
+    # The client lets transport errors, bad JSON (a ValueError) and a refused token refresh through.
+    except (LimitsError, AuthError, httpx.HTTPError, ValueError) as exc:
+        reason = str(exc) or type(exc).__name__
+        return CheckResult("limits", "FAIL", f"org limits fetch failed: {reason}")
 
     parts: list[str] = []
     warn = False

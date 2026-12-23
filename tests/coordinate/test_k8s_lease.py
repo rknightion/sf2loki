@@ -401,6 +401,31 @@ async def test_adapter_round_trips_transitions_with_resource_version(
     assert (created.resource_version, taken.resource_version) == ("11", "12")
 
 
+async def test_adapter_never_advertises_a_shorter_lease_than_the_holder_keeps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The API stores whole seconds. Rounding 2.5 down would let a standby take
+    over while the holder still counts itself as leader."""
+    sdk = ModuleType("kubernetes_asyncio")
+    sdk.client = SimpleNamespace(
+        V1Lease=SimpleNamespace, V1ObjectMeta=SimpleNamespace, V1LeaseSpec=SimpleNamespace
+    )
+    monkeypatch.setitem(sys.modules, "kubernetes_asyncio", sdk)
+
+    class Api:
+        async def create_namespaced_lease(self, namespace: str, body: SimpleNamespace):
+            body.metadata.resource_version = "11"
+            return body
+
+        async def replace_namespaced_lease(self, name: str, namespace: str, body: SimpleNamespace):
+            return body
+
+    adapter = _RealLeaseAdapter(Api(), _cfg())
+    created = await adapter.create_lease(_LeaseBody("A", _BASE, 2.5, None, transitions=1))
+    renewed = await adapter.replace_lease(_LeaseBody("A", _BASE, 2.5, "11", transitions=1))
+    assert (created.duration, renewed.duration) == (3.0, 3.0)
+
+
 async def test_acquire_takes_over_lease_with_null_renew_time_and_duration() -> None:
     """A pre-existing Lease with a null renewTime/duration is treated as
     expired/claimable -- not a crash, and not a doomed ``create_lease`` call
@@ -804,12 +829,14 @@ async def test_hold_tolerates_transient_api_error_then_surrenders_past_duration(
     unreachable — assume the lease lapsed and surrender."""
     adapter = FakeLeaseAdapter()
     clock = FakeClock()
-    coord = _coord(adapter, holder="B", utcnow=clock.utcnow, sleep=ScriptedSleep())
+    mono = FakeMonotonic()
+    coord = _coord(adapter, holder="B", utcnow=clock.utcnow, sleep=ScriptedSleep(), monotonic=mono)
     acquired = await coord._acquire(asyncio.Event())
     assert acquired is not None
 
     def jump_past_duration() -> None:
         clock.advance(31)  # > lease_duration (30)
+        mono.advance(31)
 
     coord._sleep = ScriptedSleep([jump_past_duration])  # type: ignore[assignment]
 
@@ -820,6 +847,122 @@ async def test_hold_tolerates_transient_api_error_then_surrenders_past_duration(
     stop = asyncio.Event()
 
     await coord._hold(stop, acquired)  # returns => surrendered after duration of failure
+
+
+@pytest.mark.parametrize("wall_step", [-3600, 3600], ids=["back", "forward"])
+async def test_outage_expiry_ignores_wall_clock_steps(
+    monkeypatch: pytest.MonkeyPatch, wall_step: int
+) -> None:
+    """A standby can take over 30 elapsed seconds after the last good write.
+
+    The holder must be gone before then, but one failed renewal is not enough
+    to end its leadership, whatever the wall clock does.
+    """
+    adapter = FakeLeaseAdapter()
+    wall = FakeClock()
+    mono = FakeMonotonic()
+    stop = asyncio.Event()
+    lost_at: list[float] = []
+    stepped = False
+
+    async def sleep(seconds: float) -> None:
+        nonlocal stepped
+        wall.advance(seconds if stepped else wall_step)
+        stepped = True
+        mono.advance(seconds)
+        if mono.now >= 60:
+            stop.set()  # bounds the run when the holder never lets go
+
+    async def unreachable(body: _LeaseBody) -> _Lease:
+        raise FakeApiException(status=500)
+
+    async def on_acquire() -> None:
+        pass
+
+    async def on_lose() -> None:
+        lost_at.append(mono.now)
+        stop.set()
+
+    monkeypatch.setattr(adapter, "replace_lease", unreachable)
+    coord = _coord(adapter, utcnow=wall.utcnow, sleep=sleep, monotonic=mono)
+    await coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
+
+    assert len(lost_at) == 1
+    assert 20 <= lost_at[0] < 30
+
+
+async def test_late_renewal_does_not_keep_leadership(monkeypatch: pytest.MonkeyPatch) -> None:
+    """While a renewal is in flight the lease can lapse, so the fence must close
+    without waiting for the reply, and a late reply must not reopen it."""
+    adapter = FakeLeaseAdapter()
+    mono = FakeMonotonic()
+    stop = asyncio.Event()
+    replace = adapter.replace_lease
+    leading_in_flight: list[bool] = []
+
+    async def slow_replace(body: _LeaseBody) -> _Lease:
+        mono.advance(30)
+        leading_in_flight.append(coord.is_leader)
+        return await replace(body)
+
+    async def on_acquire() -> None:
+        coord.check_fence()
+
+    async def on_lose() -> None:
+        assert not stop.is_set(), "a late renewal must demote before another wait"
+        stop.set()
+
+    monkeypatch.setattr(adapter, "replace_lease", slow_replace)
+    coord = _coord(adapter, sleep=ScriptedSleep([None, stop.set]), monotonic=mono)
+    await coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop)
+
+    assert leading_in_flight == [False]
+
+
+async def test_hung_renewal_ends_leadership(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = FakeLeaseAdapter()
+    stop = asyncio.Event()
+
+    async def hang(body: _LeaseBody) -> _Lease:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def on_acquire() -> None:
+        pass
+
+    async def on_lose() -> None:
+        stop.set()
+
+    monkeypatch.setattr(adapter, "replace_lease", hang)
+    # The request limit is a real timeout, so this test uses the real clock and a tiny lease.
+    coord = K8sLeaseCoordinator(
+        K8sLeaseConfig(
+            lease_duration=timedelta(milliseconds=100), renew_interval=timedelta(milliseconds=10)
+        ),
+        holder="B",
+        api_factory=RecordingApiFactory(adapter),  # type: ignore[arg-type]
+    )
+    await asyncio.wait_for(coord.run(on_acquire=on_acquire, on_lose=on_lose, stop=stop), timeout=5)
+    assert stop.is_set()
+
+
+async def test_claim_confirmed_after_expiry_does_not_lead(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = FakeLeaseAdapter()
+    mono = FakeMonotonic()
+    stop = asyncio.Event()
+    create = adapter.create_lease
+
+    async def slow_create(body: _LeaseBody) -> _Lease:
+        mono.advance(30)
+        return await create(body)
+
+    async def unexpected_callback() -> None:
+        pytest.fail("the lease had lapsed before the claim was confirmed")
+
+    monkeypatch.setattr(adapter, "create_lease", slow_create)
+    coord = _coord(adapter, sleep=ScriptedSleep([stop.set]), monotonic=mono)
+    await coord.run(on_acquire=unexpected_callback, on_lose=unexpected_callback, stop=stop)
+    assert not coord.is_leader
 
 
 async def test_hold_surrenders_immediately_when_lease_deleted() -> None:

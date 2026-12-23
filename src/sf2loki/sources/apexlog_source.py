@@ -214,6 +214,8 @@ class ApexLogSource:
                 )
                 return
 
+            # Any listing that worked ends the run of failures, even an empty one.
+            self._consecutive_failures = 0
             seen = set(window)
             new_logs = [m for m in page if m.id and m.id not in seen]
             if not new_logs:
@@ -334,7 +336,6 @@ class ApexLogSource:
                 yield self._build_entry(payload, watermark, ckpt, body, skip_reason)
                 emitted_any = True
                 self._metrics.apexlog_logs_ingested.inc()
-                self._consecutive_failures = 0
 
             if len(page) < _PAGE_LIMIT:
                 break

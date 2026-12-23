@@ -19,7 +19,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args
 
 import cramjam
 import httpx
@@ -1183,6 +1183,37 @@ def test_probe_state_config_suffixes_gcs_object_not_real_object() -> None:
     assert probe.gcs.bucket == state.gcs.bucket
 
 
+@pytest.mark.asyncio
+async def test_store_without_a_probe_is_reported_and_never_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sf2loki.config import StateConfig
+
+    # model_copy skips validation, so this is a store that config gained and doctor did not.
+    state = StateConfig().model_copy(update={"store": "future-store"})
+    fake_store = _FakeCheckpointStore()
+    monkeypatch.setattr(doctor_module, "build_store", lambda cfg: fake_store)
+
+    result = await doctor_module._check_state_object(state)
+
+    assert fake_store.committed == []
+    assert result.status == "FAIL"
+    assert "future-store" in result.detail
+
+
+def test_every_state_store_has_a_probe_that_spares_the_real_document() -> None:
+    """Fails when config gains a store that doctor has no safe probe for."""
+    from sf2loki.config import StateConfig
+
+    checked_without_a_write = {"file", "configmap"}  # own checks, never _check_state_object
+    stores = get_args(StateConfig.model_fields["store"].annotation)
+    assert {"file", "s3"} <= set(stores)
+    for store in stores:
+        state = StateConfig().model_copy(update={"store": store})
+        probe = doctor_module._probe_state_config(state)
+        assert (probe == state) is (store in checked_without_a_write), store
+
+
 def test_probe_state_config_leaves_file_backend_unchanged() -> None:
     from sf2loki.config import StateConfig
 
@@ -2125,6 +2156,38 @@ async def test_limits_warns_when_remaining_low(
 
     assert rc == 0  # WARN, not FAIL
     assert "WARN" in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(httpx.ConnectError("no route"), id="cannot-connect"),
+        pytest.param(httpx.ConnectTimeout(""), id="timeout-without-message"),
+        pytest.param(httpx.Response(200, text="<html>maintenance</html>"), id="not-json"),
+        pytest.param(httpx.Response(200, json=["unexpected"]), id="json-of-another-shape"),
+        pytest.param(httpx.Response(401), id="token-refresh-refused"),
+    ],
+)
+@respx.mock
+async def test_limits_failure_keeps_the_rest_of_the_report(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    answer: httpx.Response | Exception,
+) -> None:
+    token = httpx.Response(200, json={"access_token": "tok", "instance_url": INSTANCE_URL})
+    respx.post(TOKEN_URL).mock(side_effect=[token, httpx.Response(400, json={"error": "denied"})])
+    _mock_describe_ok()
+    _mock_loki_ok()
+    respx.get(LIMITS_URL).mock(side_effect=[answer])
+
+    rc = await run_doctor(_write_yaml(base_config()), json_output=True)
+
+    assert rc == 1
+    rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["checks"]}
+    assert rows["limits"]["status"] == "FAIL"
+    assert rows["limits"]["detail"].removeprefix("org limits fetch failed: ")
+    assert rows["loki"]["status"] == "PASS"
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,7 @@ def test_startup_log_lists_enabled_sources() -> None:
         sources={
             "pubsub": {"enabled": True, "topics": ["/event/LoginEventStream"]},
             "eventlogfile": {"enabled": True, "event_types": ["Report"]},
+            "apexlog": {"enabled": True},
         }
     )
     app = App.build(cfg)
@@ -47,6 +48,7 @@ def test_startup_log_lists_enabled_sources() -> None:
     entry = starting[0]
     assert entry["pubsub_topics"] == ["/event/LoginEventStream"]
     assert entry["eventlogfile_event_types"] == ["Report"]
+    assert entry["apexlog"] is True
     assert "loki:3100" in entry["sink"]
 
 
@@ -122,3 +124,4 @@ def test_startup_log_reports_no_sources() -> None:
     assert starting[0]["pubsub_topics"] == []
     assert starting[0]["eventlog_objects"] == []
     assert starting[0]["eventlogfile_event_types"] == []
+    assert starting[0]["apexlog"] is False

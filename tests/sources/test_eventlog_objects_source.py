@@ -619,6 +619,31 @@ async def test_soql_error_skips_cycle_without_raising(
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_empty_poll_ends_a_run_of_failures(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from sf2loki.salesforce.soql_client import SoqlClient
+
+    failure = httpx.Response(500, text="Internal Server Error")
+    empty = httpx.Response(200, json={"records": [], "done": True})
+    respx.get(_query_url()).mock(side_effect=[failure, failure, empty, failure, failure])
+    store = FileCheckpointStore(tmp_path / "state.json")
+
+    async with httpx.AsyncClient() as client:
+        soql = SoqlClient(make_sf_cfg(), FakeTokenProvider(), client)
+        source = EventLogObjectsSource(make_elo_cfg(), soql, sm_fields=[], poll_once=True)
+        with caplog.at_level(logging.WARNING, logger=eventlog_objects_source.__name__):
+            for _ in range(5):
+                assert [e async for e in source.events(store, asyncio.Event())] == []
+
+    records = [r for r in caplog.records if r.name == eventlog_objects_source.__name__]
+    assert [r.levelname for r in records] == ["WARNING"] * 4
+    counts = [r.getMessage().split(" consecutive")[0][-1] for r in records]
+    assert counts == ["1", "2", "1", "2"]
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_throttled_aborts_rest_of_cycle(
     tmp_path: pytest.TempPathFactory,
 ) -> None:

@@ -238,6 +238,39 @@ async def test_budget_warns_once_at_80_percent_and_rearms_on_rollover() -> None:
         assert len(warns) == 1
 
 
+@pytest.mark.parametrize("next_day", [False, True], ids=["same-day", "after-midnight"])
+@pytest.mark.parametrize("action", ["drop", "pause"])
+async def test_reacquired_leadership_warns_again_only_on_a_new_day(
+    action: str, *, next_day: bool
+) -> None:
+    """The pipeline calls start() on every leadership win, on the same governor."""
+    utc = FixedUTC(_DAY1)
+    gov = _gov(
+        _egress(daily_byte_budget=1000, budget_action=action),
+        FakeState(),
+        Metrics(),
+        clock=FakeClock(),
+        utcnow=utc,
+    )
+
+    async def reach_the_limit() -> list[str]:
+        stop = asyncio.Event()
+        with structlog.testing.capture_logs() as logs:
+            await gov.start()
+            await gov.record(1, 1000)
+            admit = asyncio.create_task(gov.admit(1, 10, stop))
+            await asyncio.sleep(0)
+            stop.set()
+            await admit
+        return [entry["event"] for entry in logs]
+
+    first = await reach_the_limit()
+    assert len(first) == 2  # the 80% warning and the exhausted message
+    if next_day:
+        utc.dt = _DAY2
+    assert await reach_the_limit() == (first if next_day else [])
+
+
 # ---------------------------------------------------------------------------
 # Budget action: drop vs pause
 
