@@ -90,6 +90,24 @@ async def test_fetch_retries_once_on_401() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_fetch_reports_second_401_as_limits_error() -> None:
+    route = respx.get(LIMITS_URL).mock(
+        side_effect=[httpx.Response(401), httpx.Response(401, text="replacement rejected")]
+    )
+
+    async with httpx.AsyncClient() as http:
+        client = LimitsClient(make_cfg(), FakeTokenProvider(), http)
+        with pytest.raises(LimitsError, match="HTTP 401 — replacement rejected"):
+            await client.fetch()
+
+    assert [call.request.headers["Authorization"] for call in route.calls] == [
+        "Bearer tok",
+        "Bearer tok-refreshed",
+    ]
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_fetch_raises_on_non_2xx() -> None:
     respx.get(LIMITS_URL).mock(return_value=httpx.Response(500, text="boom"))
 

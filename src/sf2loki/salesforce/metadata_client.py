@@ -11,6 +11,7 @@ import httpx
 
 from sf2loki.auth.jwt_auth import TokenProvider
 from sf2loki.config import SalesforceConfig
+from sf2loki.salesforce._rest import get_with_token_refresh
 
 
 class MetadataClient:
@@ -36,12 +37,7 @@ class MetadataClient:
         """
         tok = await self._tokens.token()
         url = f"{tok.instance_url}/services/data/v{self._cfg.api_version}/sobjects/"
-        headers = {"Authorization": f"Bearer {tok.value}"}
-        response = await self._client.get(url, headers=headers)
-        if response.status_code == 401:
-            self._tokens.invalidate(tok)
-            tok = await self._tokens.token()
-            response = await self._client.get(url, headers={"Authorization": f"Bearer {tok.value}"})
+        response, _ = await get_with_token_refresh(self._client, self._tokens, tok, url)
         response.raise_for_status()
         names = {str(s.get("name", "")) for s in response.json().get("sobjects", [])}
         streams = {name for name in names if name.endswith("EventStream")}
