@@ -72,6 +72,11 @@ coordinate:
     # kubeconfig: ~/.kube/config   # omit for in-cluster config; set for out-of-cluster dev
 ```
 
+The Lease and ConfigMap checkpoint clients use their own `kubeconfig` settings, including
+in `doctor`. Setting one does not configure the other: if you omit either setting, that
+client uses in-cluster configuration. Check that every replica points to the same Lease
+and checkpoint objects.
+
 - Optimistic concurrency uses the Lease's `resourceVersion`: a lost update returns HTTP
   409, so no extra read is needed to decide who won. Before starting the pipeline,
   sf2loki checks that the write response confirms its holder and epoch.
@@ -93,6 +98,9 @@ coordinate:
   Without a separate `kubeconfig`, the coordinator also needs the mounted Kubernetes API
   token. Helm enables that mount for `k8s_lease` by default. Do not set
   `serviceAccount.automount: false` for an in-cluster Lease client.
+- `doctor` reads the configured Lease and dry-runs an update if it exists, or a create if
+  it is missing. A passing check does not verify the other write permission. With file
+  checkpoints, a missing Lease fails the check instead of testing create.
 
 ### `s3_lease` - S3 object lease
 
