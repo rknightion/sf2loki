@@ -116,6 +116,9 @@ class ApexLogSource:
         self._metrics = metrics if metrics is not None else Metrics()
         # Replaced for each poll cycle by ``events``.
         self._collection = Collection(self._metrics, self.name)
+        # Keys whose unreadable value is already counted: it stays stored until
+        # a push commits over it, and every poll until then reads it again.
+        self._bad_checkpoints: set[str] = set()
         self._poll_once = poll_once
         self._consecutive_failures = 0
         self._deferred_lookback: str | None = None
@@ -158,8 +161,12 @@ class ApexLogSource:
         lookback_start = None
         if watermark_datetime(watermark) is not None:
             self._deferred_lookback = None
+            self._bad_checkpoints.discard(_CHECKPOINT_KEY)
         else:
             if raw is not None:
+                if _CHECKPOINT_KEY not in self._bad_checkpoints:
+                    self._bad_checkpoints.add(_CHECKPOINT_KEY)
+                    self._metrics.checkpoint_load_errors.labels(collector=self.name).inc()
                 _log.warning(
                     "apexlog: stored watermark %r invalid; falling back to lookback (%s)",
                     watermark,

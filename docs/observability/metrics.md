@@ -159,7 +159,7 @@ for how the health rules handle missing telemetry.
 | `sf2loki_pubsub_managed_commits` | Counter | `topic`, `outcome` | Managed-subscription replay commits: `sent` (written to the stream), `confirmed` or `failed` (Salesforce's commit response) |
 | `sf2loki_pubsub_managed_held` | Counter | `topic`, `reason` | Records on a managed subscription that were not delivered (`dropped`, `undecodable` or `filtered`) and so hold its server-side cursor until the next reconnect, which sf2loki forces (see [Alerts](alerts.md#managed-subscription-cursor-held)) |
 | `sf2loki_pubsub_decode_stalls` | Counter | per topic | Topics stuck making zero progress — consecutive batches at 100% decode failure, or repeated schema-fetch failures |
-| `sf2loki_checkpoint_load_errors` | Counter | per collector | Pub/Sub stored replay IDs that failed to decode and fell back to a replay preset |
+| `sf2loki_checkpoint_load_errors` | Counter | per collector | Unreadable stored checkpoints that fell back to a replay preset (Pub/Sub) or the lookback window (SOQL-polled objects, EventLogFile, ApexLog). A value that stays stored counts once, not once per poll. |
 | `sf2loki_auth_refreshes` | Counter | (none) | Total Salesforce OAuth token refreshes |
 | `sf2loki_auth_errors` | Counter | (none) | Total Salesforce auth errors |
 | `sf2loki_schema_cache_size` | Gauge | (none) | Avro schemas in the codec cache |

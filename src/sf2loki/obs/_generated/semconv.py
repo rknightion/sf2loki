@@ -188,7 +188,7 @@ SF2LOKI_CHECKPOINT_LOAD_ERRORS = Metric(
     name="sf2loki_checkpoint_load_errors",
     instrument="counter",
     unit="",
-    description="Stored checkpoint values that failed to load/decode and fell back to a replay preset / lookback, per source",
+    description="Unreadable stored checkpoints that fell back to a replay preset (Pub/Sub) or the lookback (polling sources), per source",
     attributes=(
         "io.m7kni.exporter.collector.name",
         "org",
