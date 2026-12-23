@@ -113,13 +113,6 @@ async def test_unreadable_checkpoint_counted_once_and_not_as_poll_error(
 
     await store.commit(key, _BAD)
     await cycle()
-    assert (
-        metrics.registry.get_sample_value(
-            "sf2loki_soql_poll_errors_total",
-            {"io.m7kni.exporter.collector.name": collector, "object": obj},
-        )
-        is None
-    )  # every Salesforce call succeeded
     await cycle()  # nothing rewrote the value, so it is still the same fault
     assert loads() == 1.0
 
@@ -128,6 +121,23 @@ async def test_unreadable_checkpoint_counted_once_and_not_as_poll_error(
     await store.commit(key, _BAD)
     await cycle()
     assert loads() == 2.0  # a value that goes bad again is a new fault
+
+    await store.delete(key)
+    await cycle()
+    assert loads() == 2.0  # the missing key is not a fault
+
+    await store.commit(key, "")  # an empty stored value is corrupt, not missing
+    await cycle()
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_soql_poll_errors_total",
+            {"io.m7kni.exporter.collector.name": collector, "object": obj},
+        )
+        is None
+    )  # every Salesforce call succeeded
+    assert loads() == 3.0  # corruption after absence is a new fault
+    await cycle()
+    assert loads() == 3.0  # consecutive corruption is still one fault
 
 
 @pytest.mark.parametrize(

@@ -301,6 +301,7 @@ class EventLogObjectsSource:
         # --- 1. Resolve watermark + id window ---
         raw = await state.load(key)
         if raw is None:
+            self._bad_checkpoints.discard(key)
             watermark = ""
             window: list[str] = []
         else:
