@@ -179,11 +179,6 @@ class EventLogObjectsSource:
         # -> ERROR + a metric, since that means the tiebreak/escape itself
         # can't make progress (a permanent halt), not just a busy poll.
         self._stall_boundaries: dict[str, str] = {}
-        # Per-key cache of the last (watermark, window) -> serialized
-        # checkpoint JSON (issue #69): reused verbatim when unchanged (e.g. a
-        # run of consecutive dropped rows with no Id and no valid timestamp),
-        # avoiding a wasted re-serialization of the up-to-500-entry id window.
-        self._checkpoint_cache: dict[str, tuple[str, tuple[str, ...], str]] = {}
         # Precompiled redaction/filter pipeline (empty when no transforms).
         self._transforms = compile_rules(
             cfg.transforms, salt=transform_salt, source=self.name, metrics=self._metrics
@@ -498,7 +493,7 @@ class EventLogObjectsSource:
                 continue
             group_end = index + 1 == len(records) or records[index + 1].timestamp != timestamp
             if snapshot is None or weight >= next_snapshot_at or group_end:
-                value = self._checkpoint_value(key, window, watermark, big_object=True)
+                value = self._checkpoint_value(window, watermark, big_object=True)
                 snapshot = CheckpointToken(key=key, value=value)
                 next_snapshot_at = 2 * weight
                 dirty = False
@@ -530,7 +525,7 @@ class EventLogObjectsSource:
 
         if not self._keep_record(obj, record, record_id):
             return None, watermark, window
-        checkpoint = CheckpointToken(key=key, value=self._checkpoint_value(key, window, watermark))
+        checkpoint = CheckpointToken(key=key, value=self._checkpoint_value(window, watermark))
         entry = self._build_entry(
             obj, record, timestamp or watermark_datetime(watermark), checkpoint
         )
@@ -581,30 +576,18 @@ class EventLogObjectsSource:
         )
 
     def _checkpoint_value(
-        self, key: str, window: list[str], watermark: str, *, big_object: bool = False
+        self, window: list[str], watermark: str, *, big_object: bool = False
     ) -> str:
-        """Serialize the checkpoint JSON, reusing the previous string verbatim
-        when (watermark, window) is unchanged since the last call for *key*
-        (issue #69) — avoids re-serializing the up-to-500-entry id window when
-        nothing actually changed (e.g. consecutive rows with no Id and no
-        valid timestamp).
-        """
+        """Serialize the checkpoint JSON."""
         if big_object:
             return json.dumps({"last_ts": watermark, "ids": [], "event_identifiers": window})
-
-        window_t = tuple(window)
-        cached = self._checkpoint_cache.get(key)
-        if cached is not None and cached[0] == watermark and cached[1] == window_t:
-            return cached[2]
-        value = json.dumps({"ids": window, "last_ts": watermark}, sort_keys=True)
-        self._checkpoint_cache[key] = (watermark, window_t, value)
-        return value
+        return json.dumps({"ids": window, "last_ts": watermark}, sort_keys=True)
 
     def _checkpoint_only_entry(
         self, key: str, watermark: str, window: list[str], *, big_object: bool = False
     ) -> LogEntry:
         """Advance a filtered/sampled tail through the FIFO queue without a log line."""
-        value = self._checkpoint_value(key, window, watermark, big_object=big_object)
+        value = self._checkpoint_value(window, watermark, big_object=big_object)
         return LogEntry(
             timestamp=datetime.now(UTC),
             labels={},

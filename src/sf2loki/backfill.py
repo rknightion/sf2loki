@@ -335,7 +335,7 @@ async def _push_with_retry(sink: LokiSink, batch: Batch, metrics: Metrics) -> bo
                 log.error(msg)
                 print(msg, file=sys.stderr)
                 return False
-            await asyncio.sleep(min(backoff, _RETRY_BACKOFF_MAX))
+            await asyncio.sleep(backoff)
             backoff = min(backoff * 2, _RETRY_BACKOFF_MAX)
             continue
         except PermanentSinkError as exc:

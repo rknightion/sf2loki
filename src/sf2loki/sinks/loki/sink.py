@@ -13,7 +13,7 @@ import base64
 import gzip
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx
 import tenacity
@@ -491,7 +491,3 @@ class _TransientError(Exception):
     def __init__(self, message: str, *, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
-
-
-def __getattr__(name: str) -> Any:
-    raise AttributeError(name)

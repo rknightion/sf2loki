@@ -801,10 +801,6 @@ async def _drain_with_grace(awaitable: Awaitable[None], stop: asyncio.Event, gra
                 await stop_waiter
 
 
-def _build_state(cfg: Config, *, exclusive_lock: bool = True) -> CheckpointStore:
-    return build_store(cfg.state, exclusive_lock=exclusive_lock)
-
-
 def _format_failing_duration(seconds: float) -> str:
     """Human-short duration for the /readyz degradation body ('17m' / '45s')."""
     return f"{int(seconds // 60)}m" if seconds >= 60 else f"{int(seconds)}s"
@@ -1074,7 +1070,6 @@ def _org_auth_degraded_check(
 class _StartupInfo:
     """Summary of what the app is configured to run, for the startup banner."""
 
-    orgs: list[str]
     pubsub_topics: list[str]
     eventlog_objects: list[str]
     eventlogfile_event_types: list[str]
@@ -1178,7 +1173,7 @@ class App:
         # file-lease HA pair sharing the state volume the flock either crash-loops
         # the promoted standby (where it propagates) or is a silent no-op (NFS
         # local_lock) — either way it doesn't fit the HA topology it ships with.
-        state = _build_state(cfg, exclusive_lock=cfg.coordinate.type == "noop")
+        state = build_store(cfg.state, exclusive_lock=cfg.coordinate.type == "noop")
 
         # Leadership coordinator: noop (standalone, always leader) or a real
         # active-passive coordinator. The fence is wired into the state store
@@ -1454,7 +1449,6 @@ class App:
             tracing=tracing,
             start_tracing=start_tracing,
             startup=_StartupInfo(
-                orgs=[o.name for o in resolved],
                 pubsub_topics=agg_topics,
                 eventlog_objects=agg_objects,
                 eventlogfile_event_types=agg_elf,
