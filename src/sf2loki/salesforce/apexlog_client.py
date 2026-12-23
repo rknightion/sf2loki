@@ -14,11 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Buffer, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import SupportsFloat, SupportsIndex, cast
 
 import httpx
 
@@ -29,6 +28,7 @@ from sf2loki.salesforce.soql_client import (
     SoqlClient,
     SoqlError,
     SoqlThrottledError,
+    as_int,
     escape_soql_string,
     is_salesforce_id,
     to_soql_datetime_literal,
@@ -60,17 +60,6 @@ class ApexLogError(Exception):
 
 class ApexLogThrottledError(ApexLogError):
     """Raised on a 403 REQUEST_LIMIT_EXCEEDED — back off until the next poll."""
-
-
-def _as_int(value: object) -> int:
-    """Coerce a Salesforce numeric field to int, tolerating floats / None."""
-    if value is None:
-        return 0
-    try:
-        # Attempt the conversion without changing which types float() accepts at runtime.
-        return int(float(cast("str | Buffer | SupportsFloat | SupportsIndex", value)))
-    except TypeError, ValueError:
-        return 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,13 +145,13 @@ class ApexLogClient:
                     ApexLogMeta(
                         id=log_id,
                         log_user_id=str(r.get("LogUserId", "")),
-                        log_length=_as_int(r.get("LogLength")),
+                        log_length=as_int(r.get("LogLength")),
                         operation=str(r.get("Operation", "")),
                         request=str(r.get("Request", "")),
                         status=str(r.get("Status", "")),
                         start_time=str(r.get("StartTime", "")),
                         application=str(r.get("Application", "")),
-                        duration_ms=_as_int(r.get("DurationMilliseconds")),
+                        duration_ms=as_int(r.get("DurationMilliseconds")),
                         location=str(r.get("Location", "")),
                     )
                 )

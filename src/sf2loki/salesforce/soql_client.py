@@ -6,8 +6,9 @@ Ref: docs/sources/eventlog-objects.md.
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Buffer
 from datetime import UTC, datetime
+from typing import SupportsFloat, SupportsIndex, cast
 
 import httpx
 
@@ -59,6 +60,22 @@ def escape_soql_string(value: str) -> str:
 def is_salesforce_id(value: str) -> bool:
     """Check the ASCII shape of a 15- or 18-character Salesforce record Id."""
     return re.fullmatch(r"[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?", value) is not None
+
+
+def as_int(value: object) -> int:
+    """Coerce a Salesforce numeric field to int, tolerating floats / float-strings.
+
+    Salesforce serialises ``Sequence``/``LogFileLength`` as JSON numbers that decode
+    to floats (e.g. ``12899.0``), so a naive ``int(str(v))`` raises on the ``.0``.
+    Missing/unparseable values map to 0.
+    """
+    if value is None:
+        return 0
+    try:
+        # Attempt the conversion without changing which types float() accepts at runtime.
+        return int(float(cast("str | Buffer | SupportsFloat | SupportsIndex", value)))
+    except TypeError, ValueError:
+        return 0
 
 
 def to_soql_datetime_literal(value: str) -> str:

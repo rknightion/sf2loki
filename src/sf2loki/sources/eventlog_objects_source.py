@@ -60,6 +60,7 @@ from sf2loki.salesforce.soql_client import (
     to_soql_datetime_literal,
 )
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
+from sf2loki.sources._watermark import watermark_datetime
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
 
@@ -92,23 +93,6 @@ def select_clause(obj: EventLogObjectConfig) -> str:
             seen.add(lowered)
             selected.append(field)
     return ", ".join(selected)
-
-
-def _is_valid_watermark(value: str) -> bool:
-    """True when *value* parses as an ISO-8601-ish datetime (SF ``+0000`` included)."""
-    return _watermark_datetime(value) is not None
-
-
-def _watermark_datetime(value: str) -> datetime | None:
-    """Parse a watermark string to an aware datetime, or None if unparseable."""
-    if not value:
-        return None
-    try:
-        # Do not widen parsing to accept Z as a date/time separator.
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
-    except ValueError:
-        return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _parse_checkpoint(raw: str, *, big_object: bool = False) -> tuple[str, list[str]]:
@@ -195,11 +179,6 @@ class EventLogObjectsSource:
         # -> ERROR + a metric, since that means the tiebreak/escape itself
         # can't make progress (a permanent halt), not just a busy poll.
         self._stall_boundaries: dict[str, str] = {}
-        # Per-key cache of the last (watermark, window) -> serialized
-        # checkpoint JSON (issue #69): reused verbatim when unchanged (e.g. a
-        # run of consecutive dropped rows with no Id and no valid timestamp),
-        # avoiding a wasted re-serialization of the up-to-500-entry id window.
-        self._checkpoint_cache: dict[str, tuple[str, tuple[str, ...], str]] = {}
         # Precompiled redaction/filter pipeline (empty when no transforms).
         self._transforms = compile_rules(
             cfg.transforms, salt=transform_salt, source=self.name, metrics=self._metrics
@@ -308,7 +287,7 @@ class EventLogObjectsSource:
             # instant for both the query and the DESC response-bound check.
             settled_before = cutoff.replace(microsecond=cutoff.microsecond // 1000 * 1000)
 
-        if _is_valid_watermark(watermark):
+        if watermark_datetime(watermark) is not None:
             self._settled_starts.pop(key, None)
         else:
             if raw is not None:
@@ -492,7 +471,7 @@ class EventLogObjectsSource:
         stop: asyncio.Event,
     ) -> Iterator[LogEntry]:
         """Emit forward-only snapshots of the processed prefix of each timestamp."""
-        timestamp = _watermark_datetime(watermark)
+        timestamp = watermark_datetime(watermark)
         snapshot: CheckpointToken | None = None
         # JSON key bytes are within a constant factor of this weight, even
         # with escaping. Include the durable prefix: doubling just the new
@@ -514,7 +493,7 @@ class EventLogObjectsSource:
                 continue
             group_end = index + 1 == len(records) or records[index + 1].timestamp != timestamp
             if snapshot is None or weight >= next_snapshot_at or group_end:
-                value = self._checkpoint_value(key, window, watermark, big_object=True)
+                value = self._checkpoint_value(window, watermark, big_object=True)
                 snapshot = CheckpointToken(key=key, value=value)
                 next_snapshot_at = 2 * weight
                 dirty = False
@@ -537,7 +516,7 @@ class EventLogObjectsSource:
     ) -> tuple[LogEntry | None, str, list[str]]:
         """Advance the ASC cursor from the original record before shaping."""
         ts_field_val = _ts_of(record, obj.timestamp_field)
-        timestamp = _watermark_datetime(ts_field_val)
+        timestamp = watermark_datetime(ts_field_val)
         record_id = _id_of(record)
         if record_id:
             window = [*window, record_id][-_MAX_CARRIED_IDS:]
@@ -546,9 +525,9 @@ class EventLogObjectsSource:
 
         if not self._keep_record(obj, record, record_id):
             return None, watermark, window
-        checkpoint = CheckpointToken(key=key, value=self._checkpoint_value(key, window, watermark))
+        checkpoint = CheckpointToken(key=key, value=self._checkpoint_value(window, watermark))
         entry = self._build_entry(
-            obj, record, timestamp or _watermark_datetime(watermark), checkpoint
+            obj, record, timestamp or watermark_datetime(watermark), checkpoint
         )
         return entry, watermark, window
 
@@ -597,30 +576,18 @@ class EventLogObjectsSource:
         )
 
     def _checkpoint_value(
-        self, key: str, window: list[str], watermark: str, *, big_object: bool = False
+        self, window: list[str], watermark: str, *, big_object: bool = False
     ) -> str:
-        """Serialize the checkpoint JSON, reusing the previous string verbatim
-        when (watermark, window) is unchanged since the last call for *key*
-        (issue #69) — avoids re-serializing the up-to-500-entry id window when
-        nothing actually changed (e.g. consecutive rows with no Id and no
-        valid timestamp).
-        """
+        """Serialize the checkpoint JSON."""
         if big_object:
             return json.dumps({"last_ts": watermark, "ids": [], "event_identifiers": window})
-
-        window_t = tuple(window)
-        cached = self._checkpoint_cache.get(key)
-        if cached is not None and cached[0] == watermark and cached[1] == window_t:
-            return cached[2]
-        value = json.dumps({"ids": window, "last_ts": watermark}, sort_keys=True)
-        self._checkpoint_cache[key] = (watermark, window_t, value)
-        return value
+        return json.dumps({"ids": window, "last_ts": watermark}, sort_keys=True)
 
     def _checkpoint_only_entry(
         self, key: str, watermark: str, window: list[str], *, big_object: bool = False
     ) -> LogEntry:
         """Advance a filtered/sampled tail through the FIFO queue without a log line."""
-        value = self._checkpoint_value(key, window, watermark, big_object=big_object)
+        value = self._checkpoint_value(window, watermark, big_object=big_object)
         return LogEntry(
             timestamp=datetime.now(UTC),
             labels={},
@@ -707,7 +674,7 @@ class EventLogObjectsSource:
                 async for row in self._drain_big_object_tie(obj, page, boundary_keys, stop):
                     collect(row)
                 boundary_keys.clear()
-                if upper == _watermark_datetime(watermark):
+                if upper == watermark_datetime(watermark):
                     break  # The inclusive lower boundary was just drained.
             else:
                 for row in page:
@@ -729,7 +696,7 @@ class EventLogObjectsSource:
         page_keys: set[str] = set()
         async for record in self._soql.query(soql):
             identifier = _event_identifier_of(record)
-            timestamp = _watermark_datetime(_ts_of(record, obj.timestamp_field))
+            timestamp = watermark_datetime(_ts_of(record, obj.timestamp_field))
             if timestamp is None or (page and timestamp > page[-1].timestamp):
                 raise SoqlError("Big Object DESC page has an invalid or out-of-order timestamp")
             if identifier in page_keys:
