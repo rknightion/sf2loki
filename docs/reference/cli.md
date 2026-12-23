@@ -161,8 +161,16 @@ Upgrading does not relabel those records or reset backfill checkpoints. If you d
 replay that history, new pushes use the new label set and can duplicate records across
 streams.
 
-A real run prints a summary on exit (files processed, rows attempted/pushed/dropped/delivery-unknown,
-bytes pushed, API calls used, elapsed time).
+A real run reports progress on stderr as each event type starts and each file finishes.
+Check the summary on stdout even if the command exits with `0`. A listing or download error
+stops that type, not the run. The summary marks the result as `partial`. Check stderr and
+rerun the same window to resume from the saved checkpoints. Failed event type discovery
+exits with `1`. Successful discovery with no types or no remaining files exits with `0`.
+
+`bytes_attempted` counts UTF-8 log line bytes before the sink applies line limits or retries.
+`bytes_pushed` counts encoded request body bytes that Loki acknowledged, including any
+successful parts of split batches. Retries can repeat an acknowledged part. The two counters
+measure different data, so their difference does not tell you how many bytes were lost.
 
 ### Preview a historical window
 

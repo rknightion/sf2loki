@@ -35,6 +35,7 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import sys
 import time
 from collections import deque
@@ -225,6 +226,20 @@ def _warn_retention(since: datetime, ingest_timestamps: bool) -> None:
         print(msg, file=sys.stderr)
 
 
+class _ListingBoundary(EventLogFileError):
+    """Local pagination diagnostic, safe to show in full."""
+
+
+def _failure_detail(exc: EventLogFileError | AuthError) -> str:
+    # Remote errors can contain response bodies, file IDs or OAuth details.
+    if isinstance(exc, _ListingBoundary):
+        return str(exc)
+    if isinstance(exc, AuthError):
+        return "Salesforce authentication failed"
+    status = re.search(r"\bHTTP [0-9]{3}\b", str(exc))
+    return status[0] if status else "Salesforce request or CSV processing failed"
+
+
 async def _resolve_event_types(
     cfg: Config,
     client: EventLogFileClient,
@@ -242,8 +257,8 @@ async def _resolve_event_types(
             return list(dict.fromkeys(configured))
     try:
         return await client.list_event_types(interval)
-    except EventLogFileError as exc:
-        print(f"{_LOG_PREFIX}: EventType discovery failed: {exc}", file=sys.stderr)
+    except (EventLogFileError, AuthError) as exc:
+        print(f"{_LOG_PREFIX}: EventType discovery failed: {_failure_detail(exc)}", file=sys.stderr)
         return None
 
 
@@ -454,13 +469,17 @@ async def _process_files(run: _Run, event_type: _EventType, files: list[EventLog
             try:
                 ok = await _process_file(run, event_type, file_meta, rows, await task)
             except EventLogFileError as exc:
-                msg = f"{_LOG_PREFIX}: download of {file_meta.id} ({event_type.name}) failed: {exc}"
-                log.error(msg)
-                print(msg, file=sys.stderr)
+                print(f"{_LOG_PREFIX}: download failed: {_failure_detail(exc)}", file=sys.stderr)
                 return _STOP_TYPE
             if not ok:
                 return _ABORT_RUN
 
+            print(
+                f"{_LOG_PREFIX}: files={run.stats.files_processed} "
+                f"rows_attempted={run.stats.rows_attempted}",
+                file=sys.stderr,
+                flush=True,
+            )
             await rows.aclose()
             window.popleft()
             del rows, task  # Drop the task's first-row result before starting a replacement.
@@ -555,7 +574,7 @@ async def _list_pages(
             return
         if last_date <= lower_date:
             # A full page at one CreatedDate cannot advance an inclusive query.
-            raise EventLogFileError(
+            raise _ListingBoundary(
                 f"a full page ({page_size} files) shares one CreatedDate boundary; "
                 "increase sources.eventlogfile.page_size to fully list this window"
             )
@@ -564,8 +583,8 @@ async def _list_pages(
         seen = {f.id for created, f in ordered if created == last_date}
 
 
-async def _process_event_type(run: _Run, name: str) -> bool:
-    """Backfill one EventType; return False only if delivery must abort the run."""
+async def _process_event_type(run: _Run, name: str) -> str:
+    """Keep a stopped type distinct from a complete type and a fatal push failure."""
     key, cursor = await _load_type_cursor(
         run.store, run.interval, name, run.org_name, run.legacy_fallback
     )
@@ -588,10 +607,11 @@ async def _process_event_type(run: _Run, name: str) -> bool:
             async for files in pages:
                 outcome = await _process_files(run, event_type, files)
                 if outcome != _CONTINUE:
-                    return outcome == _STOP_TYPE
+                    return outcome
     except EventLogFileError as exc:
-        print(f"{_LOG_PREFIX}: listing {name} stopped: {exc}", file=sys.stderr)
-    return True
+        print(f"{_LOG_PREFIX}: listing stopped: {_failure_detail(exc)}", file=sys.stderr)
+        return _STOP_TYPE
+    return _CONTINUE
 
 
 @dataclass
@@ -665,14 +685,8 @@ async def _preview_backfill(
                     created = parse_created(meta.created_date)
                     created_utc = created.astimezone(UTC) if created is not None else None
                     estimate.add(1, meta.length, created_utc, created_utc)
-        except AuthError:
-            print(
-                f"{_LOG_PREFIX}: listing {event_type} stopped: Salesforce authentication failed",
-                file=sys.stderr,
-            )
-            complete = False
-        except EventLogFileError as exc:
-            print(f"{_LOG_PREFIX}: listing {event_type} stopped: {exc}", file=sys.stderr)
+        except (EventLogFileError, AuthError) as exc:
+            print(f"{_LOG_PREFIX}: listing stopped: {_failure_detail(exc)}", file=sys.stderr)
             complete = False
         estimates[event_type] = estimate.report()
         total.add(
@@ -711,7 +725,8 @@ async def _preview_backfill(
     return 0 if complete else 1
 
 
-def _print_summary(stats: _RunStats, metrics: Metrics, elapsed: float) -> None:
+def _print_summary(stats: _RunStats, metrics: Metrics, elapsed: float, status: str) -> None:
+    accepted_bytes = int(metrics.registry.sum_samples("sf2loki_loki_bytes_pushed_total"))
     dropped = _dropped_from_metrics(metrics)
     pushed = stats.rows_disposed - dropped
     # A failed push may have delivered part of a split. The sink only finalises
@@ -719,9 +734,10 @@ def _print_summary(stats: _RunStats, metrics: Metrics, elapsed: float) -> None:
     unknown = stats.rows_attempted - stats.rows_disposed
     print(
         f"{_LOG_PREFIX} summary: files={stats.files_processed} rows_pushed={pushed} "
-        f"rows_dropped={dropped} bytes_pushed={stats.bytes_attempted} "
-        f"api_calls={stats.api_calls} elapsed={elapsed:.1f}s "
-        f"rows_attempted={stats.rows_attempted} rows_delivery_unknown={unknown}"
+        f"rows_dropped={dropped} bytes_pushed={accepted_bytes} "
+        f"bytes_attempted={stats.bytes_attempted} api_calls={stats.api_calls} "
+        f"elapsed={elapsed:.1f}s rows_attempted={stats.rows_attempted} "
+        f"rows_delivery_unknown={unknown} - {status}"
     )
 
 
@@ -821,14 +837,7 @@ async def run_backfill(
         tokens = TokenProvider(cfg.salesforce, sf_http, metrics=metrics)
         client = EventLogFileClient(cfg.salesforce, tokens, sf_http, metrics=metrics)
         if dry_run:
-            try:
-                resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
-            except AuthError:
-                print(
-                    f"{_LOG_PREFIX}: EventType discovery failed: Salesforce authentication failed",
-                    file=sys.stderr,
-                )
-                resolved_types = None
+            resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
             return await _preview_backfill(
                 client,
                 store,
@@ -914,10 +923,36 @@ async def run_backfill(
         t0 = time.monotonic()
         exit_code = 0
         resolved_types = await _resolve_event_types(cfg, client, event_types, interval)
-        for event_type in resolved_types or []:
-            if not await _process_event_type(run, event_type):
-                exit_code = 1
-                break
+        if resolved_types is None:
+            status = "discovery failed"
+            exit_code = 1
+        elif not resolved_types:
+            status = "no event types discovered"
+        else:
+            incomplete = 0
+            total = len(resolved_types)
+            for index, event_type in enumerate(resolved_types, 1):
+                print(
+                    f"{_LOG_PREFIX}: type={index}/{total}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                outcome = await _process_event_type(run, event_type)
+                if outcome == _ABORT_RUN:
+                    status = "aborted after Loki push failures"
+                    exit_code = 1
+                    break
+                if outcome == _STOP_TYPE:
+                    incomplete += 1
+            else:
+                if incomplete:
+                    status = (
+                        f"partial: listing or download stopped for {incomplete} of {total} types"
+                    )
+                elif run.stats.files_processed:
+                    status = "complete"
+                else:
+                    status = "no remaining files in the window after checkpoints"
 
-    _print_summary(run.stats, metrics, time.monotonic() - t0)
+    _print_summary(run.stats, metrics, time.monotonic() - t0, status)
     return exit_code
