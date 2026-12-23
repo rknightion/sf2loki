@@ -82,6 +82,11 @@ coordinate:
   leader's `renewTime` (wall-clock) is written for observability/`kubectl describe` but
   never read back for staleness math, so cross-host clock skew can't cause a premature
   or delayed takeover.
+- The leader times its own lease the same way, from just before its last confirmed write.
+  If the Kubernetes API is unreachable or hangs, it stops leading after `renew_interval`
+  plus half of `lease_duration` (25s with the values above). That is before a standby can
+  take over, and leaves time to retry one failed renewal. Hosts must still have comparable
+  elapsed clock rates.
 - The pod's ServiceAccount needs `get`/`update` (scoped to `ha.leaseName`) and `create`
   on `leases` in the coordinator's namespace - see [Kubernetes](kubernetes.md#high-availability)
   for the Helm chart HA configuration and RBAC rules.

@@ -14,6 +14,10 @@ unlike the file lease, no pause-then-verify re-read is needed after a
 contested write. The write response must confirm the holder and the expected
 ``leaseTransitions`` epoch before any work starts.
 
+The holder judges its own lease on the same kind of clock. It counts from just
+before its last confirmed write, so its count always starts before a standby's,
+and it stops leading before ``lease_duration`` is up (see ``_valid_until_from``).
+
 This module mirrors ``coordinate/file_lease.py``'s ``run`` → ``_acquire`` →
 ``_hold`` → ``_pause`` loop shape, injected ``utcnow``/``sleep``, and
 ``check_fence``/``is_leader``/``holder`` surface.
@@ -31,14 +35,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
-import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from sf2loki.coordinate._object_lease import _elapsed_time
 from sf2loki.coordinate.base import StateFenceError
 from sf2loki.obs.logging import get_logger
 
@@ -144,8 +149,9 @@ class K8sLeaseCoordinator:
 
     ``utcnow`` supplies the wall clock written into the lease's ``renewTime``
     (injected in tests) — it is never read back for expiry math (GH #51);
-    ``monotonic`` supplies the observer's own clock that IS used for expiry,
-    via the ``observedTime`` pattern (see ``_observe``); ``sleep`` performs
+    ``monotonic`` supplies this process's elapsed clock that IS used for expiry,
+    both to watch another holder (the ``observedTime`` pattern, see
+    ``_observe``) and to end our own leadership; ``sleep`` performs
     the interval waits (injected so tests never sleep for real). ``holder``
     is the ``holderIdentity`` written into the lease — the app derives
     ``hostname-pid`` when config and ``$HOSTNAME`` are both blank.
@@ -166,7 +172,7 @@ class K8sLeaseCoordinator:
         holder: str | None = None,
         utcnow: Callable[[], datetime] = _default_utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-        monotonic: Callable[[], float] = time.monotonic,
+        monotonic: Callable[[], float] = _elapsed_time,
         api_factory: K8sApiFactory | None = None,
         epoch_floor: Callable[[], int | None] | None = None,
     ) -> None:
@@ -188,6 +194,9 @@ class K8sLeaseCoordinator:
         self._api_factory = api_factory
         self._api: _LeaseApi | None = None
         self._is_leader: bool = False
+        # When our own claim lapses on the elapsed clock. Set by every confirmed
+        # write, and only read while ``_is_leader`` is set.
+        self._valid_until: float = math.inf
         # observedTime bookkeeping (GH #51): the resource_version we last saw
         # and the monotonic time at which we first saw it — never reset by
         # wall-clock reads, only by an actual observed content change.
@@ -199,7 +208,7 @@ class K8sLeaseCoordinator:
 
     @property
     def is_leader(self) -> bool:
-        return self._is_leader
+        return self._is_leader and self._monotonic() < self._valid_until
 
     def check_fence(self) -> None:
         """Raise :class:`StateFenceError` unless this instance currently leads.
@@ -207,7 +216,7 @@ class K8sLeaseCoordinator:
         Wired into the checkpoint store as a pre-commit fence so a stale
         leader cannot advance checkpoints after losing the lease.
         """
-        if not self._is_leader:
+        if not self.is_leader:
             raise StateFenceError(
                 f"refusing checkpoint commit: {self._holder} does not hold the "
                 f"lease {self._cfg.namespace}/{self._cfg.name} (leadership lost) — "
@@ -330,6 +339,7 @@ class K8sLeaseCoordinator:
             raise self._epoch_error("Lease has no resourceVersion; cannot make a conditional claim")
         transitions = self._next_epoch(lease)
         body = _LeaseBody(self._holder, self._utcnow(), self._duration, version, transitions)
+        valid_until = self._valid_until_from(self._monotonic())
         try:
             if lease is None:
                 acquired = await self._require_api.create_lease(body)
@@ -347,6 +357,10 @@ class K8sLeaseCoordinator:
                 f"claim response did not confirm holder and epoch {transitions}"
             )
         self._epoch = transitions
+        if self._monotonic() >= valid_until:
+            log.warning("k8s lease claim was confirmed too late; standing by", holder=self._holder)
+            return None
+        self._valid_until = valid_until
         return acquired
 
     def _next_epoch(self, lease: _Lease | None) -> int:
@@ -393,6 +407,17 @@ class K8sLeaseCoordinator:
     # ------------------------------------------------------------------
     # Hold / renew
 
+    def _valid_until_from(self, started: float) -> float:
+        """When a claim or renewal sent at *started* stops counting as leadership.
+
+        A standby waits the full ``lease_duration`` from when it sees the write,
+        which cannot be before *started*. Stopping halfway between the second
+        renewal attempt and that point leaves a margin for clocks that run at
+        slightly different rates, and still allows one failed renewal
+        (config requires ``renew_interval < lease_duration / 2``).
+        """
+        return started + self._renew + self._duration / 2
+
     async def _hold(self, stop: asyncio.Event, acquired: _Lease) -> None:
         """Renew the lease until leadership is lost or stop fires.
 
@@ -400,39 +425,53 @@ class K8sLeaseCoordinator:
         ``resource_version`` seeds the first renew, so we skip an opening
         read — the create/replace that won leadership already handed it to us.
         """
-        last_ok = self._utcnow()
         resource_version = acquired.resource_version
+        next_renewal = self._monotonic() + self._renew
         while not stop.is_set():
-            if await self._pause(self._renew, stop):
+            delay = min(next_renewal, self._valid_until) - self._monotonic()
+            if await self._pause(max(0.0, delay), stop):
                 return
-            now = self._utcnow()
-            # Re-read before renewing, but never adopt a version we did not
-            # write. A recreated Lease may even have the same holder and epoch.
-            try:
-                lease = await self._read()
-            # An unreadable Lease permits only a CAS using the last verified version.
-            except Exception as exc:  # noqa: BLE001
+            started = self._monotonic()
+            remaining = self._valid_until - started
+            if remaining <= 0:
                 log.warning(
-                    "cannot read k8s lease before renew; using last version", error=str(exc)
+                    "k8s lease not renewed in time; surrendering",
+                    holder=self._holder,
                 )
-            else:
-                if (
-                    lease is None
-                    or lease.resource_version != resource_version
-                    or not self._confirms_epoch(lease, self._epoch)
-                ):
-                    log.warning("k8s lease lost or changed; surrendering", epoch=self._epoch)
-                    return
+                return
+            next_renewal = started + self._renew
             try:
-                renewed = await self._require_api.replace_lease(
-                    _LeaseBody(
-                        holder=self._holder,
-                        renew_time=now,
-                        duration=self._duration,
-                        resource_version=resource_version,
-                        transitions=self._epoch,
+                # Half the time left, so a request that hangs leaves room for another.
+                async with asyncio.timeout(remaining / 2):
+                    # Re-read before renewing, but never adopt a version we did not
+                    # write. A recreated Lease may even have the same holder and epoch.
+                    try:
+                        lease = await self._read()
+                    # An unreadable Lease permits only a CAS using the last verified version.
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "cannot read k8s lease before renew; using last version",
+                            error=str(exc),
+                        )
+                    else:
+                        if (
+                            lease is None
+                            or lease.resource_version != resource_version
+                            or not self._confirms_epoch(lease, self._epoch)
+                        ):
+                            log.warning(
+                                "k8s lease lost or changed; surrendering", epoch=self._epoch
+                            )
+                            return
+                    renewed = await self._require_api.replace_lease(
+                        _LeaseBody(
+                            holder=self._holder,
+                            renew_time=self._utcnow(),
+                            duration=self._duration,
+                            resource_version=resource_version,
+                            transitions=self._epoch,
+                        )
                     )
-                )
             # Classify adapter failures here so an API fault follows the lease surrender policy.
             except Exception as exc:  # noqa: BLE001
                 status = _status(exc)
@@ -452,24 +491,20 @@ class K8sLeaseCoordinator:
                         holder=self._holder,
                     )
                     return
-                # Can't reach the API. Tolerate transient failures, but if
-                # we've been unable to renew for a full lease_duration the
-                # lease has (or will have) expired for everyone — assume
-                # we've lost it.
-                if (now - last_ok).total_seconds() >= self._duration:
-                    log.warning(
-                        "k8s lease renewal failing past lease_duration; surrendering",
-                        holder=self._holder,
-                        error=str(exc),
-                    )
-                    return
-                log.warning("k8s lease renewal failed; will retry", error=str(exc))
+                # Can't reach the API. Tolerate transient failures until our
+                # claim lapses, which the next pass checks.
+                log.warning(
+                    "k8s lease renewal failed; will retry", error=str(exc) or type(exc).__name__
+                )
             else:
                 if not self._confirms_epoch(renewed, self._epoch):
                     log.warning("k8s lease renewal did not confirm epoch; surrendering")
                     return
+                if self._monotonic() >= self._valid_until:
+                    log.warning("k8s lease renewal was confirmed too late; surrendering")
+                    return
                 resource_version = renewed.resource_version
-                last_ok = now
+                self._valid_until = self._valid_until_from(started)
 
     # ------------------------------------------------------------------
     # Timing helper
@@ -560,7 +595,7 @@ class _RealLeaseAdapter:
             spec=client.V1LeaseSpec(
                 holder_identity=body.holder,
                 renew_time=body.renew_time,
-                lease_duration_seconds=int(body.duration),
+                lease_duration_seconds=math.ceil(body.duration),
                 lease_transitions=body.transitions,
             ),
         )
@@ -577,7 +612,7 @@ class _RealLeaseAdapter:
             spec=client.V1LeaseSpec(
                 holder_identity=body.holder,
                 renew_time=body.renew_time,
-                lease_duration_seconds=int(body.duration),
+                lease_duration_seconds=math.ceil(body.duration),
                 lease_transitions=body.transitions,
             ),
         )
