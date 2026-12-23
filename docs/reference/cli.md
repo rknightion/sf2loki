@@ -75,6 +75,10 @@ routing. The probe checks backend acceptance, not Salesforce field mapping.
 If Loki returns HTTP 400 for a probe with structured metadata, `doctor` tries the same line once
 without metadata. A bare line that succeeds in this case still produces a Loki FAIL.
 
+The `permissions` check describes EventLogFile only when that source is enabled. When
+SOQL-polled objects are enabled, it also probes the first configured object and any other
+objects with explicit fields or a level field.
+
 `doctor` prints a PASS/WARN/FAIL table and exits `1` if anything FAILed, `0` otherwise (WARNs are
 fine). Invalid configuration or org selection exits `2`. Checks that need a failed dependency
 report SKIP; one org's authentication failure does not stop the other orgs or the shared checks.

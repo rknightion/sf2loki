@@ -74,10 +74,14 @@ separately with configs that point directly to the old and new backfill targets.
 ## Checkpoint value shapes
 
 `state set KEY VALUE` stores VALUE as an opaque string, and `state show` prints it unchanged.
-The command does not validate it. A Pub/Sub value that cannot be decoded falls back to the
-configured `replay_preset`, or to `LATEST` if the preset is `CUSTOM`. The polling sources accept
-a bare timestamp with an empty id window. An invalid polling watermark logs a warning and falls
-back to the lookback window, which can replay records. See the
+The command does not validate it. A Pub/Sub value that is not valid base64 or decodes to an empty
+replay id logs an error and falls back to the configured `replay_preset`, or to `LATEST` if the
+preset is `CUSTOM`. Before upgrading, check stored Pub/Sub values for invalid base64 or empty replay
+ids and restore valid checkpoints. Otherwise the fallback can change where ingestion
+resumes. `LATEST` skips events between the saved position and the new subscription; `EARLIEST` can
+replay retained events. The polling sources accept a bare timestamp with an empty id window. An
+invalid polling watermark logs a warning and falls back to the lookback window, which can replay
+records. See the
 [checkpoint load error counter](../observability/metrics.md#instruments) for how these fallbacks
 are counted.
 Timestamps are ISO 8601 in UTC, such as `2026-05-01T12:00:00Z`. All ids below are synthetic.
