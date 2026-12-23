@@ -592,6 +592,8 @@ class EventLogFileSource:
             if key not in self._bad_checkpoints:
                 self._bad_checkpoints.add(key)
                 self._metrics.checkpoint_load_errors.labels(collector=self.name).inc()
+        else:
+            self._bad_checkpoints.discard(key)
 
         # "current" is the carried checkpoint in effect BEFORE the next file is
         # processed; it starts as the pre-cycle checkpoint loaded above.

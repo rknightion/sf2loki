@@ -193,6 +193,8 @@ class ApexLogSource:
                     watermark,
                     self._cfg.lookback,
                 )
+            else:
+                self._bad_checkpoints.discard(_CHECKPOINT_KEY)
             lookback_start = self._deferred_lookback or (
                 datetime.now(UTC) - self._cfg.lookback
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
