@@ -128,6 +128,26 @@ async def test_401_invalidates_and_retries_with_fresh_token() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_query_reports_second_401_as_soql_error() -> None:
+    url = "https://x.my.salesforce.com/services/data/v60.0/query"
+    query = "SELECT Id FROM Account"
+    route = respx.get(url, params={"q": query}).mock(
+        side_effect=[httpx.Response(401), httpx.Response(401, text="replacement rejected")]
+    )
+
+    async with httpx.AsyncClient() as http:
+        client = SoqlClient(make_cfg(), FakeTokenProvider(), http)
+        with pytest.raises(SoqlError, match="HTTP 401 — replacement rejected"):
+            await anext(client.query(query))
+
+    assert [call.request.headers["Authorization"] for call in route.calls] == [
+        "Bearer tok",
+        "Bearer tok-refreshed",
+    ]
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_500_raises_soql_error() -> None:
     """A 500 response raises SoqlError with status and body info."""
     instance_url = "https://x.my.salesforce.com"
