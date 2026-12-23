@@ -808,7 +808,9 @@ def _probe_state_config(state: StateConfig) -> StateConfig:
             update={"blob_name": f"{state.azure.blob_name}{STATE_PROBE_SUFFIX}"}
         )
         return state.model_copy(update={"azure": probe_azure})
-    return state
+    if state.store in {"file", "configmap"}:
+        return state  # checked by their own functions, which never write the document
+    raise ConfigError(f"doctor has no safe probe for state.store {state.store!r}")
 
 
 def _state_object_target(probe: StateConfig) -> str:
@@ -830,9 +832,9 @@ async def _check_state_object(state: StateConfig) -> CheckResult:
     across runs — cheap (a few bytes) and harmless since it never shares a
     key with real checkpoint data; ``commit`` reuses/updates it idempotently.
     """
-    probe_cfg = _probe_state_config(state)
-    target = _state_object_target(probe_cfg)
     try:
+        probe_cfg = _probe_state_config(state)
+        target = _state_object_target(probe_cfg)
         store = build_store(probe_cfg)
     except ConfigError as exc:
         return CheckResult("state", "FAIL", str(exc))
