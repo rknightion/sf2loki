@@ -54,6 +54,8 @@ log = get_logger(__name__)
 # include/exclude globs and category ownership.
 TOPIC_WILDCARD = "*"
 
+_CHECKPOINT_PREFIX = "pubsub:"
+
 # Attempts made to discover wildcard topics before falling back to the explicit
 # topic list (with an ERROR log — a transient discovery failure must not
 # silently shrink the subscription set for the process lifetime).
@@ -294,6 +296,19 @@ class PubSubSource:
     """
 
     name: str = "pubsub"
+
+    @staticmethod
+    def record_checkpoint_metric(
+        key: str, _value: str, metrics: Metrics, org_label: dict[str, str]
+    ) -> bool:
+        """Record the commit time for a stored replay ID; return whether the key matched."""
+        if not key.startswith(_CHECKPOINT_PREFIX):
+            return False
+        topic = key.removeprefix(_CHECKPOINT_PREFIX)
+        metrics.last_replay_commit_ts.labels(topic=topic, **org_label).set(
+            datetime.now(UTC).timestamp()
+        )
+        return True
 
     def __init__(
         self,
@@ -641,7 +656,7 @@ class PubSubSource:
             while not stop.is_set():
                 if not position_loaded:
                     try:
-                        stored = await state.load(f"pubsub:{topic}")
+                        stored = await state.load(f"{_CHECKPOINT_PREFIX}{topic}")
                     # Retry any backend failure; never subscribe from a guessed position.
                     except Exception as exc:  # noqa: BLE001
                         log.warning(
@@ -1007,7 +1022,9 @@ class PubSubSource:
         topic: str, cursor: ManagedCursor, seq: int, replay_id: bytes
     ) -> CheckpointToken:
         """The checkpoint token that routes a managed record's commit to *cursor*."""
-        return CheckpointToken(key=f"pubsub:{topic}", value=cursor.token_value(seq, replay_id))
+        return CheckpointToken(
+            key=f"{_CHECKPOINT_PREFIX}{topic}", value=cursor.token_value(seq, replay_id)
+        )
 
     async def _sleep_or_stop(self, stop: asyncio.Event, delay: float) -> bool:
         """Sleep *delay* plus uniform jitter; return True if *stop* fired meanwhile."""
@@ -1167,7 +1184,7 @@ class PubSubSource:
             line="",
             structured_metadata={},
             checkpoint=CheckpointToken(
-                key=f"pubsub:{topic}",
+                key=f"{_CHECKPOINT_PREFIX}{topic}",
                 value=base64.b64encode(latest_replay_id).decode("ascii"),
             ),
             checkpoint_only=True,
@@ -1218,7 +1235,7 @@ class PubSubSource:
         )
         timestamp = self._event_timestamp(topic, ev.payload)
         checkpoint = CheckpointToken(
-            key=f"pubsub:{topic}",
+            key=f"{_CHECKPOINT_PREFIX}{topic}",
             value=base64.b64encode(ev.replay_id).decode("ascii"),
         )
         if "replay_id" in self._sm_fields:

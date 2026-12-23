@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from sf2loki.model import CheckpointToken
     from sf2loki.shaping import LabelCardinalityGuard
 
+CHECKPOINT_WATERMARK_FIELD = "last_created"
+
 
 def parse_created(value: str) -> datetime | None:
     """Parse an ELF CreatedDate, reading a missing offset as UTC, or return None."""
@@ -57,7 +59,7 @@ def parse_checkpoint(raw: str) -> tuple[str, dict[str, object]] | None:
         return (raw, {}) if _is_valid_watermark(raw) else None
     if not isinstance(parsed, dict):
         return None
-    since = parsed.get("last_created")
+    since = parsed.get(CHECKPOINT_WATERMARK_FIELD)
     if not isinstance(since, str) or not _is_valid_watermark(since):
         return None
     return since, parsed
