@@ -231,6 +231,31 @@ async def test_listing_errors_end_each_poll_and_escalate_then_recover(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fixed_apexlog_clock")
+async def test_empty_poll_ends_a_run_of_failures(
+    tmp_path, apexlog_http, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, router, metrics = apexlog_http
+    failure = httpx.Response(500, text="unavailable")
+    router.get(f"{_TOOLING}/query").mock(
+        side_effect=[failure, failure, _listing(), failure, failure]
+    )
+    src = ApexLogSource(
+        ApexLogConfig(enabled=True), client, sm_fields=[], metrics=metrics, poll_once=True
+    )
+    state = FileCheckpointStore(tmp_path / "state.json")
+
+    with caplog.at_level(logging.WARNING, logger=apexlog_source.__name__):
+        for _ in range(5):
+            assert [e async for e in src.events(state, asyncio.Event())] == []
+
+    records = [r for r in caplog.records if r.name == apexlog_source.__name__]
+    assert [r.levelname for r in records] == ["WARNING"] * 4
+    counts = [r.getMessage().split(" consecutive")[0][-1] for r in records]
+    assert counts == ["1", "2", "1", "2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fixed_apexlog_clock")
 async def test_body_throttle_aborts_page_and_resumes_from_last_delivered_log(
     tmp_path, apexlog_http
 ) -> None:
