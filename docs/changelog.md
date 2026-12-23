@@ -6,7 +6,7 @@ from [Conventional Commits](https://www.conventionalcommits.org/) on `main`. See
 automatic release candidates (`vX.Y.Z-rc.N`), or
 [`CHANGELOG.md`](https://github.com/rknightion/sf2loki/blob/main/CHANGELOG.md) in the repository
 for the stable release history in one file. See
-[Release Process](development/release-process.md) for how a commit becomes a release.
+[Release Process](https://github.com/rknightion/sf2loki/blob/main/development/release-process.md) for how a commit becomes a release.
 
 ## Upgrading to 2.0.0
 

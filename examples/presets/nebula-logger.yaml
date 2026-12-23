@@ -73,7 +73,7 @@ sources:
   # channelType: event) and PlatformEventChannelMember targeting
   # `LogEntryEvent__e` with `filterExpression: "LoggingLevel__c = 'ERROR' OR
   # LoggingLevel__c = 'WARN'"` via Tooling API first (see
-  # docs/sources/eventlog-objects.md#nebula-logger).
+  # docs/sources/nebula-logger.md).
   #
   # Trade-offs vs SOQL polling: seconds latency, but matched events count
   # against DailyDeliveredPlatformEvents, `LogEntryEvent__e` ships all

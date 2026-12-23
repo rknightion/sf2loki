@@ -1,3 +1,8 @@
+---
+kind: guide
+reader: operator
+---
+
 # Troubleshooting
 
 Common operational issues and their fixes. Start with [`sf2loki doctor`](reference/cli.md#sf2loki-doctor)

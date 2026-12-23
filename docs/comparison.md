@@ -1,6 +1,8 @@
 ---
 title: Why This Shipper
 description: A factual, dated account of how sf2loki differs from Salesforce Event Monitoring dashboards, a vendor SIEM connector, or a bespoke EventLogFile download script — and when to pick each.
+kind: explanation
+reader: operator
 ---
 
 # Why This Shipper

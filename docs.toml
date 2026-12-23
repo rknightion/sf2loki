@@ -42,6 +42,7 @@ Sources = [
     { "SOQL-Polled Objects" = "sources/eventlog-objects.md" },
     { EventLogFile = "sources/eventlogfile.md" },
     { ApexLog = "sources/apexlog.md" },
+    { "Nebula Logger" = "sources/nebula-logger.md" },
     { "PII Redaction & Sampling" = "sources/pii-and-sampling.md" },
     { "Cost Controls" = "sources/cost-controls.md" },
 ]
@@ -87,13 +88,6 @@ Glossary = "glossary.md"
 
 [[site.nav]]
 Changelog = "changelog.md"
-
-[[site.nav]]
-Development = [
-    { Contributing = "development/contributing.md" },
-    { "Release Process" = "development/release-process.md" },
-    { "Synthetic Activity Tool" = "development/generate-activity.md" },
-]
 
 [assets]
 social_image = "assets/social-card.png"

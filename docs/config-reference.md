@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # sf2loki configuration reference
 
 ## Config

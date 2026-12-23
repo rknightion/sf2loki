@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # Dashboards
 
 sf2loki ships five hand-authored **dashboard-schema-v2** dashboards

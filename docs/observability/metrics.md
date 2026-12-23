@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # Metrics Reference
 
 sf2loki emits its own operational metrics via **OTLP** — there is no

@@ -1,3 +1,8 @@
+---
+kind: guide
+reader: operator
+---
+
 # High Availability
 
 sf2loki runs **standalone by default**: a single instance is always the leader and

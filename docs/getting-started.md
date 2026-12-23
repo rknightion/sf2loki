@@ -1,6 +1,8 @@
 ---
 title: Getting Started
 description: Connect sf2loki to Salesforce Event Monitoring and send your first structured event logs to Grafana Loki.
+kind: guide
+reader: operator
 ---
 
 # Getting Started

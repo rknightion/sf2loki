@@ -584,7 +584,15 @@ def reference_markdown() -> str:
     (through ``_resolve_value``/``_fmt_scalar``); secret fields show a
     placeholder, never real values.
     """
-    lines: list[str] = ["# sf2loki configuration reference", ""]
+    lines: list[str] = [
+        "---",
+        "kind: reference",
+        "reader: operator",
+        "---",
+        "",
+        "# sf2loki configuration reference",
+        "",
+    ]
     for model in _iter_models(Config):
         _render_model_section(model, lines)
     # Single trailing newline: strip any trailing blank lines from the last

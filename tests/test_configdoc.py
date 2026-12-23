@@ -96,7 +96,7 @@ def test_example_yaml_comments_out_inline_secrets_but_keeps_file_fields_active()
 
 def test_reference_markdown_has_a_section_per_model_and_lists_limits():
     md = configdoc.reference_markdown()
-    assert md.startswith("# ")
+    assert md.startswith("---\nkind: reference\nreader: operator\n---\n\n# ")
     assert "salesforce" in md and "limits" in md and "telemetry" in md
     assert "| Field |" in md  # a table header
 

@@ -1,3 +1,8 @@
+---
+kind: guide
+reader: operator
+---
+
 # Cost controls
 
 `sf2loki` gives you three independent egress controls under `sink.loki.egress` (all off by

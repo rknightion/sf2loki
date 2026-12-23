@@ -28,6 +28,9 @@ Useful extras: `just fmt` formats Python sources and the justfile, `just test` r
   them. CI has drift gates.
 - **Label discipline is a feature.** Anything that adds Loki stream labels or otherwise touches
   cardinality gets extra scrutiny; see `docs/architecture.md`.
+- **More detail for contributors.** [Contributing](development/contributing.md) (recipes and
+  ground rules), [release process](development/release-process.md) and the
+  [synthetic activity tool](development/generate-activity.md).
 - **No DCO or CLA.** By contributing you agree your work is licensed under the project licence
   (Apache-2.0).
 

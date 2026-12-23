@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # Glossary
 
 Salesforce Event Monitoring and Loki terms used throughout these docs.

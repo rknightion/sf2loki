@@ -1,3 +1,8 @@
+---
+kind: reference
+reader: operator
+---
+
 # Security
 
 ## Reporting a vulnerability

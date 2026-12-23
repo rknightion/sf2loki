@@ -111,7 +111,7 @@ Full documentation is published at **[m7kni.io/sf2loki](https://m7kni.io/sf2loki
   alert + recording-rule pack in [`deploy/grafana/`](deploy/grafana/).
 - [Deployment: Kubernetes](docs/deployment/kubernetes.md) - production Helm chart
   (`ghcr.io/rknightion/charts/sf2loki`) for standalone and active-passive HA deployments.
-- [Development: Synthetic Activity Tool](docs/development/generate-activity.md) - synthetic activity
+- [Development: Synthetic Activity Tool](development/generate-activity.md) - synthetic activity
   generator for exercising a dev org's Event Monitoring pipeline.
 
 ## Salesforce setup (OAuth)

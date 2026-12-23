@@ -1,6 +1,8 @@
 ---
 title: S3 Object Lock archive
 description: Keep an independent copy of redacted events beyond Loki's retention window.
+kind: guide
+reader: operator
 ---
 
 # S3 Object Lock archive

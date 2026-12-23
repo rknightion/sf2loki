@@ -1,3 +1,8 @@
+---
+kind: guide
+reader: operator
+---
+
 # Kubernetes
 
 sf2loki ships a proper Helm chart at
