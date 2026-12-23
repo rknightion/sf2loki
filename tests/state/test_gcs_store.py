@@ -16,10 +16,10 @@ from typing import Any
 
 import pytest
 
-import sf2loki.state.gcs_store as gcs_store_module
 from sf2loki.config import GcsStateConfig
+from sf2loki.state import _object_store
+from sf2loki.state._object_store import StateObjectCorruptError, StateStoreConflictError
 from sf2loki.state.gcs_store import GcsCheckpointStore
-from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictError
 
 
 class FakeGcsError(Exception):
@@ -448,9 +448,9 @@ async def test_reset_before_any_load_is_a_noop() -> None:
 async def test_commit_retries_transient_errors(
     monkeypatch: pytest.MonkeyPatch, failure: Exception, failures: int
 ) -> None:
-    monkeypatch.setattr(gcs_store_module, "_MAX_ATTEMPTS", 3)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     backend = FakeGcsBackend()
     store, _, _ = make_store(backend)
 
@@ -479,8 +479,8 @@ async def test_commit_retries_transient_errors(
 async def test_lost_write_acknowledgement_refreshes_generation(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mutation: str
 ) -> None:
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     store, backend, _ = make_store()
     if mutation == "delete":
         await store.commit("k1", "v1")
@@ -517,8 +517,8 @@ async def test_lost_write_acknowledgement_refreshes_generation(
 async def test_write_conflict_cannot_adopt_another_writers_generation(
     monkeypatch: pytest.MonkeyPatch, winner_value: str, *, retried: bool
 ) -> None:
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     loser, backend, _ = make_store()
     winner, _, _ = make_store(backend)
     await loser.load("k1")
@@ -548,8 +548,8 @@ async def test_write_conflict_cannot_adopt_another_writers_generation(
 async def test_recovery_rejects_generation_change_during_body_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     store, backend, _ = make_store()
     upload = backend.upload
     download = backend.download
@@ -589,9 +589,9 @@ async def test_recovery_rejects_generation_change_during_body_read(
 async def test_load_retries_transient_errors(
     monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
-    monkeypatch.setattr(gcs_store_module, "_MAX_ATTEMPTS", 3)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     backend = FakeGcsBackend()
     seed, _, _ = make_store(backend)
     await seed.commit("k1", "v1")
@@ -617,9 +617,9 @@ async def test_load_retries_transient_errors(
 async def test_commit_exhausts_retries_and_raises_underlying_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(gcs_store_module, "_MAX_ATTEMPTS", 2)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     backend = FakeGcsBackend()
     store, _, _ = make_store(backend)
 
@@ -645,9 +645,9 @@ async def test_commit_exhausts_retries_and_raises_underlying_error(
 async def test_commit_does_not_retry_forbidden_or_cancelled_write(
     monkeypatch: pytest.MonkeyPatch, failure: BaseException
 ) -> None:
-    monkeypatch.setattr(gcs_store_module, "_MAX_ATTEMPTS", 2)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MIN", 0.0)
-    monkeypatch.setattr(gcs_store_module, "_WAIT_MAX", 0.0)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(_object_store, "_WAIT_MIN", 0.0)
+    monkeypatch.setattr(_object_store, "_WAIT_MAX", 0.0)
     store, backend, _ = make_store()
     calls = 0
 
@@ -668,7 +668,7 @@ async def test_commit_does_not_retry_forbidden_or_cancelled_write(
 async def test_precondition_conflict_is_not_retried(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(gcs_store_module, "_MAX_ATTEMPTS", 5)
+    monkeypatch.setattr(_object_store, "_MAX_ATTEMPTS", 5)
     backend = FakeGcsBackend()
     store1, _, _ = make_store(backend)
     store2, _, _ = make_store(backend)
@@ -721,10 +721,7 @@ def test_module_imports_without_gcloud_installed() -> None:
 
     import sf2loki.state.gcs_store as gcs_store_module
 
-    # Snapshot + restore so the reload doesn't leak new class identities into the
-    # rest of the session (see the same guard in test_s3_store.py) — gcs_store
-    # re-imports StateStoreConflictError from s3_store on reload, which would
-    # otherwise mismatch a later pytest.raises in tests/test_statecmd.py.
+    # Restore the namespace so the reload does not leak a new store class.
     saved = dict(vars(gcs_store_module))
     try:
         importlib.reload(gcs_store_module)

@@ -18,7 +18,7 @@ Safety model:
 - The s3/gcs backends have no sidecar lock, but a
   concurrent writer against the same object can still lose a compare-and-swap
   race; that surfaces as
-  :class:`~sf2loki.state.s3_store.StateStoreConflictError`, reported here as
+  :class:`~sf2loki.state._object_store.StateStoreConflictError`, reported here as
   a clear "another writer raced; retry" message.
 
 ``state show`` needs to enumerate every key, which the frozen
@@ -47,9 +47,9 @@ import yaml
 
 from sf2loki.config import ConfigError, load
 from sf2loki.state import build_store
+from sf2loki.state._object_store import StateObjectCorruptError, StateStoreConflictError
 from sf2loki.state.file_store import _EPOCH_KEY as _FILE_STORE_EPOCH_KEY
 from sf2loki.state.file_store import StateFileCorruptError, StateFileLockError
-from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictError
 
 # Mirrors cli.py's _CONFIG_ERROR_EXIT_CODE: a bad/unloadable config, or a
 # state backend selected without its extra installed.

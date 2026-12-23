@@ -17,14 +17,18 @@ factory without the extra installed raises ``ImportError``.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
-import tenacity
+from sf2loki.state._object_store import (
+    StateObjectCorruptError,
+    StateStoreConflictError,
+    _decode_state_object,
+    _encode_state_write,
+    _retry_transient,
+)
 
 if TYPE_CHECKING:
     from sf2loki.config import S3StateConfig
@@ -32,60 +36,12 @@ if TYPE_CHECKING:
 ClientFactory = Callable[[], AbstractAsyncContextManager[Any]]
 log = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Module-level retry knobs — monkeypatched in tests to keep them fast.
-# Mirrors sinks/loki/sink.py's discipline: bounded, jittered retry around
-# transient object-store errors (503 SlowDown, InternalError, TCP reset,
-# ...). The precondition-conflict (412) CAS failure is classified separately
-# below and is never retried. After an ambiguous retry we can verify whether
-# an earlier attempt of this operation won instead.
-# ---------------------------------------------------------------------------
-_MAX_ATTEMPTS: int = 4
-_WAIT_MIN: float = 0.1
-_WAIT_MAX: float = 2.0
-
-
-class StateStoreConflictError(RuntimeError):
-    """A conditional S3 write lost a compare-and-swap race.
-
-    A failed precondition is a conflict unless the store can verify its own
-    earlier, unacknowledged write. Never overwrite the current object to
-    recover from a failed precondition.
-    """
-
-
-class StateObjectCorruptError(RuntimeError):
-    """The checkpoint object exists but does not contain a valid JSON object."""
-
-
-def _decode_state_object(body: bytes, location: str) -> dict[str, str]:
-    """Decode the persisted UTF-8 JSON document without exposing corrupt contents."""
-    try:
-        data = json.loads(body.decode("utf-8-sig"))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        reason = "must contain valid UTF-8 JSON"
-    else:
-        if isinstance(data, dict):
-            return data
-        reason = f"must contain a JSON object, got {type(data).__name__}"
-
-    # Raise outside the handler: parser exceptions can retain the raw document.
-    raise StateObjectCorruptError(
-        f"state object {location} is corrupt ({reason}). Stop all writers and "
-        "restore a known-good copy. If none is available, back up and remove the "
-        "object in storage to reset all checkpoints. `sf2loki state delete` "
-        "cannot read a corrupt document."
-    )
-
-
-def _encode_state_write(data: dict[str, str]) -> bytes:
-    # Encode a fresh operation ID in trailing JSON whitespace. The flat map
-    # has no reserved key, so old readers can still read every checkpoint,
-    # while independent writers of the same map send different bytes. Keep
-    # the ID in the body so content-derived ETags also see it.
-    bits = f"{uuid4().int:0128b}"
-    whitespace = bits.translate(str.maketrans("01", " \t")).encode("ascii")
-    return json.dumps(data).encode("utf-8") + b"\n" + whitespace
+__all__ = [
+    "ClientFactory",
+    "S3CheckpointStore",
+    "StateObjectCorruptError",
+    "StateStoreConflictError",
+]
 
 
 def _error_code(exc: Exception) -> str | None:
@@ -169,24 +125,6 @@ def _is_transient(exc: BaseException) -> bool:
     if code in _TRANSIENT_CODES or status >= 500:
         return True
     return isinstance(exc, OSError) or type(exc).__name__ in _TRANSIENT_TRANSPORT_ERRORS
-
-
-async def _retry_transient(
-    attempt: Callable[[], Any], *, is_transient: Callable[[BaseException], bool] = _is_transient
-) -> Any:
-    """Run *attempt* under a bounded, jittered retry for transient errors only.
-
-    Any non-transient exception (including StateStoreConflictError) is
-    re-raised immediately on the first failure — reraise=True means tenacity
-    surfaces the original exception, not a wrapped RetryError.
-    """
-    retrying: tenacity.AsyncRetrying = tenacity.AsyncRetrying(
-        reraise=True,
-        stop=tenacity.stop_after_attempt(_MAX_ATTEMPTS),
-        wait=tenacity.wait_random_exponential(min=_WAIT_MIN, max=_WAIT_MAX),
-        retry=tenacity.retry_if_exception(is_transient),
-    )
-    return await retrying(attempt)
 
 
 class S3CheckpointStore:
@@ -283,7 +221,9 @@ class S3CheckpointStore:
                 body: bytes = await stream.read()
             return body, resp.get("ETag")
 
-        result: tuple[bytes, str | None] | None = await _retry_transient(_do_get)
+        result: tuple[bytes, str | None] | None = await _retry_transient(
+            _do_get, is_transient=_is_transient
+        )
         return result
 
     async def _ensure_loaded(self) -> None:
@@ -364,7 +304,7 @@ class S3CheckpointStore:
             return result
 
         try:
-            resp = await _retry_transient(_do_put)
+            resp = await _retry_transient(_do_put, is_transient=_is_transient)
         except Exception as exc:
             if (
                 _error_code(exc) not in _PRECONDITION_FAILED_CODES

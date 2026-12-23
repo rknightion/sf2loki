@@ -82,10 +82,10 @@ from sf2loki.sinks.loki.sink import LokiSink
 from sf2loki.sources.eventlog_objects_source import select_clause
 from sf2loki.sources.pubsub_source import TOPIC_WILDCARD, filter_topics
 from sf2loki.state import build_store
+from sf2loki.state._object_store import StateObjectCorruptError
 from sf2loki.state.configmap_store import _DATA_KEY as _CONFIGMAP_DATA_KEY
 from sf2loki.state.configmap_store import _WRITE_ID_ANNOTATION as _CONFIGMAP_WRITE_ID_ANNOTATION
 from sf2loki.state.configmap_store import _decode_config_map_data, _encode_document
-from sf2loki.state.s3_store import StateObjectCorruptError
 from sf2loki.transforms import unsalted_hash_warnings
 
 if TYPE_CHECKING:

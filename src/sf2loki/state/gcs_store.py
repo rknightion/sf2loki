@@ -23,13 +23,12 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
 
-import tenacity
-
-from sf2loki.state.s3_store import (
+from sf2loki.state._object_store import (
     StateObjectCorruptError,
     StateStoreConflictError,
     _decode_state_object,
     _encode_state_write,
+    _retry_transient,
 )
 
 if TYPE_CHECKING:
@@ -37,17 +36,6 @@ if TYPE_CHECKING:
 
 GcsClientFactory = Callable[[], AbstractAsyncContextManager[Any]]
 log = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Module-level retry knobs — monkeypatched in tests to keep them fast.
-# Mirrors sinks/loki/sink.py's discipline: bounded, jittered retry around
-# transient object-store errors (408, 429, 5xx, TCP reset, ...). The precondition-
-# conflict (412) CAS failure is classified separately below and is never
-# retried. After an ambiguous retry we can verify our own earlier write.
-# ---------------------------------------------------------------------------
-_MAX_ATTEMPTS: int = 4
-_WAIT_MIN: float = 0.1
-_WAIT_MAX: float = 2.0
 
 __all__ = [
     "GcsCheckpointStore",
@@ -94,22 +82,6 @@ def _is_transient(exc: BaseException) -> bool:
         "ClientPayloadError",
         "ServerDisconnectedError",
     }
-
-
-async def _retry_transient(attempt: Callable[[], Any]) -> Any:
-    """Run *attempt* under a bounded, jittered retry for transient errors only.
-
-    Any non-transient exception (including StateStoreConflictError) is
-    re-raised immediately on the first failure — reraise=True means tenacity
-    surfaces the original exception, not a wrapped RetryError.
-    """
-    retrying: tenacity.AsyncRetrying = tenacity.AsyncRetrying(
-        reraise=True,
-        stop=tenacity.stop_after_attempt(_MAX_ATTEMPTS),
-        wait=tenacity.wait_random_exponential(min=_WAIT_MIN, max=_WAIT_MAX),
-        retry=tenacity.retry_if_exception(_is_transient),
-    )
-    return await retrying(attempt)
 
 
 class GcsCheckpointStore:
@@ -197,7 +169,7 @@ class GcsCheckpointStore:
                     return None
                 raise
 
-        meta = await _retry_transient(_do_download_metadata)
+        meta = await _retry_transient(_do_download_metadata, is_transient=_is_transient)
         return None if meta is None else str(meta["generation"])
 
     async def _read_body(self) -> bytes:
@@ -207,7 +179,7 @@ class GcsCheckpointStore:
             result: bytes = await client.download(self._cfg.bucket, self._cfg.object_name)
             return result
 
-        body: bytes = await _retry_transient(_do_download)
+        body: bytes = await _retry_transient(_do_download, is_transient=_is_transient)
         return body
 
     async def _ensure_loaded(self) -> None:
@@ -284,7 +256,7 @@ class GcsCheckpointStore:
             return result
 
         try:
-            resp = await _retry_transient(_do_upload)
+            resp = await _retry_transient(_do_upload, is_transient=_is_transient)
         except Exception as exc:
             if _status_code(exc) != _PRECONDITION_FAILED:
                 raise

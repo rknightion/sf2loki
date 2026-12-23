@@ -29,9 +29,10 @@ from sf2loki.coordinate.base import StateFenceError
 from sf2loki.coordinate.gcs_lease import GcsLeaseCoordinator
 from sf2loki.coordinate.s3_lease import S3LeaseCoordinator
 from sf2loki.model import Batch, CheckpointToken, LogEntry
+from sf2loki.state._object_store import StateStoreConflictError
 from sf2loki.state.base import CheckpointStore
 from sf2loki.state.gcs_store import GcsCheckpointStore
-from sf2loki.state.s3_store import S3CheckpointStore, StateStoreConflictError
+from sf2loki.state.s3_store import S3CheckpointStore
 
 
 @dataclass

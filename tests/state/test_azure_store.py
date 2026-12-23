@@ -11,7 +11,7 @@ import pytest
 
 from sf2loki.config import ConfigError, StateConfig
 from sf2loki.state import build_store
-from sf2loki.state.s3_store import StateObjectCorruptError, StateStoreConflictError
+from sf2loki.state._object_store import StateObjectCorruptError, StateStoreConflictError
 
 
 def config(**azure: Any) -> StateConfig:
@@ -106,8 +106,8 @@ class Blob:
 async def store(monkeypatch: pytest.MonkeyPatch):
     from sf2loki.state.azure_store import AzureCheckpointStore
 
-    monkeypatch.setattr("sf2loki.state.s3_store._WAIT_MIN", 0)
-    monkeypatch.setattr("sf2loki.state.s3_store._WAIT_MAX", 0)
+    monkeypatch.setattr("sf2loki.state._object_store._WAIT_MIN", 0)
+    monkeypatch.setattr("sf2loki.state._object_store._WAIT_MAX", 0)
     blob = Blob()
     store = AzureCheckpointStore(
         config(account_url="https://account.example.invalid").azure, client_factory=blob.connect
