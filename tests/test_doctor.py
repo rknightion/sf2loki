@@ -19,7 +19,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args
 
 import cramjam
 import httpx
@@ -1181,6 +1181,37 @@ def test_probe_state_config_suffixes_gcs_object_not_real_object() -> None:
 
     assert probe.gcs.object_name != state.gcs.object_name
     assert probe.gcs.bucket == state.gcs.bucket
+
+
+@pytest.mark.asyncio
+async def test_store_without_a_probe_is_reported_and_never_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sf2loki.config import StateConfig
+
+    # model_copy skips validation, so this is a store that config gained and doctor did not.
+    state = StateConfig().model_copy(update={"store": "future-store"})
+    fake_store = _FakeCheckpointStore()
+    monkeypatch.setattr(doctor_module, "build_store", lambda cfg: fake_store)
+
+    result = await doctor_module._check_state_object(state)
+
+    assert fake_store.committed == []
+    assert result.status == "FAIL"
+    assert "future-store" in result.detail
+
+
+def test_every_state_store_has_a_probe_that_spares_the_real_document() -> None:
+    """Fails when config gains a store that doctor has no safe probe for."""
+    from sf2loki.config import StateConfig
+
+    checked_without_a_write = {"file", "configmap"}  # own checks, never _check_state_object
+    stores = get_args(StateConfig.model_fields["store"].annotation)
+    assert {"file", "s3"} <= set(stores)
+    for store in stores:
+        state = StateConfig().model_copy(update={"store": store})
+        probe = doctor_module._probe_state_config(state)
+        assert (probe == state) is (store in checked_without_a_write), store
 
 
 def test_probe_state_config_leaves_file_backend_unchanged() -> None:
