@@ -60,6 +60,7 @@ from sf2loki.salesforce.soql_client import (
     to_soql_datetime_literal,
 )
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
+from sf2loki.sources._poll_failures import PollFailures
 from sf2loki.sources._watermark import watermark_datetime
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
@@ -70,9 +71,6 @@ _PAGE_LIMIT = 200
 # Rolling Id tail for the ASC path only. Big Objects keep the whole current
 # boundary and do not carry keys from older timestamps.
 _MAX_CARRIED_IDS = 500
-
-# Consecutive per-object cycle failures at which the skip log escalates to ERROR.
-_ERROR_LOG_THRESHOLD = 3
 
 _log = logging.getLogger(__name__)
 
@@ -174,7 +172,7 @@ class EventLogObjectsSource:
         # poll_once=True runs a single cycle and returns (useful in tests to avoid
         # an infinite polling loop).
         self._poll_once = poll_once
-        self._consecutive_failures: dict[str, int] = {}
+        self._failures = PollFailures()
         self._cycle_throttled = False
         # With settling enabled, remember where this run started until the first
         # durable checkpoint. An empty poll must not slide the lookback past rows
@@ -342,13 +340,11 @@ class EventLogObjectsSource:
                 )
                 return
             except SoqlError as exc:
-                count = self._consecutive_failures.get(obj.name, 0) + 1
-                self._consecutive_failures[obj.name] = count
+                count, level = self._failures.record(obj.name)
                 self._collection.error(exc)
                 self._metrics.soql_poll_errors.labels(
                     collector="eventlog_objects", object=obj.name
                 ).inc()
-                level = logging.ERROR if count >= _ERROR_LOG_THRESHOLD else logging.WARNING
                 _log.log(
                     level,
                     "eventlog_objects[%s]: big-object SOQL poll failed (%d consecutive "
@@ -361,7 +357,7 @@ class EventLogObjectsSource:
 
             for entry in self._big_object_entries(obj, key, records, watermark, window, stop):
                 yield entry
-            self._consecutive_failures.pop(obj.name, None)
+            self._failures.clear(obj.name)
             return
 
         # issue #64: a fully filtered/sampled ASC cycle needs a checkpoint-only token.
@@ -416,13 +412,11 @@ class EventLogObjectsSource:
                 )
                 return
             except SoqlError as exc:
-                count = self._consecutive_failures.get(obj.name, 0) + 1
-                self._consecutive_failures[obj.name] = count
+                count, level = self._failures.record(obj.name)
                 self._collection.error(exc)
                 self._metrics.soql_poll_errors.labels(
                     collector="eventlog_objects", object=obj.name
                 ).inc()
-                level = logging.ERROR if count >= _ERROR_LOG_THRESHOLD else logging.WARNING
                 _log.log(
                     level,
                     "eventlog_objects[%s]: SOQL poll failed (%d consecutive "
@@ -440,8 +434,7 @@ class EventLogObjectsSource:
                     )
                 return
 
-            # Any query that worked ends the run of failures, even an empty one.
-            self._consecutive_failures.pop(obj.name, None)
+            self._failures.clear(obj.name)
             seen = set(window)
             new_records = [r for r in page if _id_of(r) not in seen]
 

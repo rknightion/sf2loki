@@ -95,6 +95,7 @@ from sf2loki.salesforce.eventlogfile_client import (
     EventLogFileThrottledError,
 )
 from sf2loki.shaping import LabelCardinalityGuard, should_keep
+from sf2loki.sources._poll_failures import PollFailures
 from sf2loki.sources.overlap import category_of_elf
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
@@ -113,9 +114,6 @@ _MAX_CARRIED_IDS = 200
 # The carried window growing past this many pairs means something anomalous is
 # stamping thousands of files with one CreatedDate — worth a WARNING.
 _CARRIED_IDS_WARN_THRESHOLD = 5000
-
-# Consecutive per-type cycle failures at which the skip log escalates to ERROR.
-_ERROR_LOG_THRESHOLD = 3
 
 # Clock skew (Salesforce server time - local now) below this is ignored: the
 # Date header has 1s resolution and includes network latency noise.
@@ -228,11 +226,10 @@ class EventLogFileSource:
 
     Satisfies the :class:`~sf2loki.sources.base.Source` protocol. All Salesforce
     failures (listing, discovery, download — HTTP, SOQL or transport) are
-    contained per cycle: the affected work is skipped with a WARNING (ERROR
-    after ``_ERROR_LOG_THRESHOLD`` consecutive failures), and the poll loop
-    retries next cycle; checkpoints make the retry safe. A 403
-    ``REQUEST_LIMIT_EXCEEDED`` additionally aborts the REST of the cycle so an
-    exhausted API budget isn't hammered further.
+    contained per cycle. Per-type failures log at WARNING, escalating to ERROR
+    on the third consecutive failure. The poll loop retries next cycle;
+    checkpoints make the retry safe. A per-type 403 ``REQUEST_LIMIT_EXCEEDED``
+    logs at ERROR immediately and stops work that hasn't started.
     """
 
     name = "eventlogfile"
@@ -269,8 +266,7 @@ class EventLogFileSource:
         # sources.allow_overlap, in which case app wiring passes an empty set here
         # (keep both the real-time-lean stream and the richer ELF rows).
         self._exclude_categories = exclude_categories
-        # Consecutive cycle-level failures per event type (log escalation).
-        self._consecutive_failures: dict[str, int] = {}
+        self._failures = PollFailures()
         # Set when a cycle hits REQUEST_LIMIT_EXCEEDED: abort remaining work
         # until the next poll interval.
         self._cycle_throttled = False
@@ -508,8 +504,7 @@ class EventLogFileSource:
     def _record_cycle_failure(self, event_type: str, what: str, exc: Exception) -> None:
         """Log a contained per-cycle failure, escalating after repeated ones."""
         self._collection.error(exc)
-        count = self._consecutive_failures.get(event_type, 0) + 1
-        self._consecutive_failures[event_type] = count
+        count, level = self._failures.record(event_type)
         if isinstance(exc, EventLogFileThrottledError):
             self._cycle_throttled = True
             _log.error(
@@ -520,7 +515,6 @@ class EventLogFileSource:
                 exc,
             )
             return
-        level = logging.ERROR if count >= _ERROR_LOG_THRESHOLD else logging.WARNING
         _log.log(
             level,
             "eventlogfile[%s]: %s failed (%d consecutive failure(s); will retry next cycle): %s",
@@ -794,8 +788,7 @@ class EventLogFileSource:
                 checkpoint_only=True,
             )
 
-        # The whole type processed without a contained failure: reset escalation.
-        self._consecutive_failures.pop(event_type, None)
+        self._failures.clear(event_type)
 
     def _make_entry(
         self,

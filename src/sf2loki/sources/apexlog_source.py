@@ -54,13 +54,13 @@ from sf2loki.salesforce.apexlog_client import (
 )
 from sf2loki.salesforce.soql_client import is_salesforce_id
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
+from sf2loki.sources._poll_failures import PollFailures
 from sf2loki.sources._watermark import watermark_datetime
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
 
 _PAGE_LIMIT = 200
 _MAX_CARRIED_IDS = 500
-_ERROR_LOG_THRESHOLD = 3
 _CHECKPOINT_KEY = "apexlog"
 
 _log = logging.getLogger(__name__)
@@ -123,7 +123,7 @@ class ApexLogSource:
         # a push commits over it, and every poll until then reads it again.
         self._bad_checkpoints: set[str] = set()
         self._poll_once = poll_once
-        self._consecutive_failures = 0
+        self._failures = PollFailures()
         self._deferred_lookback: str | None = None
         # Consecutive cycles where a full page at the current watermark was
         # entirely already-seen (see #39) — 1 is logged at WARNING (could be a
@@ -208,24 +208,13 @@ class ApexLogSource:
                 _log.error("apexlog: API request limit exceeded; backing off: %s", exc)
                 return
             except ApexLogError as exc:
-                self._consecutive_failures += 1
+                count, level = self._failures.record(self.name)
                 self._collection.error(exc)
                 self._metrics.soql_poll_errors.labels(collector="apexlog", object="apexlog").inc()
-                level = (
-                    logging.ERROR
-                    if self._consecutive_failures >= _ERROR_LOG_THRESHOLD
-                    else logging.WARNING
-                )
-                _log.log(
-                    level,
-                    "apexlog: listing failed (%d consecutive): %s",
-                    self._consecutive_failures,
-                    exc,
-                )
+                _log.log(level, "apexlog: listing failed (%d consecutive): %s", count, exc)
                 return
 
-            # Any listing that worked ends the run of failures, even an empty one.
-            self._consecutive_failures = 0
+            self._failures.clear(self.name)
             seen = set(window)
             new_logs = [m for m in page if m.id and m.id not in seen]
             if not new_logs:
