@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
+from sf2loki._kubernetes import k8s_status, open_k8s_api
 from sf2loki.config import ConfigError
 from sf2loki.state.s3_store import (
     StateObjectCorruptError,
@@ -138,21 +139,15 @@ class _WriteBatch:
     flushing: bool = False
 
 
-def _status(exc: BaseException) -> int | None:
-    """HTTP status from a ``kubernetes_asyncio`` ``ApiException``-shaped error."""
-    status = getattr(exc, "status", None)
-    return status if isinstance(status, int) else None
-
-
 def _status_detail(exc: BaseException) -> str:
-    status = _status(exc)
+    status = k8s_status(exc)
     return f" (HTTP {status})" if status is not None else ""
 
 
 def _is_transient(exc: BaseException) -> bool:
     if not isinstance(exc, Exception):
         return False
-    status = _status(exc)
+    status = k8s_status(exc)
     if status is not None:
         return status in _TRANSIENT_STATUSES
     return isinstance(exc, OSError) or type(exc).__name__ in _TRANSIENT_TRANSPORT_ERRORS
@@ -304,23 +299,8 @@ class ConfigMapCheckpointStore:
 
     @asynccontextmanager
     async def _default_api_factory(self) -> AsyncGenerator[_ConfigMapApi]:
-        """Build the default ``kubernetes_asyncio`` CoreV1Api adapter (needs ``sf2loki[k8s]``)."""
-        from kubernetes_asyncio import client
-        from kubernetes_asyncio import config as k8s_config
-
-        configuration = client.Configuration()
-        if self._cfg.kubeconfig is not None:
-            await k8s_config.load_kube_config(
-                config_file=str(self._cfg.kubeconfig),
-                client_configuration=configuration,
-            )
-        else:
-            k8s_config.load_incluster_config(client_configuration=configuration)
-        api_client = client.ApiClient(configuration=configuration)
-        try:
-            yield _RealConfigMapAdapter(client.CoreV1Api(api_client), self._cfg)
-        finally:
-            await api_client.close()
+        async with open_k8s_api("CoreV1Api", self._cfg.kubeconfig) as api:
+            yield _RealConfigMapAdapter(api, self._cfg)
 
     async def _get_api(self) -> _ConfigMapApi:
         if self._api_cm is None:
@@ -353,7 +333,7 @@ class ConfigMapCheckpointStore:
             try:
                 cm = await api.read_config_map()
             except Exception as exc:  # noqa: BLE001 - classify status without importing SDK errors
-                if _status(exc) == _NOT_FOUND:
+                if k8s_status(exc) == _NOT_FOUND:
                     return None
                 if _is_transient(exc) and attempt + 1 < _MAX_ATTEMPTS:
                     await self._backoff(attempt, exc)
@@ -455,7 +435,7 @@ class ConfigMapCheckpointStore:
                             await self._backoff(attempt, exc)
                             continue
                         break
-                    if _status(exc) == _CONFLICT:
+                    if k8s_status(exc) == _CONFLICT:
                         conflict = True
                         failure_detail = _status_detail(exc)
                         break

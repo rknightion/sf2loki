@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
+from sf2loki._kubernetes import k8s_status, open_k8s_api
 from sf2loki.app import App, without_telemetry
 from sf2loki.auth.jwt_auth import AccessToken, AuthError, TokenProvider
 from sf2loki.config import (
@@ -892,36 +893,6 @@ def _k8s_configmap_replace_probe_body(
     }
 
 
-def _default_k8s_core_api_factory(
-    cfg: ConfigMapStateConfig,
-) -> Callable[[], AbstractAsyncContextManager[Any]]:
-    """Build the real ``CoreV1Api`` factory (lazy import; needs the ``k8s`` extra)."""
-
-    def _factory() -> AbstractAsyncContextManager[Any]:
-        from kubernetes_asyncio import client
-        from kubernetes_asyncio import config as k8s_config
-
-        @contextlib.asynccontextmanager
-        async def _cm() -> AsyncGenerator[Any]:
-            configuration = client.Configuration()
-            if cfg.kubeconfig is not None:
-                await k8s_config.load_kube_config(
-                    config_file=str(cfg.kubeconfig),
-                    client_configuration=configuration,
-                )
-            else:
-                k8s_config.load_incluster_config(client_configuration=configuration)
-            api_client = client.ApiClient(configuration=configuration)
-            try:
-                yield client.CoreV1Api(api_client)
-            finally:
-                await api_client.close()
-
-        return _cm()
-
-    return _factory
-
-
 async def _check_state_configmap(
     cfg: ConfigMapStateConfig,
     *,
@@ -933,24 +904,24 @@ async def _check_state_configmap(
     the configured ConfigMap so it works under least-privilege ``resourceNames``
     RBAC without mutating live checkpoints or leaving stray ConfigMaps behind.
     """
-    if api_factory is None:
-        if importlib.util.find_spec("kubernetes_asyncio") is None:
-            return CheckResult(
-                "state",
-                "FAIL",
-                "state.store is 'configmap' but the Kubernetes dependencies are not "
-                "installed; install the extra: uv sync --extra k8s",
-            )
-        api_factory = _default_k8s_core_api_factory(cfg)
+    if api_factory is None and importlib.util.find_spec("kubernetes_asyncio") is None:
+        return CheckResult(
+            "state",
+            "FAIL",
+            "state.store is 'configmap' but the Kubernetes dependencies are not "
+            "installed; install the extra: uv sync --extra k8s",
+        )
 
     cm_ref = f"{cfg.namespace}/{cfg.name}"
     try:
-        async with api_factory() as api:
+        async with (
+            api_factory() if api_factory is not None else open_k8s_api("CoreV1Api", cfg.kubeconfig)
+        ) as api:
             try:
                 cm = await api.read_namespaced_config_map(name=cfg.name, namespace=cfg.namespace)
             # Classify SDK and fake-adapter errors by status without importing SDK error types.
             except Exception as exc:  # noqa: BLE001
-                if _k8s_status(exc) != 404:
+                if k8s_status(exc) != 404:
                     return CheckResult(
                         "state",
                         "FAIL",
@@ -1178,9 +1149,8 @@ def _k8s_lease_probe_body(cfg: K8sLeaseConfig) -> dict[str, Any]:
 
     The Kubernetes python client's serializer accepts plain dicts (recursed
     via ``sanitize_for_serialization``) as well as generated model objects, so
-    this avoids importing ``kubernetes_asyncio.client`` outside the lazily-
-    imported default api factory — keeping this check testable with an
-    injected fake ``api_factory`` and no ``k8s`` extra installed.
+    this keeps the SDK import in the shared Kubernetes factory and the probe
+    testable with an injected fake and no ``k8s`` extra installed.
     """
     return {
         "apiVersion": "coordination.k8s.io/v1",
@@ -1191,36 +1161,6 @@ def _k8s_lease_probe_body(cfg: K8sLeaseConfig) -> dict[str, Any]:
             "leaseDurationSeconds": int(cfg.lease_duration.total_seconds()),
         },
     }
-
-
-def _k8s_status(exc: Exception) -> int | None:
-    """HTTP status from a ``kubernetes_asyncio`` ``ApiException``-shaped error."""
-    status = getattr(exc, "status", None)
-    return status if isinstance(status, int) else None
-
-
-def _default_k8s_api_factory(cfg: K8sLeaseConfig) -> Callable[[], AbstractAsyncContextManager[Any]]:
-    """Build the real ``CoordinationV1Api`` factory (lazy import; needs the ``k8s`` extra)."""
-
-    def _factory() -> AbstractAsyncContextManager[Any]:
-        from kubernetes_asyncio import client
-        from kubernetes_asyncio import config as k8s_config
-
-        @contextlib.asynccontextmanager
-        async def _cm() -> AsyncGenerator[Any]:
-            if cfg.kubeconfig is not None:
-                await k8s_config.load_kube_config(config_file=str(cfg.kubeconfig))
-            else:
-                k8s_config.load_incluster_config()
-            api_client = client.ApiClient()
-            try:
-                yield client.CoordinationV1Api(api_client)
-            finally:
-                await api_client.close()
-
-        return _cm()
-
-    return _factory
 
 
 async def _check_coordinator_k8s_lease(
@@ -1235,24 +1175,26 @@ async def _check_coordinator_k8s_lease(
     persisted) otherwise — so this never risks creating a stray Lease or
     clobbering a live leader's lease.
     """
-    if api_factory is None:
-        if importlib.util.find_spec("kubernetes_asyncio") is None:
-            return CheckResult(
-                "coordinator",
-                "FAIL",
-                "coordinate.type is 'k8s_lease' but the k8s dependencies are not "
-                "installed; install the extra: uv sync --extra k8s",
-            )
-        api_factory = _default_k8s_api_factory(cfg)
+    if api_factory is None and importlib.util.find_spec("kubernetes_asyncio") is None:
+        return CheckResult(
+            "coordinator",
+            "FAIL",
+            "coordinate.type is 'k8s_lease' but the k8s dependencies are not "
+            "installed; install the extra: uv sync --extra k8s",
+        )
 
     lease_ref = f"{cfg.namespace}/{cfg.name}"
     try:
-        async with api_factory() as api:
+        async with (
+            api_factory()
+            if api_factory is not None
+            else open_k8s_api("CoordinationV1Api", cfg.kubeconfig)
+        ) as api:
             try:
                 lease = await api.read_namespaced_lease(name=cfg.name, namespace=cfg.namespace)
             # Treat SDK and fake-adapter errors by status without importing SDK error classes.
             except Exception as exc:  # noqa: BLE001
-                if _k8s_status(exc) != 404:
+                if k8s_status(exc) != 404:
                     return CheckResult(
                         "coordinator",
                         "FAIL",

@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from sf2loki.coordinate._timing import pause_or_stop
 from sf2loki.coordinate.base import StateFenceError
 from sf2loki.obs.logging import get_logger
 
@@ -205,7 +206,7 @@ class FileLeaseCoordinator:
                     "cannot read file lease; backing off without contesting",
                     error=str(exc),
                 )
-                if await self._pause(self._renew, stop):
+                if await pause_or_stop(self._renew, stop, self._sleep):
                     return False
                 continue
             now = self._utcnow()
@@ -236,10 +237,10 @@ class FileLeaseCoordinator:
                     self._write(now, new_epoch)
                 except OSError as exc:
                     log.warning("cannot write file lease; retrying", error=str(exc))
-                    if await self._pause(self._renew, stop):
+                    if await pause_or_stop(self._renew, stop, self._sleep):
                         return False
                     continue
-                if await self._pause(self._verify_delay, stop):
+                if await pause_or_stop(self._verify_delay, stop, self._sleep):
                     return False
                 try:
                     confirm = self._read()
@@ -255,11 +256,11 @@ class FileLeaseCoordinator:
                     return True
                 # Lost the race to another standby: back off and retry.
                 log.info("lost file-lease race; backing off", holder=self._holder)
-                if await self._pause(self._verify_delay, stop):
+                if await pause_or_stop(self._verify_delay, stop, self._sleep):
                     return False
             else:
                 # A live foreign holder: poll at the renew interval until expiry.
-                if await self._pause(self._renew, stop):
+                if await pause_or_stop(self._renew, stop, self._sleep):
                     return False
         return False
 
@@ -301,7 +302,7 @@ class FileLeaseCoordinator:
             if retry_until is not None:
                 remaining = (retry_until - self._utcnow()).total_seconds()
                 seconds = min(seconds, max(0.0, remaining))
-            return await self._pause(seconds, stop) or retry_expired()
+            return await pause_or_stop(seconds, stop, self._sleep) or retry_expired()
 
         while not stop.is_set():
             if await pause_while_holding(self._renew):
@@ -384,28 +385,6 @@ class FileLeaseCoordinator:
                 if not unverified:
                     confirmed_until = durable_until
                 retry_until = None
-
-    # ------------------------------------------------------------------
-    # Timing helper
-
-    async def _pause(self, seconds: float, stop: asyncio.Event) -> bool:
-        """Sleep up to *seconds*, returning early once stop is set.
-
-        Returns True if stop fired (caller should give up), else False.
-        """
-        if stop.is_set():
-            return True
-        sleeper = asyncio.ensure_future(self._sleep(seconds))
-        waiter = asyncio.ensure_future(stop.wait())
-        try:
-            await asyncio.wait({sleeper, waiter}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in (sleeper, waiter):
-                if not task.done():
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-        return stop.is_set()
 
     # ------------------------------------------------------------------
     # Lease file I/O
