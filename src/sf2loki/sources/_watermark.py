@@ -18,13 +18,9 @@ def watermark_datetime(value: str) -> datetime | None:
 
 
 def watermark_metric_seconds(value: str) -> float:
-    """Parse an ISO timestamp for a gauge, falling back to now if unparseable.
-
-    A timestamp without an offset is read as local time for this metric,
-    unlike the UTC default for source resumption.
-    """
+    """Convert a watermark to epoch seconds, falling back to now if unparseable."""
     try:
-        # Do not widen parsing to accept Z as a date/time separator.
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()  # noqa: FURB162
-    except ValueError, AttributeError, TypeError:
-        return datetime.now(UTC).timestamp()
+        dt = watermark_datetime(value)
+    except AttributeError, TypeError:
+        dt = None
+    return (dt if dt is not None else datetime.now(UTC)).timestamp()
