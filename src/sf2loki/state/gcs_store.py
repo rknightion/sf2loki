@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Module-level retry knobs — monkeypatched in tests to keep them fast.
 # Mirrors sinks/loki/sink.py's discipline: bounded, jittered retry around
-# transient object-store errors (5xx, TCP reset, ...). The precondition-
+# transient object-store errors (408, 429, 5xx, TCP reset, ...). The precondition-
 # conflict (412) CAS failure is classified separately below and is never
 # retried. After an ambiguous retry we can verify our own earlier write.
 # ---------------------------------------------------------------------------
@@ -71,6 +71,9 @@ def _status_code(exc: Exception) -> int | None:
 
 _NOT_FOUND = 404
 _PRECONDITION_FAILED = 412
+# Google lists 408, 429 and 5xx as the responses to retry:
+# https://docs.cloud.google.com/storage/docs/retry-strategy
+_RETRYABLE_4XX = frozenset({408, 429})
 
 
 def _is_transient(exc: BaseException) -> bool:
@@ -83,7 +86,7 @@ def _is_transient(exc: BaseException) -> bool:
     status = _status_code(exc)
     if status == _PRECONDITION_FAILED:
         return False
-    if status is not None and status >= 500:
+    if status is not None and (status >= 500 or status in _RETRYABLE_4XX):
         return True
     # The aiohttp transport also raises these on a truncated response body
     # or disconnect before headers; neither inherits from OSError.
