@@ -293,19 +293,24 @@ they differ in where ingestion resumes from:
   re-lists its configured `lookback` window, and a Pub/Sub subscription falls back to
   `sources.pubsub.replay_preset` (`LATEST` or `CUSTOM` resumes from now; `EARLIEST`
   replays Salesforce's ~72h retention window).
-  Use this when you don't know a good resume value, or the checkpoint's own file/object
-  is what's corrupt.
+  Use this when you don't know a good resume value and the checkpoint document is readable.
 
-**Both are safe with respect to data loss, but not with respect to duplicates.**
-sf2loki's ingestion is at-least-once, and Loki dedupes exact-duplicate log lines within
-its per-stream out-of-order/reject window — so:
+If the whole checkpoint document is corrupt, `state delete` cannot read it. Stop all writers
+and restore a known-good copy. If none exists, and you do not use HA with file checkpoints,
+back up and remove the checkpoint file or object, or the `state.json` entry in the dedicated
+checkpoint ConfigMap. This resets every checkpoint: sources can replay data or leave gaps.
+For HA with file checkpoints, do not reset the fencing epoch; follow the
+[fencing recovery guidance](high-availability.md#fencing) before restarting.
+
+Both commands can cause duplicates or data loss. sf2loki's ingestion is at-least-once, and Loki
+dedupes exact-duplicate log lines within its per-stream out-of-order/reject window:
 
 - `state set` to a timestamp/replay-id **earlier** than the true poison point
   re-ingests everything between the new value and the old (real) watermark — a bounded,
   predictable duplicate window you control by how far back you set it.
-- `state delete` re-ingests the source's entire lookback/preset window from scratch —
-  a duplicate window bounded by that source's configured lookback (typically hours),
-  not by how long the checkpoint was actually stuck.
+- `state set` past records that have not been ingested skips those records.
+- For polling sources, `state delete` re-ingests the configured lookback window. Rows older
+  than the lookback that have not yet been ingested are missed.
 - For **Pub/Sub**, `state delete` depends on `sources.pubsub.replay_preset`: with
   `LATEST` or `CUSTOM` (the default), deleting the checkpoint drops the replay position
   so the subscription resumes from now - events between the last real commit and the
