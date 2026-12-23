@@ -74,13 +74,12 @@ separately with configs that point directly to the old and new backfill targets.
 ## Checkpoint value shapes
 
 `state set KEY VALUE` stores VALUE as an opaque string, and `state show` prints it unchanged.
-The command does not validate it, so a value in the wrong shape is read back by the source as
-corrupt. A Pub/Sub value falls back to the configured `replay_preset`. A SOQL-polled or ApexLog
-value that is not a JSON object is read as a bare timestamp with an empty id window. An
-EventLogFile value that is not a JSON object is logged as invalid and the lookback window applies.
-A SOQL-polled or ApexLog timestamp that cannot be read also falls back to the lookback window.
-`sf2loki_checkpoint_load_errors` counts each of these fallbacks once for each key, not once for each
-poll. A restart counts a value that is still stored again.
+The command does not validate it. A Pub/Sub value that cannot be decoded falls back to the
+configured `replay_preset`, or to `LATEST` if the preset is `CUSTOM`. The polling sources accept
+a bare timestamp with an empty id window. An invalid polling watermark logs a warning and falls
+back to the lookback window, which can replay records. See the
+[checkpoint load error counter](../observability/metrics.md#instruments) for how these fallbacks
+are counted.
 Timestamps are ISO 8601 in UTC, such as `2026-05-01T12:00:00Z`. All ids below are synthetic.
 
 | Key family | Key | Value |
