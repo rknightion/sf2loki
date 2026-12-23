@@ -71,6 +71,9 @@ def _parse_checkpoint(raw: str) -> tuple[str, list[str]]:
         parsed = json.loads(raw)
     except ValueError:
         return raw, []
+    except RecursionError:
+        # Nested too deeply to decode: no watermark, so the caller takes the lookback.
+        return "", []
     if isinstance(parsed, dict):
         wm = str(parsed.get("last_ts") or "")
         raw_ids = parsed.get("ids", [])
