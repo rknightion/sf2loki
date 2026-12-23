@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -695,15 +696,39 @@ async def test_commit_updates_last_replay_commit_ts_for_pubsub_key() -> None:
     assert val is not None and val > 0.0
 
 
-async def test_commit_updates_watermark_ts_for_eventlog_objects_key() -> None:
-    src = FakeSource([_entry("eventlog_objects:LoginEvent", "2024-06-01T12:00:00.000Z")])
+_requires_tzset = pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires Unix time.tzset")
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "host_tz"),
+    [
+        pytest.param("2024-06-01T12:00:00.000Z", None, id="zulu"),
+        # POSIX TZ UTC+8 means local time is eight hours behind UTC.
+        pytest.param("2024-06-01T12:00:00", "UTC+8", marks=_requires_tzset, id="naive"),
+        pytest.param("2024-06-01T14:00:00+02:00", "UTC+8", marks=_requires_tzset, id="offset"),
+    ],
+)
+async def test_commit_updates_watermark_ts_for_eventlog_objects_key(
+    timestamp: str, host_tz: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "eventlog_objects:LoginEvent"
+    src = FakeSource([_entry(key, timestamp)])
     sink = FakeSink()
     state = FakeState()
     metrics = Metrics()
     pipe = Pipeline(sources=[src], sink=sink, state=state, batch=_batch_cfg(), metrics=metrics)
 
-    await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+    try:
+        with monkeypatch.context() as patch:
+            if host_tz is not None:
+                patch.setenv("TZ", host_tz)
+                time.tzset()
+            await asyncio.wait_for(pipe.run(asyncio.Event()), timeout=2)
+    finally:
+        if host_tz is not None:
+            time.tzset()
 
+    assert state.committed == {key: timestamp}
     val = metrics.registry.get_sample_value(
         "sf2loki_watermark_timestamp_seconds",
         {"io.m7kni.exporter.collector.name": "eventlog_objects", "object": "LoginEvent"},
