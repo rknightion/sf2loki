@@ -84,7 +84,12 @@ from sf2loki.config import (
     EventLogFileConfig,
     EventLogFileTypeConfig,
 )
-from sf2loki.eventlogfile import parse_checkpoint, parse_created, shape_row
+from sf2loki.eventlogfile import (
+    CHECKPOINT_WATERMARK_FIELD,
+    parse_checkpoint,
+    parse_created,
+    shape_row,
+)
 from sf2loki.model import CheckpointToken, LogEntry
 from sf2loki.obs.collection import Collection, collect
 from sf2loki.obs.metrics import Metrics
@@ -96,6 +101,7 @@ from sf2loki.salesforce.eventlogfile_client import (
 )
 from sf2loki.shaping import LabelCardinalityGuard, should_keep
 from sf2loki.sources._poll_failures import PollFailures
+from sf2loki.sources._watermark import watermark_metric_seconds
 from sf2loki.sources.overlap import category_of_elf
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
@@ -103,6 +109,8 @@ from sf2loki.transforms import compile_rules
 if TYPE_CHECKING:
     from opentelemetry.context import Context
     from opentelemetry.trace import Span
+
+_CHECKPOINT_PREFIX = "eventlogfile:"
 
 # Cap for carried (id, created_date) pairs OLDER than the current watermark.
 # Pairs AT the watermark are always all kept — the next listing is
@@ -233,6 +241,25 @@ class EventLogFileSource:
     """
 
     name = "eventlogfile"
+
+    @staticmethod
+    def record_checkpoint_metric(
+        key: str, value: str, metrics: Metrics, org_label: dict[str, str]
+    ) -> bool:
+        """Record a matching event type's watermark from its checkpoint's JSON."""
+        if not key.startswith(_CHECKPOINT_PREFIX):
+            return False
+        try:
+            parsed = json.loads(value)
+        except ValueError, TypeError:
+            parsed = None
+        ts = parsed.get(CHECKPOINT_WATERMARK_FIELD) if isinstance(parsed, dict) else None
+        metrics.watermark_ts.labels(
+            collector=EventLogFileSource.name,
+            object=key.removeprefix(_CHECKPOINT_PREFIX),
+            **org_label,
+        ).set(watermark_metric_seconds(ts if isinstance(ts, str) else ""))
+        return True
 
     def __init__(
         self,
@@ -540,7 +567,7 @@ class EventLogFileSource:
             else self._sm_fields
         )
         label_fields = type_cfg.labels
-        key = f"eventlogfile:{event_type}"
+        key = f"{_CHECKPOINT_PREFIX}{event_type}"
         # "now" in Salesforce server terms (skew is zero when unknown/small):
         # CreatedDate values are stamped by Salesforce's clock, so the settle
         # gate / lookback / download_max_age comparisons below must use it too.
@@ -667,14 +694,14 @@ class EventLogFileSource:
                 # window that can hold up to 200 pairs.
                 pre_file_value = json.dumps(
                     {
-                        "last_created": current_last_created,
+                        CHECKPOINT_WATERMARK_FIELD: current_last_created,
                         "ids": _serialize_carried_ids(current_ids),
                     },
                     sort_keys=True,
                 )
                 advanced_value = json.dumps(
                     {
-                        "last_created": advanced_last_created,
+                        CHECKPOINT_WATERMARK_FIELD: advanced_last_created,
                         "ids": _serialize_carried_ids(advanced_ids),
                     },
                     sort_keys=True,
@@ -774,7 +801,10 @@ class EventLogFileSource:
         # checkpoint_only token rides the same queue/commit path as a real
         # entry but is never sent to the sink.
         final_value = json.dumps(
-            {"last_created": current_last_created, "ids": _serialize_carried_ids(current_ids)},
+            {
+                CHECKPOINT_WATERMARK_FIELD: current_last_created,
+                "ids": _serialize_carried_ids(current_ids),
+            },
             sort_keys=True,
         )
         cursor_advanced = (current_last_created, current_ids) != (since, ids)

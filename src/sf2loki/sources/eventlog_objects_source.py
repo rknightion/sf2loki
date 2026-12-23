@@ -61,7 +61,7 @@ from sf2loki.salesforce.soql_client import (
 )
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
 from sf2loki.sources._poll_failures import PollFailures
-from sf2loki.sources._watermark import watermark_datetime
+from sf2loki.sources._watermark import watermark_datetime, watermark_metric_seconds
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
 
@@ -71,6 +71,8 @@ _PAGE_LIMIT = 200
 # Rolling Id tail for the ASC path only. Big Objects keep the whole current
 # boundary and do not carry keys from older timestamps.
 _MAX_CARRIED_IDS = 500
+_CHECKPOINT_PREFIX = "eventlog_objects:"
+_WATERMARK_FIELD = "last_ts"
 
 _log = logging.getLogger(__name__)
 
@@ -103,7 +105,7 @@ def _parse_checkpoint(raw: str, *, big_object: bool = False) -> tuple[str, list[
         # Nested too deeply to decode: no watermark, so the caller takes the lookback.
         return "", []
     if isinstance(parsed, dict):
-        wm = str(parsed.get("last_ts") or "")
+        wm = str(parsed.get(_WATERMARK_FIELD) or "")
         raw_ids = parsed.get("event_identifiers" if big_object else "ids", [])
         ids = [str(i) for i in raw_ids] if isinstance(raw_ids, list) else []
         return wm, ids
@@ -147,6 +149,26 @@ class EventLogObjectsSource:
     """
 
     name = "eventlog_objects"
+
+    @staticmethod
+    def record_checkpoint_metric(
+        key: str, value: str, metrics: Metrics, org_label: dict[str, str]
+    ) -> bool:
+        """Record a matching object's watermark from JSON or a legacy bare timestamp."""
+        if not key.startswith(_CHECKPOINT_PREFIX):
+            return False
+        try:
+            parsed = json.loads(value)
+        except ValueError, TypeError:
+            ts = value
+        else:
+            ts = parsed.get(_WATERMARK_FIELD) if isinstance(parsed, dict) else None
+        metrics.watermark_ts.labels(
+            collector=EventLogObjectsSource.name,
+            object=key.removeprefix(_CHECKPOINT_PREFIX),
+            **org_label,
+        ).set(watermark_metric_seconds(ts if isinstance(ts, str) else ""))
+        return True
 
     def __init__(
         self,
@@ -274,7 +296,7 @@ class EventLogObjectsSource:
         state: CheckpointStore,
         stop: asyncio.Event,
     ) -> AsyncIterator[LogEntry]:
-        key = f"eventlog_objects:{obj.name}"
+        key = f"{_CHECKPOINT_PREFIX}{obj.name}"
 
         # --- 1. Resolve watermark + id window ---
         raw = await state.load(key)
@@ -583,8 +605,8 @@ class EventLogObjectsSource:
     ) -> str:
         """Serialize the checkpoint JSON."""
         if big_object:
-            return json.dumps({"last_ts": watermark, "ids": [], "event_identifiers": window})
-        return json.dumps({"ids": window, "last_ts": watermark}, sort_keys=True)
+            return json.dumps({_WATERMARK_FIELD: watermark, "ids": [], "event_identifiers": window})
+        return json.dumps({"ids": window, _WATERMARK_FIELD: watermark}, sort_keys=True)
 
     def _checkpoint_only_entry(
         self, key: str, watermark: str, window: list[str], *, big_object: bool = False

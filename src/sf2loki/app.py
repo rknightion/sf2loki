@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import importlib.util
 import inspect
-import json
 import os
 import signal
 import socket
@@ -110,6 +109,15 @@ _STATUS_CHECKPOINT_LIMIT = 128
 # (eventlogfile/eventlog_objects/apexlog) is bulk. Classification is by
 # source.name, which OrgSource preserves verbatim, so multi-org works unchanged.
 _STREAMING_SOURCE_NAMES = frozenset({"pubsub"})
+
+# Route durable checkpoint observations by key, independently of which source
+# instance produced the token. Non-source keys have no commit metric.
+_CHECKPOINT_METRICS = (
+    PubSubSource.record_checkpoint_metric,
+    EventLogObjectsSource.record_checkpoint_metric,
+    EventLogFileSource.record_checkpoint_metric,
+    ApexLogSource.record_checkpoint_metric,
+)
 
 
 def _lane_of(source: Source) -> str:
@@ -699,69 +707,9 @@ class Pipeline:
     def _record_commit_metric(self, key: str, value: str) -> None:
         org, key = split_org_key(key)
         org_label = {"org": org} if org else {}
-        if key.startswith("pubsub:"):
-            topic = key.removeprefix("pubsub:")
-            self._metrics.last_replay_commit_ts.labels(topic=topic, **org_label).set(
-                datetime.now(UTC).timestamp()
-            )
-        elif key.startswith("eventlog_objects:"):
-            obj = key.removeprefix("eventlog_objects:")
-            self._metrics.watermark_ts.labels(
-                collector="eventlog_objects", object=obj, **org_label
-            ).set(_parse_eventlog_objects_watermark(value))
-        elif key.startswith("eventlogfile:"):
-            event_type = key.removeprefix("eventlogfile:")
-            self._metrics.watermark_ts.labels(
-                collector="eventlogfile", object=event_type, **org_label
-            ).set(_parse_eventlogfile_watermark(value))
-        elif key == "apexlog":
-            self._metrics.watermark_ts.labels(
-                collector="apexlog", object="apexlog", **org_label
-            ).set(_parse_apexlog_watermark(value))
-
-
-def _parse_watermark_seconds(value: str) -> float:
-    """Best-effort parse of a checkpoint value into a Unix timestamp.
-
-    This feeds an observability gauge only — an unparseable value falls back
-    to "now" rather than raising, since it must never break checkpoint commit.
-    """
-    try:
-        # Do not widen parsing to accept Z as a date/time separator.
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()  # noqa: FURB162
-    except ValueError, AttributeError, TypeError:
-        return datetime.now(UTC).timestamp()
-
-
-def _parse_json_watermark(value: str, field: str, *, allow_bare: bool = False) -> float:
-    """Parse a JSON checkpoint *field* (or legacy bare ISO string) → Unix ts.
-
-    Falls back to "now" on any parse error — observability only, never raises.
-    """
-    try:
-        parsed = json.loads(value)
-    except ValueError, TypeError:
-        return _parse_watermark_seconds(value) if allow_bare else datetime.now(UTC).timestamp()
-    if isinstance(parsed, dict):
-        ts = parsed.get(field)
-        if isinstance(ts, str) and ts:
-            return _parse_watermark_seconds(ts)
-    return datetime.now(UTC).timestamp()
-
-
-def _parse_eventlog_objects_watermark(value: str) -> float:
-    """Parse an eventlog_objects checkpoint (JSON {"last_ts", ...} or bare ISO) → Unix ts."""
-    return _parse_json_watermark(value, "last_ts", allow_bare=True)
-
-
-def _parse_eventlogfile_watermark(value: str) -> float:
-    """Parse an eventlogfile checkpoint (JSON {"last_created", "ids"}) → Unix ts."""
-    return _parse_json_watermark(value, "last_created")
-
-
-def _parse_apexlog_watermark(value: str) -> float:
-    """Parse an apexlog checkpoint (JSON {"last_ts", "ids"}) → Unix ts."""
-    return _parse_json_watermark(value, "last_ts")
+        for record in _CHECKPOINT_METRICS:
+            if record(key, value, self._metrics, org_label):
+                break
 
 
 async def _drain_with_grace(awaitable: Awaitable[None], stop: asyncio.Event, grace: float) -> None:

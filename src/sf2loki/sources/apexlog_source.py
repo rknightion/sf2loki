@@ -55,13 +55,14 @@ from sf2loki.salesforce.apexlog_client import (
 from sf2loki.salesforce.soql_client import is_salesforce_id
 from sf2loki.shaping import extract_timestamp_checked, route_fields, should_keep
 from sf2loki.sources._poll_failures import PollFailures
-from sf2loki.sources._watermark import watermark_datetime
+from sf2loki.sources._watermark import watermark_datetime, watermark_metric_seconds
 from sf2loki.state.base import CheckpointStore
 from sf2loki.transforms import compile_rules
 
 _PAGE_LIMIT = 200
 _MAX_CARRIED_IDS = 500
 _CHECKPOINT_KEY = "apexlog"
+_WATERMARK_FIELD = "last_ts"
 
 _log = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ def _parse_checkpoint(raw: str) -> tuple[str, list[str]]:
         # Nested too deeply to decode: no watermark, so the caller takes the lookback.
         return "", []
     if isinstance(parsed, dict):
-        wm = str(parsed.get("last_ts") or "")
+        wm = str(parsed.get(_WATERMARK_FIELD) or "")
         raw_ids = parsed.get("ids", [])
         ids = [str(i) for i in raw_ids] if isinstance(raw_ids, list) else []
         return wm, ids
@@ -102,6 +103,23 @@ class ApexLogSource:
     """Polls ApexLog via the Tooling API and yields one :class:`LogEntry` per log."""
 
     name = "apexlog"
+
+    @staticmethod
+    def record_checkpoint_metric(
+        key: str, value: str, metrics: Metrics, org_label: dict[str, str]
+    ) -> bool:
+        """Record the ApexLog watermark from a matching checkpoint's JSON."""
+        if key != _CHECKPOINT_KEY:
+            return False
+        try:
+            parsed = json.loads(value)
+        except ValueError, TypeError:
+            parsed = None
+        ts = parsed.get(_WATERMARK_FIELD) if isinstance(parsed, dict) else None
+        metrics.watermark_ts.labels(
+            collector=ApexLogSource.name, object=ApexLogSource.name, **org_label
+        ).set(watermark_metric_seconds(ts if isinstance(ts, str) else ""))
+        return True
 
     def __init__(
         self,
@@ -331,7 +349,9 @@ class ApexLogSource:
                         self._collection.error(exc, failed=False)
                         skip_reason = "download_error"
 
-                ckpt = json.dumps({"ids": list(window), "last_ts": watermark}, sort_keys=True)
+                ckpt = json.dumps(
+                    {"ids": list(window), _WATERMARK_FIELD: watermark}, sort_keys=True
+                )
                 yield self._build_entry(payload, watermark, ckpt, body, skip_reason)
                 emitted_any = True
                 self._metrics.apexlog_logs_ingested.inc()
@@ -346,7 +366,7 @@ class ApexLogSource:
             # (and every cycle after a restart) re-fetches and re-drops the
             # identical window forever. Commit the final position via a
             # checkpoint_only entry instead (never sent to the sink).
-            ckpt = json.dumps({"ids": list(window), "last_ts": watermark}, sort_keys=True)
+            ckpt = json.dumps({"ids": list(window), _WATERMARK_FIELD: watermark}, sort_keys=True)
             yield LogEntry(
                 timestamp=datetime.now(UTC),
                 labels={},
