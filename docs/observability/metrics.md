@@ -158,7 +158,7 @@ for how the health rules handle missing telemetry.
 | `sf2loki_salesforce_api_throttled` | Counter | per api | Salesforce REST calls rejected with `REQUEST_LIMIT_EXCEEDED` |
 | `sf2loki_pubsub_stream_up` | Gauge | per topic | 1 while a topic's subscribe stream is connected and healthy, 0 while erroring/reconnecting (initialized to 0 on topic start) |
 | `sf2loki_pubsub_stream_errors` | Counter | `topic`, `reason`, `org` (multi-org only) | Pub/Sub subscribe stream errors by bounded reason (`delivery_limit_exceeded`, `invalid_replay_id`, `invalid_argument`, `managed_config_error`, `unauthenticated`, `stream_stalled`, `grpc_error`, `stream_error`). Exported with `_total` suffix. |
-| `sf2loki_watermark_timestamp_seconds` | Gauge | `io.m7kni.exporter.collector.name`, `object`, `org` (multi-org only) | Unix ts of the current polling watermark |
+| `sf2loki_watermark_timestamp_seconds` | Gauge | `io.m7kni.exporter.collector.name`, `object`, `org` (multi-org only) | Unix ts of the current polling watermark. A timestamp without an offset is read as UTC. |
 | `sf2loki_watermark_stalls` | Counter | per collector/object | Poll cycles that made no progress because a full page shared one timestamp boundary (a compound-cursor stall would silently drop newer data) |
 | `sf2loki_pubsub_managed_commits` | Counter | `topic`, `outcome` | Managed-subscription replay commits: `sent` (written to the stream), `confirmed` or `failed` (Salesforce's commit response) |
 | `sf2loki_pubsub_managed_held` | Counter | `topic`, `reason` | Records on a managed subscription that were not delivered (`dropped`, `undecodable` or `filtered`) and so hold its server-side cursor until the next reconnect, which sf2loki forces (see [Alerts](alerts.md#managed-subscription-cursor-held)) |

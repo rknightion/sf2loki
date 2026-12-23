@@ -69,6 +69,9 @@ explicitly configured topics.
 `replay_preset: EARLIEST` is a one-time catch-up tool (Salesforce retains roughly 72h of replay
 history for standard streams) — leave deployments on `LATEST`/`CUSTOM` day to day.
 
+For a malformed or empty locally stored replay id, the source uses `replay_preset` instead of
+`expired_replay_fallback`. See [checkpoint value shapes](../deployment/state.md#checkpoint-value-shapes).
+
 ## Expired replay id fallback
 
 When Salesforce rejects a stored `replay_id` as expired (older than the roughly 72-hour retention
