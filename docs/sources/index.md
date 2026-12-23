@@ -11,6 +11,9 @@ opt-in.
 | EventLogFile (CSV) | `sources.eventlogfile` | lists + downloads `EventLogFile` CSV blobs, one row per `LogEntry` |
 | ApexLog | `sources.apexlog` | Tooling API polling of Apex debug logs (opt-in, own category) |
 
+The `sf2loki starting` log includes an `apexlog` boolean. In a multi-org deployment it is
+`true` when ApexLog is enabled for any configured org.
+
 See [Pub/Sub Streaming](pubsub.md), [SOQL-Polled Objects](eventlog-objects.md),
 [EventLogFile](eventlogfile.md), and [ApexLog](apexlog.md) for per-source detail, plus
 [PII Redaction & Sampling](pii-and-sampling.md) and [Cost Controls](cost-controls.md) for

@@ -37,6 +37,10 @@ service:
 - Enable Salesforce org-limit gauges (API usage, storage, streaming events)
   with `salesforce.limits.enabled: true`.
 
+When metrics export is enabled, `service.telemetry.export_interval` must be at least `1ms`.
+If your configuration sets a smaller interval, change it before starting sf2loki; otherwise
+configuration validation fails.
+
 See [Configuration](../configuration/index.md) for the full `service.telemetry` field
 reference.
 

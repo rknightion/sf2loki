@@ -39,6 +39,14 @@ found the topic but the integration user cannot subscribe. Check that user's sub
 permissions for the channel. For platform events, check Read access to the event. Rerun
 `doctor` to verify that the row reports `PASS`.
 
+## Polling failure logs
+
+For ApexLog listing and standard SOQL object polling, the first two consecutive listing or query
+failures are logged at `WARNING`; the third and later failures are logged at `ERROR`. A successful
+listing or query resets the count, even when it returns no rows. Salesforce API request-limit
+errors are logged separately at `ERROR` and the source waits for the next poll. Check the error
+detail, Salesforce permissions and API headroom, then run `doctor` to check the connection.
+
 ## Why do I see periodic Pub/Sub reconnects every N minutes?
 
 A sawtooth on `sf2loki_pubsub_reconnects` / `sf2loki_auth_refreshes` at a regular interval is
