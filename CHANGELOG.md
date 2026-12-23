@@ -1,5 +1,35 @@
 # Changelog
 
+## [3.0.0](https://github.com/rknightion/sf2loki/compare/v2.2.1...v3.0.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* move the collector metrics to the shared exporter names ([#820](https://github.com/rknightion/sf2loki/issues/820))
+
+### Features
+
+* move the collector metrics to the shared exporter names ([#820](https://github.com/rknightion/sf2loki/issues/820)) ([b1926cd](https://github.com/rknightion/sf2loki/commit/b1926cd1add51b47b7e2c76ca8e3dff432872ced))
+
+
+### Bug Fixes
+
+* count unreadable checkpoints as load errors, not SOQL poll errors ([#836](https://github.com/rknightion/sf2loki/issues/836)) ([0761d50](https://github.com/rknightion/sf2loki/commit/0761d506a7a1aa20bb9f01b6b455c5aa8172ab30))
+* settle eight faults in leases, retries, doctor and polling ([#834](https://github.com/rknightion/sf2loki/issues/834)) ([49942d1](https://github.com/rknightion/sf2loki/commit/49942d11a276950f49fb4d8488cebabece57ef90))
+
+
+### Code Refactoring
+
+* share small helpers, drop unused code and simplify backfill ([#833](https://github.com/rknightion/sf2loki/issues/833)) ([0a4026e](https://github.com/rknightion/sf2loki/commit/0a4026edbb518e5b7d0643ca375173fb4eb4c283))
+
+
+### Documentation
+
+* give every published page a kind and a reader ([#830](https://github.com/rknightion/sf2loki/issues/830)) ([47eb3f9](https://github.com/rknightion/sf2loki/commit/47eb3f9bce3dac2d48cf2b2d35462702ae720922))
+* refresh documentation for changes since 518ab100804a ([#839](https://github.com/rknightion/sf2loki/issues/839)) ([653daf3](https://github.com/rknightion/sf2loki/commit/653daf3067f590e3f00e100c4ea32744b1a528a4))
+* refresh documentation for changes since f81732f3e16d ([#835](https://github.com/rknightion/sf2loki/issues/835)) ([518ab10](https://github.com/rknightion/sf2loki/commit/518ab100804a0a0ee3c0a824c9750147d1e72d49))
+* refresh documentation for changes since v2.2.1 ([#826](https://github.com/rknightion/sf2loki/issues/826)) ([f81732f](https://github.com/rknightion/sf2loki/commit/f81732f3e16d94a923790fe052236020cdf3a77a))
+
 ## [2.2.1](https://github.com/rknightion/sf2loki/compare/v2.2.0...v2.2.1) (2026-12-21)
 
 
