@@ -1518,6 +1518,15 @@ async def test_aborted_summary_excludes_unacknowledged_chunk(
     assert totals.groups() == ("3", "1")
     assert re.search(r"\brows_attempted=6\b", out)
     assert re.search(r"\brows_delivery_unknown=2\b", out)
+    accepted = sum(len(c.request.content) for c in route.calls if c.response.status_code == 204)
+    assert f"bytes_pushed={accepted}" in out.split()
+    # Count the original chunks once, not split requests or retries.
+    attempted = sum(
+        len(str(value[1]).encode())
+        for i in (0, 3, 4)
+        for value in _all_values([_decode_pushes(route)[i]])
+    )
+    assert f"bytes_attempted={attempted}" in out.split()
 
 
 # ---------------------------------------------------------------------------
@@ -1612,6 +1621,68 @@ def test_cli_backfill_resolves_event_types_for_selected_interval(
 # ---------------------------------------------------------------------------
 # Summary output
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("types", "status", "exit_code", "reason"),
+    [
+        ("*", 400, 1, "discovery failed"),
+        ("*", 200, 0, "no event types"),
+        ("Login", 200, 0, "no remaining files"),
+        ("Login", 400, 0, "partial"),
+    ],
+)
+@respx.mock
+def test_cli_backfill_zero_files(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    types: str,
+    status: int,
+    exit_code: int,
+    reason: str,
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    monkeypatch.setattr("sf2loki.cli.load", lambda _path: cfg)
+    _mock_token()
+    body = {"records": [], "done": True} if status == 200 else {"message": "private-detail"}
+    respx.get(QUERY_URL).mock(return_value=httpx.Response(status, json=body))
+
+    assert main(["backfill", "--since", "2026-06-01", "--event-types", types]) == exit_code
+    out, err = capsys.readouterr()
+    assert "files=0" in out and reason in out
+    assert "private-detail" not in out + err
+    assert not (tmp_path / "state-backfill.json").exists()
+
+
+@respx.mock
+def test_cli_backfill_partial_download_progress(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem)
+    monkeypatch.setattr("sf2loki.cli.load", lambda _path: cfg)
+    _mock_token()
+    failed = _file("failed", "Login", _created(1))
+    _mock_list_files({"Login": [failed], "API": [_file("good", "API", _created(1))]})
+    respx.get(_logfile_url(failed.id)).mock(return_value=httpx.Response(400, text="private-detail"))
+    _mock_downloads({"good": _csv([(_ts(1), "private-row")])})
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        out, err = capsys.readouterr()
+        assert "summary:" not in out and "type=2/2" in err
+        assert "private-detail" not in out + err and failed.id not in out + err
+        return httpx.Response(204)
+
+    respx.post(LOKI_URL).mock(side_effect=accept)
+    assert main(["backfill", "--since", "2026-06-01", "--event-types", "Login,API"]) == 0
+    out, err = capsys.readouterr()
+    assert "partial" in out and "files=1" in out
+    assert "files=1" in err and "private-row" not in out + err
+    assert set(json.loads((tmp_path / "state-backfill.json").read_text())) == {"backfill:Daily:API"}
 
 
 @respx.mock
