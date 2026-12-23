@@ -128,3 +128,29 @@ async def test_unreadable_checkpoint_counted_once_and_not_as_poll_error(
     await store.commit(key, _BAD)
     await cycle()
     assert loads() == 2.0  # a value that goes bad again is a new fault
+
+
+@pytest.mark.parametrize(
+    ("make", "collector", "key"),
+    [
+        (_apexlog, "apexlog", "apexlog"),
+        (_eventlog_objects, "eventlog_objects", "eventlog_objects:LoginEvent"),
+    ],
+    ids=["apexlog", "eventlog_objects"],
+)
+async def test_too_deeply_nested_checkpoint_falls_back(
+    tmp_path: pathlib.Path, make: Callable[[Metrics], Source], collector: str, key: str
+) -> None:
+    store = FileCheckpointStore(tmp_path / "state.json")
+    await store.commit(key, "[" * 200_000)  # the JSON parser raises RecursionError
+    metrics = Metrics()
+
+    assert [e async for e in make(metrics).events(store, asyncio.Event())] == []
+
+    assert (
+        metrics.registry.get_sample_value(
+            "sf2loki_checkpoint_load_errors_total",
+            {"io.m7kni.exporter.collector.name": collector},
+        )
+        == 1.0
+    )
