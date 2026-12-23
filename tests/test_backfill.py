@@ -16,6 +16,7 @@ import json
 import re
 import weakref
 from collections.abc import AsyncIterator, Callable
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,6 +31,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import SecretStr
 
 from sf2loki import backfill as backfill_module
+from sf2loki.auth.jwt_auth import TokenProvider
 from sf2loki.backfill import parse_backfill_date, run_backfill
 from sf2loki.cli import main
 from sf2loki.config import AzureStateConfig, Config, ConfigMapStateConfig, StateConfig
@@ -43,6 +45,7 @@ from sf2loki.salesforce.eventlogfile_client import (
 )
 from sf2loki.sinks.base import RetryableSinkError
 from sf2loki.sinks.loki import sink as sink_module
+from sf2loki.sources.eventlogfile_source import EventLogFileSource
 from sf2loki.state.file_store import FileCheckpointStore
 from sf2loki.state.gcs_store import GcsCheckpointStore
 from sf2loki.state.s3_store import S3CheckpointStore
@@ -1688,6 +1691,89 @@ async def test_backfill_applies_configured_transforms(tmp_path, private_key_pem:
     assert len(rows) == 1  # secret-row dropped by drop_row
     hashed = hashlib.sha256(b"pepperkeep-me").hexdigest()[:16]
     assert rows == [hashed]
+
+
+@pytest.mark.parametrize("offset", ["+0000", ""], ids=["offset", "naive"])
+@respx.mock
+async def test_backfill_and_live_shape_the_same_elf_row(
+    tmp_path: Path, private_key_pem: str, offset: str
+) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        private_key_pem,
+        salesforce={"environment": "sandbox"},
+        sources={
+            "eventlogfile": {
+                "interval": "Daily",
+                "settle_window": "1m",
+                "event_types": [
+                    {
+                        "name": "Login",
+                        "labels": ["CATEGORY"],
+                        "structured_metadata_fields": ["CATEGORY", "TIMESTAMP_DERIVED"],
+                    }
+                ],
+                "transforms": [
+                    {"action": "drop_field", "fields": ["TIMESTAMP_DERIVED"]},
+                    {"action": "mask", "fields": ["CATEGORY"]},
+                ],
+            }
+        },
+    )
+    # Recent enough that the CreatedDate fallback is not clamped, but settled.
+    created = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=15)
+    file_id = _record_id("parity")
+    record = {
+        "Id": file_id,
+        "EventType": "Login",
+        "Interval": "Daily",
+        "CreatedDate": created.strftime("%Y-%m-%dT%H:%M:%S.000") + offset,
+    }
+    _mock_token()
+    respx.get(QUERY_URL).mock(
+        return_value=httpx.Response(200, json={"records": [record], "done": True})
+    )
+    _mock_downloads(
+        {file_id: "TIMESTAMP_DERIVED,CATEGORY,ROW\r\n20260630010000.000,raw,example\r\n"}
+    )
+    push = respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    code = await run_backfill(
+        cfg,
+        since=created - timedelta(hours=1),
+        until=None,
+        event_types=None,
+        interval="Daily",
+        ingest_timestamps=False,
+        concurrency=1,
+    )
+    assert code == 0
+    (body,) = _decode_pushes(push)
+    streams = body["streams"]
+    assert isinstance(streams, list)
+    (stream,) = streams
+    ([timestamp_ns, line, metadata],) = stream["values"]
+    assert timestamp_ns == str(int(created.timestamp()) * 1_000_000_000)
+
+    assert cfg.salesforce is not None
+    async with httpx.AsyncClient() as http:
+        client = EventLogFileClient(cfg.salesforce, TokenProvider(cfg.salesforce, http), http)
+        source = EventLogFileSource(cfg.sources.eventlogfile, client, sm_fields=[], poll_once=True)
+        with closing(FileCheckpointStore(tmp_path / "live.json")) as store:
+            (live,) = [entry async for entry in source.events(store, asyncio.Event())]
+
+    assert live.timestamp == created
+    assert live.line == line == '{"CATEGORY": "***", "ROW": "example"}'
+    assert live.structured_metadata == metadata == {"CATEGORY": "***", "level": "info"}
+    assert live.labels == {"CATEGORY": "***", "source": "eventlogfile", "event_type": "Login"}
+    assert stream["stream"] == {
+        **live.labels,
+        "backfill": "true",
+        "environment": "sandbox",
+        "job": "sf2loki",
+        "service_name": "sf2loki",
+        "sf_org_id": "synthetic-org-a",
+    }
 
 
 # ---------------------------------------------------------------------------
