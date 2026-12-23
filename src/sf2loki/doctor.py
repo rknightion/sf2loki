@@ -206,28 +206,32 @@ async def _check_permissions(
     tokens: TokenProvider,
     metrics: Metrics,
 ) -> CheckResult:
-    """Prove 'View Event Log Files' via describe; optionally probe one stored object."""
-    url = f"{tok.instance_url}/services/data/v{sf.api_version}/sobjects/EventLogFile/describe"
-    try:
-        resp = await http_client.get(url, headers={"Authorization": f"Bearer {tok.value}"})
-    except httpx.HTTPError as exc:
-        return CheckResult("permissions", "FAIL", f"EventLogFile describe request failed: {exc}")
+    """Check EventLogFile and stored object access when their sources are enabled."""
+    detail = "EventLogFile source disabled"
+    if cfg.sources.eventlogfile.enabled:
+        url = f"{tok.instance_url}/services/data/v{sf.api_version}/sobjects/EventLogFile/describe"
+        try:
+            resp = await http_client.get(url, headers={"Authorization": f"Bearer {tok.value}"})
+        except httpx.HTTPError as exc:
+            return CheckResult(
+                "permissions", "FAIL", f"EventLogFile describe request failed: {exc}"
+            )
 
-    if resp.status_code == 403:
-        return CheckResult(
-            "permissions",
-            "FAIL",
-            "HTTP 403 describing EventLogFile — the integration user likely lacks the "
-            f"'View Event Log Files' permission: {resp.text}",
-        )
-    if not resp.is_success:
-        return CheckResult(
-            "permissions",
-            "FAIL",
-            f"EventLogFile describe failed: HTTP {resp.status_code} — {resp.text}",
-        )
+        if resp.status_code == 403:
+            return CheckResult(
+                "permissions",
+                "FAIL",
+                "HTTP 403 describing EventLogFile — the integration user likely lacks the "
+                f"'View Event Log Files' permission: {resp.text}",
+            )
+        if not resp.is_success:
+            return CheckResult(
+                "permissions",
+                "FAIL",
+                f"EventLogFile describe failed: HTTP {resp.status_code} — {resp.text}",
+            )
 
-    detail = "EventLogFile describe OK (View Event Log Files granted)"
+        detail = "EventLogFile describe OK (View Event Log Files granted)"
     eventlog_objects = cfg.sources.eventlog_objects
     if eventlog_objects.enabled and eventlog_objects.objects:
         probe_objects = [
