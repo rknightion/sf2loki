@@ -26,8 +26,7 @@ Safety model:
 adding a new "list all keys" method to the stores (out of scope for #63,
 which only asks for a minimal ``delete``), this reads the store's private
 in-memory document cache directly once ``load`` has populated it — every
-concrete store keeps the whole checkpoint document in a ``_cache`` dict (see
-``file_store.py``/``s3_store.py``/``gcs_store.py``'s ``_ensure_loaded``). The
+concrete store keeps the whole checkpoint document in a ``_cache`` dict. The
 file store's internal fencing bookkeeping key (``__fence_epoch__``) is
 filtered out of the listing — it is plumbing, not a checkpoint.
 """
