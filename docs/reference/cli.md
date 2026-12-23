@@ -52,6 +52,8 @@ on the daemon's existing probe listener.
 
 Validates configuration and wiring **offline** — secrets resolve, Loki labels are legal, sources
 don't overlap — and never touches the network. Exits `0` (ok) or `2` (invalid).
+It does not start the metrics or trace exporters. Use `doctor` to probe the configured
+telemetry endpoints.
 
 ```bash
 sf2loki --check --config config.yaml
