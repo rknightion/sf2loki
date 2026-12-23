@@ -19,7 +19,7 @@ before its last confirmed write, so its count always starts before a standby's,
 and it stops leading before ``lease_duration`` is up (see ``_valid_until_from``).
 
 This module mirrors ``coordinate/file_lease.py``'s ``run`` → ``_acquire`` →
-``_hold`` → ``_pause`` loop shape, injected ``utcnow``/``sleep``, and
+``_hold`` loop shape, stop-aware waits, injected ``utcnow``/``sleep``, and
 ``check_fence``/``is_leader``/``holder`` surface.
 
 The coordinator talks to a thin adapter (``read_lease``/``create_lease``/
@@ -34,7 +34,6 @@ without the extra raises ``ImportError``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import math
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -43,7 +42,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from sf2loki._kubernetes import k8s_status, open_k8s_api
 from sf2loki.coordinate._object_lease import _elapsed_time
+from sf2loki.coordinate._timing import pause_or_stop
 from sf2loki.coordinate.base import StateFenceError
 from sf2loki.obs.logging import get_logger
 
@@ -122,17 +123,6 @@ class _LeaseApi(Protocol):
     async def read_lease(self) -> _Lease | None: ...
     async def create_lease(self, body: _LeaseBody) -> _Lease: ...
     async def replace_lease(self, body: _LeaseBody) -> _Lease: ...
-
-
-def _status(exc: Exception) -> int | None:
-    """HTTP status from a ``kubernetes_asyncio`` ``ApiException``-shaped error.
-
-    Duck-typed (``getattr(exc, "status", None)``) rather than
-    ``except ApiException`` so this module never needs to import
-    ``kubernetes_asyncio`` just to catch its exception type.
-    """
-    status = getattr(exc, "status", None)
-    return status if isinstance(status, int) else None
 
 
 _NOT_FOUND = 404
@@ -329,7 +319,7 @@ class K8sLeaseCoordinator:
                     acquired = await self._claim(lease)
                     if acquired is not None:
                         return acquired
-            if await self._pause(self._renew, stop):
+            if await pause_or_stop(self._renew, stop, self._sleep):
                 return None
         return None
 
@@ -347,7 +337,7 @@ class K8sLeaseCoordinator:
                 acquired = await self._require_api.replace_lease(body)
         # The adapter exposes status codes without requiring the optional SDK's error type.
         except Exception as exc:  # noqa: BLE001
-            if _status(exc) == _CONFLICT:
+            if k8s_status(exc) == _CONFLICT:
                 log.info("lost k8s-lease claim race; backing off", holder=self._holder)
             else:
                 log.warning("cannot claim k8s lease; retrying", error=str(exc))
@@ -429,7 +419,7 @@ class K8sLeaseCoordinator:
         next_renewal = self._monotonic() + self._renew
         while not stop.is_set():
             delay = min(next_renewal, self._valid_until) - self._monotonic()
-            if await self._pause(max(0.0, delay), stop):
+            if await pause_or_stop(max(0.0, delay), stop, self._sleep):
                 return
             started = self._monotonic()
             remaining = self._valid_until - started
@@ -474,7 +464,7 @@ class K8sLeaseCoordinator:
                     )
             # Classify adapter failures here so an API fault follows the lease surrender policy.
             except Exception as exc:  # noqa: BLE001
-                status = _status(exc)
+                status = k8s_status(exc)
                 if status == _CONFLICT:
                     log.warning(
                         "k8s lease renewal lost the CAS; surrendering",
@@ -507,28 +497,6 @@ class K8sLeaseCoordinator:
                 self._valid_until = self._valid_until_from(started)
 
     # ------------------------------------------------------------------
-    # Timing helper
-
-    async def _pause(self, seconds: float, stop: asyncio.Event) -> bool:
-        """Sleep up to *seconds*, returning early once stop is set.
-
-        Returns True if stop fired (caller should give up), else False.
-        """
-        if stop.is_set():
-            return True
-        sleeper = asyncio.ensure_future(self._sleep(seconds))
-        waiter = asyncio.ensure_future(stop.wait())
-        try:
-            await asyncio.wait({sleeper, waiter}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in (sleeper, waiter):
-                if not task.done():
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-        return stop.is_set()
-
-    # ------------------------------------------------------------------
     # Adapter read
 
     async def _read(self) -> _Lease | None:
@@ -536,7 +504,7 @@ class K8sLeaseCoordinator:
         try:
             lease = await self._require_api.read_lease()
         except Exception as exc:
-            if _status(exc) == _NOT_FOUND:
+            if k8s_status(exc) == _NOT_FOUND:
                 return None
             raise
         if (
@@ -550,24 +518,10 @@ class K8sLeaseCoordinator:
     # ------------------------------------------------------------------
     # Default adapter factory (lazy import — needs the ``k8s`` extra)
 
-    def _default_api_factory(self) -> AbstractAsyncContextManager[Any]:
-        from kubernetes_asyncio import client, config
-
-        cfg = self._cfg
-
-        @asynccontextmanager
-        async def _cm() -> AsyncGenerator[_RealLeaseAdapter]:
-            if cfg.kubeconfig is not None:
-                await config.load_kube_config(config_file=str(cfg.kubeconfig))
-            else:
-                config.load_incluster_config()
-            api_client = client.ApiClient()
-            try:
-                yield _RealLeaseAdapter(client.CoordinationV1Api(api_client), cfg)
-            finally:
-                await api_client.close()
-
-        return _cm()
+    @asynccontextmanager
+    async def _default_api_factory(self) -> AsyncGenerator[_RealLeaseAdapter]:
+        async with open_k8s_api("CoordinationV1Api", self._cfg.kubeconfig) as api:
+            yield _RealLeaseAdapter(api, self._cfg)
 
 
 class _RealLeaseAdapter:
