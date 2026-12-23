@@ -2128,6 +2128,38 @@ async def test_limits_warns_when_remaining_low(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(httpx.ConnectError("no route"), id="cannot-connect"),
+        pytest.param(httpx.ConnectTimeout(""), id="timeout-without-message"),
+        pytest.param(httpx.Response(200, text="<html>maintenance</html>"), id="not-json"),
+        pytest.param(httpx.Response(200, json=["unexpected"]), id="json-of-another-shape"),
+        pytest.param(httpx.Response(401), id="token-refresh-refused"),
+    ],
+)
+@respx.mock
+async def test_limits_failure_keeps_the_rest_of_the_report(
+    base_config: Callable[..., Config],
+    capsys: pytest.CaptureFixture[str],
+    answer: httpx.Response | Exception,
+) -> None:
+    token = httpx.Response(200, json={"access_token": "tok", "instance_url": INSTANCE_URL})
+    respx.post(TOKEN_URL).mock(side_effect=[token, httpx.Response(400, json={"error": "denied"})])
+    _mock_describe_ok()
+    _mock_loki_ok()
+    respx.get(LIMITS_URL).mock(side_effect=[answer])
+
+    rc = await run_doctor(_write_yaml(base_config()), json_output=True)
+
+    assert rc == 1
+    rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["checks"]}
+    assert rows["limits"]["status"] == "FAIL"
+    assert rows["limits"]["detail"].removeprefix("org limits fetch failed: ")
+    assert rows["loki"]["status"] == "PASS"
+
+
+@pytest.mark.asyncio
 @respx.mock
 async def test_limits_pass_when_remaining_healthy(
     base_config: Callable[..., Config], capsys: pytest.CaptureFixture[str]
