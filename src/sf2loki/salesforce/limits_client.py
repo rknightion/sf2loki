@@ -14,7 +14,7 @@ from sf2loki.config import SalesforceConfig
 
 
 class LimitsError(Exception):
-    """Raised when the Salesforce limits endpoint returns a non-2xx (non-401) response."""
+    """Raised when the limits endpoint returns a non-2xx (non-401) or misshapen response."""
 
 
 class LimitsClient:
@@ -50,8 +50,12 @@ class LimitsClient:
         if not response.is_success:
             raise LimitsError(f"limits query failed: HTTP {response.status_code} — {response.text}")
 
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise LimitsError("limits query failed: response is not a JSON object")
+
         result: dict[str, dict[str, int]] = {}
-        for name, info in response.json().items():
+        for name, info in payload.items():
             if isinstance(info, dict) and "Max" in info and "Remaining" in info:
                 try:
                     result[name] = {"Max": int(info["Max"]), "Remaining": int(info["Remaining"])}

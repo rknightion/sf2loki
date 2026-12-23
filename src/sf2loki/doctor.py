@@ -1351,8 +1351,10 @@ async def _check_limits(
     client = LimitsClient(sf, tokens, http_client)
     try:
         limits = await client.fetch()
-    except LimitsError as exc:
-        return CheckResult("limits", "FAIL", f"org limits fetch failed: {exc}")
+    # The client lets transport errors, bad JSON (a ValueError) and a refused token refresh through.
+    except (LimitsError, AuthError, httpx.HTTPError, ValueError) as exc:
+        reason = str(exc) or type(exc).__name__
+        return CheckResult("limits", "FAIL", f"org limits fetch failed: {reason}")
 
     parts: list[str] = []
     warn = False
