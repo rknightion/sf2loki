@@ -468,7 +468,7 @@ async def _process_files(run: _Run, event_type: _EventType, files: list[EventLog
             file_meta, rows, task = window[0]
             try:
                 ok = await _process_file(run, event_type, file_meta, rows, await task)
-            except EventLogFileError as exc:
+            except (EventLogFileError, AuthError) as exc:
                 print(f"{_LOG_PREFIX}: download failed: {_failure_detail(exc)}", file=sys.stderr)
                 return _STOP_TYPE
             if not ok:
@@ -608,7 +608,7 @@ async def _process_event_type(run: _Run, name: str) -> str:
                 outcome = await _process_files(run, event_type, files)
                 if outcome != _CONTINUE:
                     return outcome
-    except EventLogFileError as exc:
+    except (EventLogFileError, AuthError) as exc:
         print(f"{_LOG_PREFIX}: listing stopped: {_failure_detail(exc)}", file=sys.stderr)
         return _STOP_TYPE
     return _CONTINUE
