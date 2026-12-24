@@ -1686,6 +1686,69 @@ def test_cli_backfill_partial_download_progress(
 
 
 @respx.mock
+def test_cli_backfill_auth_error_during_listing(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem, salesforce={"org_id": "synthetic-org-a"})
+    monkeypatch.setattr("sf2loki.cli.load", lambda _path: cfg)
+    respx.post(TOKEN_ENDPOINT).mock(
+        return_value=httpx.Response(
+            400, json={"error": "invalid_grant", "error_description": "oauth-secret-marker"}
+        )
+    )
+
+    assert main(["backfill", "--since", "2026-06-01", "--event-types", "Login"]) == 0
+    out, err = capsys.readouterr()
+    assert "partial" in out and "files=0" in out
+    assert "listing stopped: Salesforce authentication failed" in err
+    assert "oauth-secret-marker" not in out + err
+    assert not (tmp_path / "state-backfill.json").exists()
+
+
+@respx.mock
+def test_cli_backfill_auth_error_during_download(
+    tmp_path: Path,
+    private_key_pem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = _make_cfg(tmp_path, private_key_pem, salesforce={"org_id": "synthetic-org-a"})
+    monkeypatch.setattr("sf2loki.cli.load", lambda _path: cfg)
+    respx.post(TOKEN_ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(200, json={"access_token": "tok-1", "instance_url": INSTANCE_URL}),
+            httpx.Response(
+                400, json={"error": "invalid_grant", "error_description": "oauth-secret-marker"}
+            ),
+        ]
+    )
+    ok_file = _file("ok", "Login", _created(2))
+    auth_fail = _file("authfail", "Login", _created(1))
+    _mock_list_files({"Login": [ok_file, auth_fail]})
+    _mock_downloads({"ok": _csv([(_ts(2), "row-1")])})
+    respx.get(_logfile_url(auth_fail.id)).mock(return_value=httpx.Response(401, text="expired"))
+    respx.post(LOKI_URL).mock(return_value=httpx.Response(204))
+
+    assert (
+        main(["backfill", "--since", "2026-06-01", "--event-types", "Login", "--concurrency", "1"])
+        == 0
+    )
+    out, err = capsys.readouterr()
+    assert "partial" in out and "files=1" in out
+    assert "download failed: Salesforce authentication failed" in err
+    assert "oauth-secret-marker" not in out + err
+    assert auth_fail.id not in out + err
+    saved = json.loads((tmp_path / "state-backfill.json").read_text())
+    assert json.loads(saved["backfill:Daily:Login"]) == {
+        "last_created": ok_file.created_date,
+        "done_ids": [ok_file.id],
+    }
+
+
+@respx.mock
 async def test_summary_reports_files_rows_bytes_api_calls(
     tmp_path, private_key_pem: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
