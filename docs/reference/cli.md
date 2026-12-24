@@ -32,7 +32,7 @@ loaded/selected, but uses exit **1** for a live-preflight check FAIL on an other
 
 | Code | Meaning |
 |---|---|
-| `0` | Success (or `--check`/`doctor` passed with no FAIL). |
+| `0` | Success, a partial real backfill, or `--check`/`doctor` passed with no FAIL. |
 | `1` | `doctor` found at least one FAIL. `backfill` failed, or its preview could not finish listing. `deadletter list` or `replay` could not complete, or `replay` had rows Loki permanently rejected. A `state` operation failed (state file locked, HA coordinator refusal without `--force`, write conflict, corrupt checkpoint document, or a store error). |
 | `2` | Config, wiring or CLI-input error - bad secrets, invalid YAML, source overlap, bad org selection, invalid arguments (including `--json` without `--dry-run` on `backfill`), missing optional state-backend extra, unreadable/unwritable backfill state directory, or invalid stdin JSON / reserved `__fence_epoch__` key on `state import`. |
 
@@ -167,9 +167,12 @@ streams.
 
 A real run reports progress on stderr as each event type starts and each file finishes.
 Check the summary on stdout even if the command exits with `0`. A listing or download error
-stops that type, not the run. The summary marks the result as `partial`. Check stderr and
-rerun the same window to resume from the saved checkpoints. Failed event type discovery
-exits with `1`. Successful discovery with no types or no remaining files exits with `0`.
+stops that type, not the run. The summary marks the result as `partial`. A Salesforce
+authentication failure at either stage reports `Salesforce authentication failed` on stderr
+without the OAuth error details. Check stderr; for an authentication failure, check the
+Salesforce credentials and permissions. Rerun the same window to resume from the saved
+checkpoints. Failed event type discovery exits with `1`. Successful discovery with no types or
+no remaining files exits with `0`.
 
 `bytes_attempted` counts UTF-8 log line bytes before the sink applies line limits or retries.
 `bytes_pushed` counts encoded request body bytes that Loki acknowledged, including any
