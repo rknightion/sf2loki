@@ -69,6 +69,13 @@ async def test_k8s_consumers_keep_private_client_settings(monkeypatch: pytest.Mo
             assert dry_run == (None if namespace == "runtime" else "All")
             return body
 
+        async def create_resource(
+            self, namespace: str, body: SimpleNamespace, *, dry_run: str | None = None
+        ) -> SimpleNamespace:
+            assert not self.close_count
+            assert dry_run == "All"
+            return body
+
     sdk = ModuleType("kubernetes_asyncio")
     sdk.client = SimpleNamespace(
         Configuration=Configuration,
@@ -76,11 +83,14 @@ async def test_k8s_consumers_keep_private_client_settings(monkeypatch: pytest.Mo
         CoreV1Api=lambda api: SimpleNamespace(
             read_namespaced_config_map=api.read_config_map,
             replace_namespaced_config_map=api.replace_resource,
+            create_namespaced_config_map=api.create_resource,
         ),
         CoordinationV1Api=lambda api: SimpleNamespace(
             read_namespaced_lease=api.read_lease,
             replace_namespaced_lease=api.replace_resource,
+            create_namespaced_lease=api.create_resource,
         ),
+        V1ConfigMap=SimpleNamespace,
         V1Lease=SimpleNamespace,
         V1LeaseSpec=SimpleNamespace,
         V1ObjectMeta=SimpleNamespace,
