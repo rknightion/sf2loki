@@ -230,9 +230,9 @@ state:
 - **RBAC and `doctor`:** grant `create` (unscoped) and `get`/`update` scoped via `resourceNames`
   to the checkpoint ConfigMap name only - never `delete`, and never the release's config or env
   ConfigMap. The Helm chart renders this Role automatically when `config.state.store: configmap`
-  is set. `sf2loki doctor` reads the configured ConfigMap and dry-runs an update if it exists,
-  or a create if it is missing, without modifying live checkpoints. A passing check does not
-  verify the other write permission.
+  is set. `sf2loki doctor` reads the configured ConfigMap and dry-runs both create and update
+  permissions without modifying live checkpoints. It fails if `update` is denied, and warns
+  when the ConfigMap exists but `create` is denied.
 
 ## Identifying the stuck key from `watermark_ts`
 
