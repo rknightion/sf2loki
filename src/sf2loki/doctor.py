@@ -932,25 +932,44 @@ async def _check_state_configmap(
                         f"cannot read ConfigMap {cm_ref}: {exc}. The pod's ServiceAccount "
                         "needs get/create/update on this ConfigMap in this namespace.",
                     )
+                probe_body = _k8s_configmap_probe_body(cfg)
                 try:
                     await api.create_namespaced_config_map(
                         namespace=cfg.namespace,
-                        body=_k8s_configmap_probe_body(cfg),
+                        body=probe_body,
                         dry_run="All",
                     )
                 # A failed dry-run is a failed capability check, whatever the adapter raises.
                 except Exception as create_exc:  # noqa: BLE001
-                    return CheckResult(
-                        "state",
-                        "FAIL",
-                        f"ConfigMap {cm_ref} does not exist yet and a dry-run create "
-                        f"failed: {create_exc}. The pod's ServiceAccount needs "
-                        "get/create/update on this ConfigMap in this namespace.",
+                    if k8s_status(create_exc) != 409:
+                        return CheckResult(
+                            "state",
+                            "FAIL",
+                            f"ConfigMap {cm_ref} does not exist yet and a dry-run create "
+                            f"failed: {create_exc}. The pod's ServiceAccount needs "
+                            "get/create/update on this ConfigMap in this namespace.",
+                        )
+                try:
+                    await api.replace_namespaced_config_map(
+                        name=cfg.name,
+                        namespace=cfg.namespace,
+                        body=probe_body,
+                        dry_run="All",
                     )
+                # ConfigMap AllowCreateOnUpdate() is false: 404 after RBAC proves update is allowed.
+                except Exception as update_exc:  # noqa: BLE001
+                    if k8s_status(update_exc) != 404:
+                        return CheckResult(
+                            "state",
+                            "FAIL",
+                            f"ConfigMap {cm_ref} does not exist yet; dry-run create OK, but a "
+                            f"dry-run update failed: {update_exc}. The pod's ServiceAccount needs "
+                            "get/create/update on this ConfigMap in this namespace.",
+                        )
                 return CheckResult(
                     "state",
                     "PASS",
-                    f"ConfigMap {cm_ref} does not exist yet; dry-run create OK "
+                    f"ConfigMap {cm_ref} does not exist yet; dry-run create/update OK "
                     "(created on first commit)",
                 )
             if getattr(cm, "immutable", False):
@@ -981,8 +1000,35 @@ async def _check_state_configmap(
                     f"ConfigMap {cm_ref} is readable but a dry-run update failed: {exc}. "
                     "The pod's ServiceAccount needs update on this ConfigMap in this namespace.",
                 )
+            try:
+                await api.create_namespaced_config_map(
+                    namespace=cfg.namespace,
+                    body=_k8s_configmap_probe_body(cfg),
+                    dry_run="All",
+                )
+            # DryRunnableStorage.Create returns 409 after RBAC; 403 means create is missing.
+            except Exception as create_exc:  # noqa: BLE001
+                status = k8s_status(create_exc)
+                if status == 403:
+                    return CheckResult(
+                        "state",
+                        "WARN",
+                        f"ConfigMap {cm_ref} is reachable (get/update dry-run OK), but a "
+                        f"dry-run create was forbidden: {create_exc}. The pod's ServiceAccount "
+                        "needs create on configmaps in this namespace if the ConfigMap is ever "
+                        "recreated.",
+                    )
+                if status != 409:
+                    return CheckResult(
+                        "state",
+                        "FAIL",
+                        f"ConfigMap {cm_ref} is reachable (get/update dry-run OK), but a "
+                        f"dry-run create failed: {create_exc}.",
+                    )
             return CheckResult(
-                "state", "PASS", f"ConfigMap {cm_ref} is reachable; get/update dry-run OK"
+                "state",
+                "PASS",
+                f"ConfigMap {cm_ref} is reachable; get/create/update dry-run OK",
             )
     # Factory and context failures belong to the state report.
     except Exception as exc:  # noqa: BLE001
@@ -1174,10 +1220,11 @@ async def _check_coordinator_k8s_lease(
     api_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
 ) -> CheckResult:
     """Prove get/create/update RBAC on the configured Lease without ever taking
-    leadership: a plain read (get) when the Lease exists, or a server-side
-    ``dry_run="All"`` create/update (validated by the API server but never
-    persisted) otherwise — so this never risks creating a stray Lease or
-    clobbering a live leader's lease.
+    leadership: a plain read (get) plus server-side ``dry_run="All"`` create and
+    update calls (validated by the API server but never persisted), so this never
+    risks creating a stray Lease or clobbering a live leader's lease. With
+    ``shared_file=True``, sf2loki refuses to create a missing Lease so ``create``
+    is skipped.
     """
     if api_factory is None and importlib.util.find_spec("kubernetes_asyncio") is None:
         return CheckResult(
@@ -1212,25 +1259,43 @@ async def _check_coordinator_k8s_lease(
                         f"Lease {lease_ref} is missing. Stop all replicas and provision or "
                         "restore the Lease using the high availability recovery steps.",
                     )
+                probe_body = _k8s_lease_probe_body(cfg)
                 try:
                     await api.create_namespaced_lease(
                         namespace=cfg.namespace,
-                        body=_k8s_lease_probe_body(cfg),
+                        body=probe_body,
                         dry_run="All",
                     )
                 # A failed dry-run is a failed capability check, whatever the adapter raises.
                 except Exception as create_exc:  # noqa: BLE001
+                    if k8s_status(create_exc) != 409:
+                        return CheckResult(
+                            "coordinator",
+                            "FAIL",
+                            f"Lease {lease_ref} does not exist yet and a dry-run create "
+                            f"failed: {create_exc}. The pod's ServiceAccount needs "
+                            "get/create/update on leases in this namespace.",
+                        )
+                try:
+                    await api.replace_namespaced_lease(
+                        name=cfg.name,
+                        namespace=cfg.namespace,
+                        body=probe_body,
+                        dry_run="All",
+                    )
+                # Lease AllowCreateOnUpdate() is true, so an authorised replace succeeds (201/200).
+                except Exception as update_exc:  # noqa: BLE001
                     return CheckResult(
                         "coordinator",
                         "FAIL",
-                        f"Lease {lease_ref} does not exist yet and a dry-run create "
-                        f"failed: {create_exc}. The pod's ServiceAccount needs "
+                        f"Lease {lease_ref} does not exist yet; dry-run create OK, but a "
+                        f"dry-run update failed: {update_exc}. The pod's ServiceAccount needs "
                         "get/create/update on leases in this namespace.",
                     )
                 return CheckResult(
                     "coordinator",
                     "PASS",
-                    f"Lease {lease_ref} does not exist yet; dry-run create OK "
+                    f"Lease {lease_ref} does not exist yet; dry-run create/update OK "
                     "(created on first leader election)",
                 )
             try:
@@ -1245,8 +1310,38 @@ async def _check_coordinator_k8s_lease(
                     f"Lease {lease_ref} is readable but a dry-run update failed: {exc}. "
                     "The pod's ServiceAccount needs update on leases in this namespace.",
                 )
+            if shared_file:
+                return CheckResult(
+                    "coordinator", "PASS", f"Lease {lease_ref} is reachable; get/update dry-run OK"
+                )
+            try:
+                await api.create_namespaced_lease(
+                    namespace=cfg.namespace,
+                    body=_k8s_lease_probe_body(cfg),
+                    dry_run="All",
+                )
+            # DryRunnableStorage.Create returns 409 after RBAC; 403 means create is missing.
+            except Exception as create_exc:  # noqa: BLE001
+                status = k8s_status(create_exc)
+                if status == 403:
+                    return CheckResult(
+                        "coordinator",
+                        "WARN",
+                        f"Lease {lease_ref} is reachable (get/update dry-run OK), but a "
+                        f"dry-run create was forbidden: {create_exc}. The pod's ServiceAccount "
+                        "needs create on leases in this namespace if the Lease is ever recreated.",
+                    )
+                if status != 409:
+                    return CheckResult(
+                        "coordinator",
+                        "FAIL",
+                        f"Lease {lease_ref} is reachable (get/update dry-run OK), but a "
+                        f"dry-run create failed: {create_exc}.",
+                    )
             return CheckResult(
-                "coordinator", "PASS", f"Lease {lease_ref} is reachable; get/update dry-run OK"
+                "coordinator",
+                "PASS",
+                f"Lease {lease_ref} is reachable; get/create/update dry-run OK",
             )
     # Factory and context failures are reported alongside the other doctor checks.
     except Exception as exc:  # noqa: BLE001

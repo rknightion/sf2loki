@@ -1378,6 +1378,9 @@ class _FakeCoreV1Api:
         self.calls.append(("create", {"namespace": namespace, "body": body, "dry_run": dry_run}))
         if self.create_error is not None:
             raise self.create_error
+        # Kubernetes checks RBAC before storage, then DryRunnableStorage.Create returns 409.
+        if self.existing is not None:
+            raise _FakeK8sError(409)
         return body
 
     async def replace_namespaced_config_map(
@@ -1388,6 +1391,9 @@ class _FakeCoreV1Api:
         )
         if self.replace_error is not None:
             raise self.replace_error
+        # ConfigMap AllowCreateOnUpdate() is false, so an authorised replace on absent returns 404.
+        if self.existing is None:
+            raise _FakeK8sError(404)
         return body
 
 
@@ -1412,10 +1418,12 @@ async def test_check_state_configmap_absent_uses_dry_run_create() -> None:
     result = await doctor_module._check_state_configmap(cfg, api_factory=api.connect)
 
     assert result.status == "PASS"
-    assert "dry-run create OK" in result.detail
-    assert [op for op, _ in api.calls] == ["read", "create"]
+    assert "dry-run create/update OK" in result.detail
+    assert [op for op, _ in api.calls] == ["read", "create", "replace"]
     assert api.calls[1][1]["dry_run"] == "All"
     assert api.calls[1][1]["body"]["data"] == {"state.json": "{}"}
+    assert api.calls[2][1]["dry_run"] == "All"
+    assert api.calls[2][1]["name"] == "sf2loki-checkpoints"
 
 
 @pytest.mark.asyncio
@@ -1437,8 +1445,8 @@ async def test_check_state_configmap_existing_uses_dry_run_replace() -> None:
     result = await doctor_module._check_state_configmap(cfg, api_factory=api.connect)
 
     assert result.status == "PASS"
-    assert "get/update dry-run OK" in result.detail
-    assert [op for op, _ in api.calls] == ["read", "replace"]
+    assert "get/create/update dry-run OK" in result.detail
+    assert [op for op, _ in api.calls] == ["read", "replace", "create"]
     replace_call = api.calls[1][1]
     assert replace_call["dry_run"] == "All"
     body = replace_call["body"]
@@ -1451,6 +1459,7 @@ async def test_check_state_configmap_existing_uses_dry_run_replace() -> None:
     assert body["metadata"]["annotations"]["sf2loki.io/write-id"] == "sf2loki-doctor-dry-run"
     # Existing object must not be mutated in place.
     assert existing.data == {"state.json": '{"a":"1"}'}
+    assert api.calls[2][1]["dry_run"] == "All"
 
 
 @pytest.mark.asyncio
@@ -2008,6 +2017,9 @@ class _FakeK8sApi:
         self.create_calls.append({"namespace": namespace, "body": body, "dry_run": dry_run})
         if self.create_error is not None:
             raise self.create_error
+        # Kubernetes checks RBAC before storage, then DryRunnableStorage.Create returns 409.
+        if self.read_error is None:
+            raise _FakeK8sApiException(409)
         return body
 
     async def replace_namespaced_lease(
@@ -2018,6 +2030,7 @@ class _FakeK8sApi:
         )
         if self.replace_error is not None:
             raise self.replace_error
+        # Lease AllowCreateOnUpdate() is true, so an authorised replace succeeds even when absent.
         return body
 
 
@@ -2059,7 +2072,8 @@ async def test_coordinator_k8s_lease_exists_dry_run_update_passes() -> None:
     assert api.replace_calls
     assert api.replace_calls[0]["dry_run"] == "All"
     assert api.replace_calls[0]["body"] == "SENTINEL_LEASE"  # replays the exact lease read back
-    assert not api.create_calls
+    assert api.create_calls
+    assert api.create_calls[0]["dry_run"] == "All"
 
 
 @pytest.mark.asyncio
@@ -2077,6 +2091,9 @@ async def test_coordinator_k8s_lease_missing_dry_run_create_passes() -> None:
     assert api.create_calls
     assert api.create_calls[0]["dry_run"] == "All"
     assert api.create_calls[0]["body"]["metadata"]["name"] == "sf2loki-leader"
+    assert api.replace_calls
+    assert api.replace_calls[0]["dry_run"] == "All"
+    assert api.replace_calls[0]["name"] == "sf2loki-leader"
     assert "does not exist yet" in result.detail
 
 
@@ -2155,6 +2172,53 @@ async def test_doctor_names_k8s_shared_file_topology_and_requires_a_lease(
     assert not api.create_calls
     if not missing:
         assert api.replace_calls[0]["dry_run"] == "All"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["configmap", "lease"])
+async def test_k8s_doctor_probes_fail_when_missing_object_lacks_update(kind: str) -> None:
+    from sf2loki.config import ConfigMapStateConfig, K8sLeaseConfig
+
+    if kind == "configmap":
+        api = _FakeCoreV1Api(replace_error=_FakeK8sError(403))
+        result = await doctor_module._check_state_configmap(
+            ConfigMapStateConfig(namespace="sf2loki", name="sf2loki-checkpoints"),
+            api_factory=api.connect,
+        )
+    else:
+        api = _FakeK8sApi(
+            read_error=_FakeK8sApiException(404), replace_error=_FakeK8sApiException(403)
+        )
+        result = await doctor_module._check_coordinator_k8s_lease(
+            K8sLeaseConfig(namespace="ns", name="sf2loki-leader"),
+            api_factory=_fake_k8s_api_factory(api),
+        )
+
+    assert result.status == "FAIL"
+    assert "update" in result.detail.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["configmap", "lease"])
+async def test_k8s_doctor_probes_warn_when_existing_object_lacks_create(kind: str) -> None:
+    from sf2loki.config import ConfigMapStateConfig, K8sLeaseConfig
+
+    if kind == "configmap":
+        existing = SimpleNamespace(data={"state.json": "{}"}, binary_data=None, immutable=False)
+        api = _FakeCoreV1Api(existing=existing, create_error=_FakeK8sError(403))
+        result = await doctor_module._check_state_configmap(
+            ConfigMapStateConfig(namespace="sf2loki", name="sf2loki-checkpoints"),
+            api_factory=api.connect,
+        )
+    else:
+        api = _FakeK8sApi(create_error=_FakeK8sApiException(403))
+        result = await doctor_module._check_coordinator_k8s_lease(
+            K8sLeaseConfig(namespace="ns", name="sf2loki-leader"),
+            api_factory=_fake_k8s_api_factory(api),
+        )
+
+    assert result.status == "WARN"
+    assert "create" in result.detail.lower()
 
 
 # ---------------------------------------------------------------------------

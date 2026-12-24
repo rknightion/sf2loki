@@ -98,9 +98,10 @@ and checkpoint objects.
   Without a separate `kubeconfig`, the coordinator also needs the mounted Kubernetes API
   token. Helm enables that mount for `k8s_lease` by default. Do not set
   `serviceAccount.automount: false` for an in-cluster Lease client.
-- `doctor` reads the configured Lease and dry-runs an update if it exists, or a create if
-  it is missing. A passing check does not verify the other write permission. With file
-  checkpoints, a missing Lease fails the check instead of testing create.
+- `doctor` reads the configured Lease and dry-runs both create and update permissions without
+  persisting changes. It fails if `update` is denied, and warns when the Lease exists but
+  `create` is denied. With file checkpoints, `doctor` does not test `create` and fails when
+  the Lease is missing because sf2loki refuses to create it.
 
 ### `s3_lease` - S3 object lease
 
