@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.0.2](https://github.com/rknightion/sf2loki/compare/v3.0.1...v3.0.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **backfill:** catch and sanitise authentication errors during listing and download ([#867](https://github.com/rknightion/sf2loki/issues/867)) ([0fa9cfc](https://github.com/rknightion/sf2loki/commit/0fa9cfce34f9fdbe90b27ab039b118ade9e78c6b))
+* **doctor:** verify both create and update dry-run permissions for Kubernetes probes ([#868](https://github.com/rknightion/sf2loki/issues/868)) ([516ea1c](https://github.com/rknightion/sf2loki/commit/516ea1ca56054a229804659870175b44803f8f31))
+
 ## [3.0.1](https://github.com/rknightion/sf2loki/compare/v3.0.0...v3.0.1) (2026-12-23)
 
 
