@@ -18,7 +18,56 @@
     "preload": false,
     "cursorSync": "Off",
     "liveNow": false,
-    "links": [],
+    "links": [
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Apex & Performance",
+        "url": "/d/sf2loki-apex-performance",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Apex & Performance with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "API & Integration",
+        "url": "/d/sf2loki-api-integration",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · API & Integration with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Connector Health",
+        "url": "/d/sf2loki-connector-health",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Connector Health with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Security & Access",
+        "url": "/d/sf2loki-security-access",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Security & Access with the current time range and filters."
+      }
+    ],
     "annotations": [],
     "timeSettings": {
       "from": "now-24h",
@@ -140,11 +189,10 @@
                       "spec": {
                         "expr": "sum(count_over_time({job=\"$job\"}[$__range]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -194,7 +242,7 @@
         "spec": {
           "id": 2,
           "title": "Event rate",
-          "description": "",
+          "description": "Loki records per second across all event types and sources for the selected job.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -212,11 +260,10 @@
                       "spec": {
                         "expr": "sum(rate({job=\"$job\"}[$__auto]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -266,7 +313,7 @@
         "spec": {
           "id": 3,
           "title": "Active event types",
-          "description": "",
+          "description": "Number of distinct event type labels seen during the selected time range.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -284,11 +331,10 @@
                       "spec": {
                         "expr": "count(sum by (event_type)(count_over_time({job=\"$job\"}[$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -338,7 +384,7 @@
         "spec": {
           "id": 4,
           "title": "Active sources",
-          "description": "",
+          "description": "Number of distinct sources with records in the selected time range, not the number configured.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -356,11 +402,10 @@
                       "spec": {
                         "expr": "count(sum by (source)(count_over_time({job=\"$job\"}[$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -410,7 +455,7 @@
         "spec": {
           "id": 5,
           "title": "Event rate by source",
-          "description": "",
+          "description": "Records per second for each source. Use this to identify which feed changed the overall rate.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -428,11 +473,10 @@
                       "spec": {
                         "expr": "sum by (source)(rate({job=\"$job\"}[$__auto]))",
                         "legendFormat": "{{source}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -496,7 +540,7 @@
         "spec": {
           "id": 6,
           "title": "Top 10 event types by rate",
-          "description": "",
+          "description": "The ten highest event rates per second at each point in time. The leading types can change.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -514,11 +558,10 @@
                       "spec": {
                         "expr": "topk(10, sum by (event_type)(rate({job=\"$job\"}[$__auto])))",
                         "legendFormat": "{{event_type}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -597,11 +640,10 @@
                       "spec": {
                         "expr": "sum by (event_type)(count_over_time({job=\"$job\"}[$__range]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -646,7 +688,7 @@
         "spec": {
           "id": 8,
           "title": "Events by org",
-          "description": "",
+          "description": "Loki records per Salesforce organisation over the selected range.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -664,11 +706,10 @@
                       "spec": {
                         "expr": "sum by (sf_org_id)(count_over_time({job=\"$job\"}[$__range]))",
                         "legendFormat": "{{sf_org_id}}",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -742,11 +783,10 @@
                       "spec": {
                         "expr": "topk(15, sum by (CLIENT_IP)(count_over_time({job=\"$job\", source=\"eventlogfile\"} | json CLIENT_IP=\"CLIENT_IP\" | CLIENT_IP!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -791,7 +831,7 @@
         "spec": {
           "id": 10,
           "title": "Recent events",
-          "description": "",
+          "description": "Recent records across all sources. Inspect the event type and timestamp before opening a specialised dashboard.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -809,11 +849,10 @@
                       "spec": {
                         "expr": "{job=\"$job\"} | json event_type=\"event_type\"",
                         "legendFormat": "",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }

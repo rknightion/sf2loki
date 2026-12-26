@@ -19,7 +19,56 @@
     "preload": false,
     "cursorSync": "Off",
     "liveNow": false,
-    "links": [],
+    "links": [
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "API & Integration",
+        "url": "/d/sf2loki-api-integration",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · API & Integration with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Connector Health",
+        "url": "/d/sf2loki-connector-health",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Connector Health with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Overview",
+        "url": "/d/sf2loki-overview",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Salesforce Event Monitoring — Overview with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Security & Access",
+        "url": "/d/sf2loki-security-access",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Security & Access with the current time range and filters."
+      }
+    ],
     "annotations": [],
     "timeSettings": {
       "from": "now-24h",
@@ -123,7 +172,7 @@
         "spec": {
           "id": 401,
           "title": "Apex callouts",
-          "description": "",
+          "description": "ApexCallout records in EventLogFile for the selected time range, including unsuccessful calls.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -141,11 +190,10 @@
                       "spec": {
                         "expr": "sum(count_over_time({job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"}[$__range]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -213,11 +261,10 @@
                       "spec": {
                         "expr": "sum(count_over_time({job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json s=\"SUCCESS\" | s=\"0\" [$__range])) / sum(count_over_time({job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"}[$__range])) * 100",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -284,7 +331,7 @@
         "spec": {
           "id": 403,
           "title": "URI run time p95",
-          "description": "",
+          "description": "95th percentile of URI run time in milliseconds across the selected range. Records without RUN_TIME are excluded.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -302,11 +349,10 @@
                       "spec": {
                         "expr": "quantile_over_time(0.95, {job=\"$job\", event_type=\"URI\", source=\"eventlogfile\"} | json rt=\"RUN_TIME\" | rt!=\"\" | unwrap rt [$__range]) by (event_type)",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -374,11 +420,10 @@
                       "spec": {
                         "expr": "quantile_over_time(0.95, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json duration_ms=\"TIME\" | duration_ms!=\"\" | unwrap duration_ms [$__range]) by (event_type)",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -428,7 +473,7 @@
         "spec": {
           "id": 405,
           "title": "Apex callout outcomes",
-          "description": "",
+          "description": "Apex callouts per second, grouped by the SUCCESS value in EventLogFile.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -446,11 +491,10 @@
                       "spec": {
                         "expr": "sum by (SUCCESS)(rate({job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json SUCCESS=\"SUCCESS\" [$__auto]))",
                         "legendFormat": "success={{SUCCESS}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -532,11 +576,10 @@
                       "spec": {
                         "expr": "quantile_over_time(0.50, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json duration_ms=\"TIME\" | duration_ms!=\"\" | unwrap duration_ms [$__auto]) by (event_type)",
                         "legendFormat": "p50",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -553,11 +596,10 @@
                       "spec": {
                         "expr": "quantile_over_time(0.95, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json duration_ms=\"TIME\" | duration_ms!=\"\" | unwrap duration_ms [$__auto]) by (event_type)",
                         "legendFormat": "p95",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -574,11 +616,10 @@
                       "spec": {
                         "expr": "quantile_over_time(0.99, {job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json duration_ms=\"TIME\" | duration_ms!=\"\" | unwrap duration_ms [$__auto]) by (event_type)",
                         "legendFormat": "p99",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -636,7 +677,7 @@
         "spec": {
           "id": 407,
           "title": "Request run time p95 by type",
-          "description": "",
+          "description": "95th percentile of RUN_TIME in milliseconds for each request type. Compare types over the same interval.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -654,11 +695,10 @@
                       "spec": {
                         "expr": "quantile_over_time(0.95, {job=\"$job\", event_type=~\"URI|VisualforceRequest|AuraRequest|RestApi\", source=\"eventlogfile\"} | json rt=\"RUN_TIME\" | rt!=\"\" | unwrap rt [$__auto]) by (event_type)",
                         "legendFormat": "{{event_type}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -737,11 +777,10 @@
                       "spec": {
                         "expr": "avg_over_time({job=\"$job\", event_type=~\"URI|Report|RestApi|ApexExecution\", source=\"eventlogfile\"} | json db=\"DB_TOTAL_TIME\" | db!=\"\" | unwrap db [$__auto]) by (event_type)",
                         "legendFormat": "{{event_type}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -801,7 +840,7 @@
         "spec": {
           "id": 409,
           "title": "Apex callout types",
-          "description": "",
+          "description": "The 15 most frequent non-empty callout types in the selected range.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -819,11 +858,10 @@
                       "spec": {
                         "expr": "topk(15, sum by (TYPE)(count_over_time({job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json TYPE=\"TYPE\" | TYPE!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -868,7 +906,7 @@
         "spec": {
           "id": 410,
           "title": "Apex callout status codes",
-          "description": "",
+          "description": "Callouts by reported status code. Calls with no status code do not appear.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -886,11 +924,10 @@
                       "spec": {
                         "expr": "sum by (STATUS_CODE)(count_over_time({job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"} | json STATUS_CODE=\"STATUS_CODE\" | STATUS_CODE!=\"\" [$__range]))",
                         "legendFormat": "{{STATUS_CODE}}",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -945,7 +982,7 @@
         "spec": {
           "id": 411,
           "title": "Report row count avg",
-          "description": "",
+          "description": "Mean row count per report in each interval, excluding reports without a recorded row count.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -963,11 +1000,10 @@
                       "spec": {
                         "expr": "avg_over_time({job=\"$job\", event_type=\"Report\", source=\"eventlogfile\"} | json rc=\"ROW_COUNT\" | rc!=\"\" | unwrap rc [$__auto]) by (event_type)",
                         "legendFormat": "rows",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -1025,7 +1061,7 @@
         "spec": {
           "id": 412,
           "title": "Recent Apex callouts",
-          "description": "",
+          "description": "ApexCallout events from EventLogFile. Inspect individual calls around a change in latency or outcome.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1043,11 +1079,10 @@
                       "spec": {
                         "expr": "{job=\"$job\", event_type=\"ApexCallout\", source=\"eventlogfile\"}",
                         "legendFormat": "",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }

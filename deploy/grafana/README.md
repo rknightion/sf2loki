@@ -51,8 +51,10 @@ reads **one resource per file**, so the rules are split one-per-file on purpose.
 
 ```bash
 # folder to hold the dashboards (once)
+folder=$(mktemp -d)
 printf '%s\n' '{"apiVersion":"folder.grafana.app/v1beta1","kind":"Folder","metadata":{"name":"sf2loki"},"spec":{"title":"sf2loki"}}' \
-  | gcx resources push -p -
+  > "$folder/folder.json"
+gcx resources push -p "$folder/folder.json"
 
 # dashboards
 gcx resources validate -p deploy/grafana/dashboards/
@@ -69,6 +71,11 @@ accepts the JSON directly and prompts for the datasource):
 ```bash
 gcx resources push -p deploy/grafana/dashboards/sf2loki-overview.json
 ```
+
+After the import, select the event log and metrics datasources in the dashboard
+header. If a stack has several Loki or Prometheus sources, the first one may
+not contain the connector data. The links between dashboards keep the time
+range and matching variable selections.
 
 ## Editing (snapshot loop)
 
