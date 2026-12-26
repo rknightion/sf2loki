@@ -33,11 +33,9 @@ docker run --rm -v "$PWD/config.yaml:/etc/sf2loki/config.yaml:ro" \
 The container is the right target for the always-on ingestion daemon and for the one-shot CLI
 surfaces (`doctor`, `--check`, `backfill`) you run by hand around setup and troubleshooting.
 
-!!! warning "The published image carries no optional extras"
-    The image build installs no optional dependencies. Remote checkpoint stores and the
-    Kubernetes Lease coordinator are not usable from `ghcr.io/rknightion/sf2loki` as published.
-    Use a source checkout with `uv sync --extra <name>`, or build a derived image that includes
-    the extras you need.
+The container image includes the `s3`, `gcs`, `azure` and `k8s` extras for remote checkpoints,
+Kubernetes and cloud leases, and S3 archiving. If you run sf2loki from a source checkout, add
+only the extras you need with `uv sync --locked --extra <name>`.
 
 ## Docker / docker-compose
 
