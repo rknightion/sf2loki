@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -140,6 +142,64 @@ async def test_close_is_idempotent(tmp_path: Path) -> None:
     await store.commit("k", "v")
     store.close()
     store.close()  # second close must not raise
+
+
+@pytest.mark.parametrize("scenario", ["commit", "cancel", "reset"])
+async def test_commit_during_blocking_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    path = tmp_path / "state.json"
+    store = FileCheckpointStore(path, exclusive_lock=False)
+    epoch = 1
+    if scenario == "reset":
+        store.set_epoch(lambda: epoch)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    fsync = os.fsync
+
+    def blocking_fsync(fd: int) -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=5), "event loop stalled during fsync"
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", blocking_fsync)
+    first = asyncio.create_task(store.commit("key", "first"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        if first.done():
+            await first
+            pytest.fail("commit acknowledged before fsync")
+        if scenario == "cancel":
+            second_started = asyncio.Event()
+            store.set_fence(second_started.set)
+            first.cancel()
+            await asyncio.sleep(0)
+            first.cancel()
+            second = asyncio.create_task(store.commit("key", "second"))
+            await asyncio.sleep(0)
+            assert not first.done()
+            assert not second_started.is_set()
+        elif scenario == "reset":
+            store.reset()
+            epoch = 2
+            path.write_text(json.dumps({"key": "new leader", "__fence_epoch__": "2"}))
+    finally:
+        release.set()
+
+    if scenario == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await second
+        assert json.loads(path.read_text()) == {"key": "second"}
+    elif scenario == "reset":
+        with pytest.raises(StateFenceError):
+            await first
+        assert await store.load("key") == "new leader"
+        assert store.persisted_epoch() == 2
+    else:
+        await first
+        assert json.loads(path.read_text()) == {"key": "first"}
 
 
 @pytest.mark.asyncio
