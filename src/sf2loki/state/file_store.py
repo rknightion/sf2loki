@@ -214,11 +214,16 @@ class FileCheckpointStore:
                 json.dump(doc, fh)
                 fh.flush()
                 os.fsync(fh.fileno())
-            # A successor may have advanced the file during a slow fsync.
-            if epoch is not None:
-                self._check_epoch(self.persisted_epoch(), epoch)
-            self._check_generation(generation)
-            os.replace(tmp_path, self._path)
+            # Unlike the lifetime lock, this also applies to coordinated writers.
+            # Keep a stable inode across replacements and lock only publication,
+            # so a successor can still advance during a slow staging fsync.
+            lock_path = self._path.with_name(self._path.name + ".commit-lock")
+            with lock_path.open("ab") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                if epoch is not None:
+                    self._check_epoch(self.persisted_epoch(), epoch)
+                self._check_generation(generation)
+                os.replace(tmp_path, self._path)
         except Exception:
             os.unlink(tmp_path)
             raise
