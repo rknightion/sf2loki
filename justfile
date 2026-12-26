@@ -316,11 +316,12 @@ dist-check:
 image tag="sf2loki:dev":
     docker build -t {{ tag }} .
 
-# assert a built image's CLI responds and it runs as the non-root user (requires a Docker daemon)
+# assert the built image's CLI, non-root user and backend imports work (requires Docker)
 [group('check')]
 smoke tag="sf2loki:dev":
     docker run --rm {{ tag }} --help
     docker run --rm --entrypoint whoami {{ tag }} | grep -qx sf2loki
+    docker run --rm --entrypoint python {{ tag }} -c 'import aiobotocore.session, gcloud.aio.storage, azure.storage.blob.aio, azure.identity.aio, kubernetes_asyncio'
 
 # run the service in the foreground until interrupted (long-running; needs a config file)
 [group('dev')]
