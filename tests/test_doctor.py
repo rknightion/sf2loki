@@ -9,6 +9,7 @@ against a real in-process gRPC servicer.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import errno
@@ -1152,6 +1153,111 @@ async def test_coordinated_state_does_not_require_the_unused_lock(
     assert result.status == "PASS"
     assert f"{path} is readable" in result.detail
     assert str(lock_path) not in result.detail
+
+
+@pytest.mark.parametrize("coordinate_type", ["noop", "file_lease"])
+@respx.mock
+def test_cli_doctor_unwritable_commit_lock_fails(
+    base_config: Callable[..., Config],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    coordinate_type: str,
+) -> None:
+    _mock_token_ok()
+    _mock_describe_ok()
+    _mock_limits_ok()
+    _mock_loki_ok()
+    coordinate: dict[str, Any] = {"type": coordinate_type}
+    if coordinate_type == "file_lease":
+        coordinate["file_lease"] = {"path": str(tmp_path / "lease" / "leader.lease")}
+    cfg = base_config(coordinate=coordinate)
+    path = cfg.state.file.path
+    commit_lock_path = path.with_name(path.name + ".commit-lock")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(cfg.model_dump_json())
+
+    exclusive_lock = coordinate_type == "noop"
+    writer = FileCheckpointStore(path, exclusive_lock=exclusive_lock)
+    try:
+        asyncio.run(writer.commit("stream", "checkpoint"))
+    finally:
+        writer.close()
+    expected_files = set(path.parent.iterdir())
+
+    commit_lock_path.chmod(0o444)
+    _deny_file_open(monkeypatch, commit_lock_path, write_only=True)
+    failing_writer = FileCheckpointStore(path, exclusive_lock=exclusive_lock)
+    try:
+        with pytest.raises(PermissionError) as error:
+            asyncio.run(failing_writer.commit("stream", "next"))
+        rc = main(["--config", str(config_path), "doctor", "--json"])
+    finally:
+        failing_writer.close()
+        commit_lock_path.chmod(0o600)
+
+    assert Path(error.value.filename) == commit_lock_path
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exit_code"] == 1
+    result = next(row for row in payload["checks"] if row["name"] == "state")
+    assert result["status"] == "FAIL"
+    assert str(commit_lock_path) in result["detail"]
+    assert all(hint in result["detail"] for hint in ("uid 10001", "chmod", "chown"))
+    assert set(path.parent.iterdir()) == expected_files
+
+
+def test_state_commit_lock_non_regular_file_fails(tmp_path: Path) -> None:
+    cfg = FileStateConfig(path=tmp_path / "checkpoints.json")
+    cfg.path.write_text("{}")
+    commit_lock_path = tmp_path / "checkpoints.json.commit-lock"
+    commit_lock_path.mkdir()
+
+    result = doctor_module._check_state_file(cfg)
+
+    assert result.status == "FAIL"
+    assert str(commit_lock_path) in result.detail
+    assert "not a regular file" in result.detail
+
+
+@pytest.mark.parametrize("exclusive_lock", [True, False], ids=["standalone", "coordinated"])
+def test_state_commit_lock_write_only_passes_while_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exclusive_lock: bool
+) -> None:
+    cfg = FileStateConfig(path=tmp_path / "checkpoints.json")
+    cfg.path.write_text("{}")
+    expected_files = {cfg.path}
+    if exclusive_lock:
+        lock_path = tmp_path / "checkpoints.json.lock"
+        lock_path.write_bytes(b"sidecar")
+        expected_files.add(lock_path)
+    commit_lock_path = tmp_path / "checkpoints.json.commit-lock"
+    commit_lock_path.write_bytes(b"pub-lock")
+    expected_files.add(commit_lock_path)
+
+    commit_lock_path.chmod(0o200)
+    real_flock = fcntl.flock
+    live_inode = commit_lock_path.stat().st_ino
+
+    def flock(fd: int, operation: int) -> None:
+        assert os.fstat(fd).st_ino != live_inode, "doctor must not flock the real publication lock"
+        real_flock(fd, operation)
+
+    try:
+        with commit_lock_path.open("ab") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with monkeypatch.context() as patch:
+                patch.setattr(fcntl, "flock", flock)
+                result = doctor_module._check_state_file(cfg, exclusive_lock=exclusive_lock)
+            with commit_lock_path.open("ab") as contender, pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        commit_lock_path.chmod(0o600)
+
+    assert result.status == "PASS"
+    assert f"{commit_lock_path} is writable" in result.detail
+    assert commit_lock_path.read_bytes() == b"pub-lock"
+    assert set(tmp_path.iterdir()) == expected_files
 
 
 # ---------------------------------------------------------------------------
