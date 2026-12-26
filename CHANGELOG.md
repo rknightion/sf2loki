@@ -1,5 +1,29 @@
 # Changelog
 
+## [3.1.0](https://github.com/rknightion/sf2loki/compare/v3.0.2...v3.1.0) (2026-12-26)
+
+
+### Features
+
+* link the five dashboards and explain panel measurements ([#883](https://github.com/rknightion/sf2loki/issues/883)) ([bc55d20](https://github.com/rknightion/sf2loki/commit/bc55d20ca50ba276626125c922367670934a7625))
+
+
+### Bug Fixes
+
+* **doctor:** check file checkpoint commit-lock write access ([#889](https://github.com/rknightion/sf2loki/issues/889)) ([e5b1944](https://github.com/rknightion/sf2loki/commit/e5b194405112d9b91928c6acf73933ed6163b4b8))
+* **helm:** validate Helm chart against declared Kubernetes 1.21.0 floor as well as 1.29.0 ([#890](https://github.com/rknightion/sf2loki/issues/890)) ([3d43adf](https://github.com/rknightion/sf2loki/commit/3d43adf63fe946d7459d9795444604ebc9c4f01f))
+* include the locked storage and orchestration SDKs in the image ([#875](https://github.com/rknightion/sf2loki/issues/875)) ([c841aaf](https://github.com/rknightion/sf2loki/commit/c841aaf3916c5e4291e74feff35b7a98101200d7))
+* move durable checkpoint I/O off the event loop ([#876](https://github.com/rknightion/sf2loki/issues/876)) ([c4407d3](https://github.com/rknightion/sf2loki/commit/c4407d3a6e90fb943736f115e201220e24255fe4))
+* serialise file checkpoint publication across writers ([#881](https://github.com/rknightion/sf2loki/issues/881)) ([cc27f12](https://github.com/rknightion/sf2loki/commit/cc27f121da5641e88ce1386008ab6d7c7dedf356))
+
+
+### Documentation
+
+* refresh documentation for changes since 65e541bf8fcc ([#891](https://github.com/rknightion/sf2loki/issues/891)) ([60ef798](https://github.com/rknightion/sf2loki/commit/60ef79835c41cc35a94d98f1d423ba1bd2868bde))
+* refresh documentation for changes since 8e72d8214c4d ([#886](https://github.com/rknightion/sf2loki/issues/886)) ([65e541b](https://github.com/rknightion/sf2loki/commit/65e541bf8fcc3f624071c7c86d6ae2d2f3d4589c))
+* refresh documentation for changes since b881e4beb37f ([#880](https://github.com/rknightion/sf2loki/issues/880)) ([8e72d82](https://github.com/rknightion/sf2loki/commit/8e72d8214c4d52d4a4f83b655e03eab30f23a7db))
+* refresh documentation for changes since v3.0.1 ([#871](https://github.com/rknightion/sf2loki/issues/871)) ([b881e4b](https://github.com/rknightion/sf2loki/commit/b881e4beb37fb6b192054197dfda5b0060c3fb54))
+
 ## [3.0.2](https://github.com/rknightion/sf2loki/compare/v3.0.1...v3.0.2) (2026-12-24)
 
 
