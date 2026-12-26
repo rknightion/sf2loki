@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import threading
@@ -405,6 +406,62 @@ async def test_stale_leader_rejected_by_epoch_even_when_fence_boolean_says_leade
     data = json.loads(path.read_text())
     assert "k2" not in data
     assert data["k"] == "from-newer-leader"
+
+
+@pytest.mark.parametrize("outcome", ["commit", "cancel", "error"])
+async def test_successor_checkpoint_survives_paused_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    path = tmp_path / "state.json"
+    old = FileCheckpointStore(path, exclusive_lock=False)
+    old.set_epoch(lambda: 1)
+    new = FileCheckpointStore(path, exclusive_lock=False)
+    new.set_epoch(lambda: 2)
+    loop = asyncio.get_running_loop()
+    paused = asyncio.Event()
+    release = threading.Event()
+    replace = os.replace
+    flock = fcntl.flock
+
+    def pause_first(src: str, dst: Path) -> None:
+        if dst == path and not paused.is_set():
+            loop.call_soon_threadsafe(paused.set)
+            assert release.wait(timeout=5), "successor made no progress"
+            if outcome == "error":
+                raise OSError("replace failed")
+        replace(src, dst)
+
+    def observe_contention(fd: int, operation: int) -> None:
+        # Resume the first writer only when the successor actually encounters
+        # its lock. Without serialisation the successor finishes first instead.
+        try:
+            flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            release.set()
+            flock(fd, operation)
+
+    monkeypatch.setattr(os, "replace", pause_first)
+    first = asyncio.create_task(old.commit("key", "old"))
+    try:
+        await asyncio.wait_for(paused.wait(), timeout=5)
+        if outcome == "cancel":
+            first.cancel()
+        other = FileCheckpointStore(tmp_path / "other.json", exclusive_lock=False)
+        await other.commit("key", "independent")
+        monkeypatch.setattr(fcntl, "flock", observe_contention)
+        await new.commit("key", "new")
+    finally:
+        release.set()
+
+    if outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    elif outcome == "error":
+        with pytest.raises(OSError, match="replace failed"):
+            await first
+    else:
+        await first
+    assert json.loads(path.read_text()) == {"key": "new", "__fence_epoch__": "2"}
 
 
 @pytest.mark.asyncio
