@@ -18,7 +18,56 @@
     "preload": false,
     "cursorSync": "Off",
     "liveNow": false,
-    "links": [],
+    "links": [
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Apex & Performance",
+        "url": "/d/sf2loki-apex-performance",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Apex & Performance with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "API & Integration",
+        "url": "/d/sf2loki-api-integration",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · API & Integration with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Connector Health",
+        "url": "/d/sf2loki-connector-health",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Connector Health with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Security & Access",
+        "url": "/d/sf2loki-security-access",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Security & Access with the current time range and filters."
+      }
+    ],
     "annotations": [],
     "timeSettings": {
       "from": "now-24h",
@@ -194,7 +243,7 @@
         "spec": {
           "id": 2,
           "title": "Event rate",
-          "description": "",
+          "description": "Loki records per second across all event types and sources for the selected job.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -266,7 +315,7 @@
         "spec": {
           "id": 3,
           "title": "Active event types",
-          "description": "",
+          "description": "Number of distinct event type labels seen during the selected time range.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -338,7 +387,7 @@
         "spec": {
           "id": 4,
           "title": "Active sources",
-          "description": "",
+          "description": "Number of distinct sources with records in the selected time range, not the number configured.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -410,7 +459,7 @@
         "spec": {
           "id": 5,
           "title": "Event rate by source",
-          "description": "",
+          "description": "Records per second for each source. Use this to identify which feed changed the overall rate.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -496,7 +545,7 @@
         "spec": {
           "id": 6,
           "title": "Top 10 event types by rate",
-          "description": "",
+          "description": "The ten highest event rates per second at each point in time. The leading types can change.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -646,7 +695,7 @@
         "spec": {
           "id": 8,
           "title": "Events by org",
-          "description": "",
+          "description": "Loki records per Salesforce organisation over the selected range.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -791,7 +840,7 @@
         "spec": {
           "id": 10,
           "title": "Recent events",
-          "description": "",
+          "description": "Recent records across all sources. Inspect the event type and timestamp before opening a specialised dashboard.",
           "links": [],
           "data": {
             "kind": "QueryGroup",

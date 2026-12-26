@@ -19,7 +19,56 @@
     "preload": false,
     "cursorSync": "Off",
     "liveNow": false,
-    "links": [],
+    "links": [
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Apex & Performance",
+        "url": "/d/sf2loki-apex-performance",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Apex & Performance with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "API & Integration",
+        "url": "/d/sf2loki-api-integration",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · API & Integration with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Overview",
+        "url": "/d/sf2loki-overview",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Salesforce Event Monitoring — Overview with the current time range and filters."
+      },
+      {
+        "icon": "external link",
+        "tags": [],
+        "type": "link",
+        "title": "Security & Access",
+        "url": "/d/sf2loki-security-access",
+        "targetBlank": false,
+        "asDropdown": false,
+        "includeVars": true,
+        "keepTime": true,
+        "tooltip": "Open sf2loki · Security & Access with the current time range and filters."
+      }
+    ],
     "annotations": [],
     "timeSettings": {
       "from": "now-6h",
@@ -123,7 +172,7 @@
         "spec": {
           "id": 501,
           "title": "Events ingested",
-          "description": "",
+          "description": "Events ingested per second across all collectors, based on the connector counter.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -196,7 +245,7 @@
         "spec": {
           "id": 502,
           "title": "Ingest lag p95",
-          "description": "",
+          "description": "95th percentile of ingestion delay in seconds, estimated from each collector’s histogram.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -286,7 +335,7 @@
         "spec": {
           "id": 503,
           "title": "Loki push success rate",
-          "description": "",
+          "description": "Successful Loki push attempts as a share of all attempts. No attempts means there is no success rate.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -376,7 +425,7 @@
         "spec": {
           "id": 504,
           "title": "Time since last push",
-          "description": "",
+          "description": "Seconds since the last successful push by a leader seen in the past 30 minutes. Compare with the expected interval between batches.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -466,7 +515,7 @@
         "spec": {
           "id": 505,
           "title": "Events ingested by collector",
-          "description": "",
+          "description": "Events ingested per second by collector. A quiet source can be idle rather than unhealthy.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -553,7 +602,7 @@
         "spec": {
           "id": 506,
           "title": "Ingest lag percentiles",
-          "description": "",
+          "description": "Ingestion delay in seconds for each collector. A widening gap between percentiles indicates a slower tail.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -678,7 +727,7 @@
         "spec": {
           "id": 507,
           "title": "Loki push rate by outcome",
-          "description": "",
+          "description": "Loki push attempts per second by outcome. Retries count as separate attempts.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -840,7 +889,7 @@
         "spec": {
           "id": 508,
           "title": "Loki push duration p95",
-          "description": "",
+          "description": "95th percentile of Loki push duration in seconds across the selected job.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -921,7 +970,7 @@
         "spec": {
           "id": 509,
           "title": "Internal queue depth",
-          "description": "",
+          "description": "Largest reported queue depth across instances. This is not a sum of the queues.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1002,7 +1051,7 @@
         "spec": {
           "id": 510,
           "title": "EventLogFile rows ingested",
-          "description": "",
+          "description": "Rows ingested per second from EventLogFile, broken down by event type.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1085,7 +1134,7 @@
         "spec": {
           "id": 511,
           "title": "Loki bytes pushed",
-          "description": "",
+          "description": "Bytes sent to Loki per second across the selected job.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1166,7 +1215,7 @@
         "spec": {
           "id": 512,
           "title": "Auth refreshes",
-          "description": "",
+          "description": "Authentication refreshes per second across the connector instances.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1247,7 +1296,7 @@
         "spec": {
           "id": 513,
           "title": "Pub/Sub pending credits",
-          "description": "",
+          "description": "Highest pending Pub/Sub credit count across instances. Credits represent outstanding demand, not delivered events.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1328,7 +1377,7 @@
         "spec": {
           "id": 514,
           "title": "Salesforce org limits (headroom %)",
-          "description": "",
+          "description": "Remaining allowance as a percentage of each positive limit, by organisation. Lower values mean less headroom.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
