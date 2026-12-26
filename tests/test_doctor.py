@@ -972,6 +972,7 @@ async def test_state_file_absent_still_passes(
     assert "PASS" in line
     assert f"{cfg.state.file.path} does not exist yet" in line
     assert f"{cfg.state.file.path}.lock does not exist yet" in line
+    assert f"{cfg.state.file.path}.commit-lock does not exist yet" in line
     assert not list(state_dir.iterdir())
 
 
