@@ -722,9 +722,18 @@ def _probe_local_directory(directory: Path, *, lock: bool = False) -> None:
                 Path(probe_path).unlink()
 
 
-def _probe_existing_file(path: Path, *, writable: bool = False) -> str:
+_FILE_PROBE_ACCESS: dict[Literal["read", "write", "read_write"], tuple[int, str]] = {
+    "read": (os.O_RDONLY, "readable"),
+    "write": (os.O_WRONLY | os.O_APPEND, "writable"),
+    "read_write": (os.O_RDWR, "readable and writable"),
+}
+
+
+def _probe_existing_file(
+    path: Path, *, access: Literal["read", "write", "read_write"] = "read"
+) -> str:
     """Check access to a regular file without reading, writing or locking it."""
-    flags = os.O_RDWR if writable else os.O_RDONLY
+    flags, mode = _FILE_PROBE_ACCESS[access]
     try:
         if not stat.S_ISREG(path.stat().st_mode):
             raise OSError("not a regular file")
@@ -737,7 +746,6 @@ def _probe_existing_file(path: Path, *, writable: bool = False) -> str:
             raise OSError("not a regular file")
     finally:
         os.close(fd)
-    mode = "readable and writable" if writable else "readable"
     return f"{path} is {mode}"
 
 
@@ -746,7 +754,9 @@ def _check_state_file(file_cfg: FileStateConfig, *, exclusive_lock: bool = True)
     state_path = file_cfg.path
     state_dir = state_path.parent
     try:
-        _probe_local_directory(state_dir, lock=exclusive_lock)
+        # Both standalone (.lock, .commit-lock) and coordinated (.commit-lock)
+        # stores take an exclusive flock inside state_dir.
+        _probe_local_directory(state_dir, lock=True)
     except PermissionError as exc:
         return CheckResult(
             "state",
@@ -760,9 +770,7 @@ def _check_state_file(file_cfg: FileStateConfig, *, exclusive_lock: bool = True)
     except OSError as exc:
         return CheckResult("state", "FAIL", f"state directory {state_dir} is not usable: {exc}")
 
-    detail = f"state directory {state_dir} is writable"
-    if exclusive_lock:
-        detail += " and lockable"
+    detail = f"state directory {state_dir} is writable and lockable"
     try:
         detail += f"; {_probe_existing_file(state_path)}"
     except PermissionError as exc:
@@ -779,7 +787,7 @@ def _check_state_file(file_cfg: FileStateConfig, *, exclusive_lock: bool = True)
     if exclusive_lock:
         lock_path = state_path.with_name(state_path.name + ".lock")
         try:
-            detail += f"; {_probe_existing_file(lock_path, writable=True)}"
+            detail += f"; {_probe_existing_file(lock_path, access='read_write')}"
         except PermissionError as exc:
             return CheckResult(
                 "state",
@@ -790,6 +798,24 @@ def _check_state_file(file_cfg: FileStateConfig, *, exclusive_lock: bool = True)
             )
         except OSError as exc:
             return CheckResult("state", "FAIL", f"state lock file {lock_path} is not usable: {exc}")
+
+    commit_lock_path = state_path.with_name(state_path.name + ".commit-lock")
+    try:
+        detail += f"; {_probe_existing_file(commit_lock_path, access='write')}"
+    except PermissionError as exc:
+        return CheckResult(
+            "state",
+            "FAIL",
+            f"cannot open state publication lock file {commit_lock_path} for writing: {exc}. "
+            "The container service runs as uid 10001; use `chown 10001` and `chmod 640` "
+            "on the publication lock file.",
+        )
+    except OSError as exc:
+        return CheckResult(
+            "state",
+            "FAIL",
+            f"state publication lock file {commit_lock_path} is not usable: {exc}",
+        )
     return CheckResult("state", "PASS", detail)
 
 

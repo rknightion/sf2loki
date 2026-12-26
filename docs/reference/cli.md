@@ -86,9 +86,10 @@ The [stage traces](../observability/traces.md) check is skipped unless trace exp
 
 Run `doctor` as the service user with the same mounts. For file-backed state and file leases,
 it uses scratch files to test the directories and checks that the service can open the
-configured files that already exist. It opens state and lease files read-only and checks
-read/write access to the state lock sidecar only when running without an HA coordinator.
-It does not change checkpoints, take the state lock, or renew the lease. Missing files are
+configured files that already exist. It opens state and lease files read-only, checks write
+access to the `.commit-lock` publication lock sidecar in all modes, and checks read/write
+access to the lifetime `.lock` sidecar only when running without an HA coordinator.
+It does not change checkpoints, take the state locks, or renew the lease. Missing files are
 normal on first boot.
 
 | Flag | Description |

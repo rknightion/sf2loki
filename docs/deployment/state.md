@@ -180,8 +180,7 @@ These commands replace the checkpoint file, so repairing it as root can leave a 
 service cannot read even when the directory is writable. If that happens, restore the
 checkpoint file's ownership to the service user (uid `10001` in the container) and check
 its read permissions. Run [`doctor`](../reference/cli.md#sf2loki-doctor) as the service user
-to check the state file and directory before restarting. The check does not verify access to an
-existing `.commit-lock` sidecar; check its write permissions separately.
+to check the state directory, checkpoint file and lock sidecars before restarting.
 
 ## Azure Blob Storage
 
