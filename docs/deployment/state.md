@@ -136,7 +136,7 @@ The sf2loki container image includes the dependencies for all checkpoint backend
 
 | Backend | Concurrency control | Failure mode |
 | --- | --- | --- |
-| `file` | Exclusive `flock` with `coordinate.type: noop` only | In standalone mode, a `state` command refuses while another process holds the lock. In HA, the daemon does not take the flock, so the CLI refuses based on the configured coordinator instead. |
+| `file` | Lifetime `flock` in standalone mode; publication `flock` for every write | In standalone mode, a `state` command refuses while another process holds the lifetime lock. In HA, the CLI refuses based on the configured coordinator instead. |
 | `s3` | Conditional write (`If-Match` ETag, or `If-None-Match: *` for the first write) | No lock file to hold — a concurrent writer (the live daemon, or a second operator) racing the CLI gets a clear "another writer raced; retry" error instead of silently losing data. |
 | `gcs` | Conditional write via generation precondition (`ifGenerationMatch`) | Same fail-fast shape as `s3`, using GCS's generation number instead of an ETag. |
 | `azure` | Conditional block blob write (`If-None-Match: *` on create, `If-Match` with the current ETag on update) | A conflicting writer cannot overwrite the blob with stale checkpoints. |
@@ -144,6 +144,16 @@ The sf2loki container image includes the dependencies for all checkpoint backend
 
 File checkpoint loads and writes run off the event loop. Each store serialises writes until the
 file and its parent directory have been synced, even if the caller is cancelled.
+Every file write takes an exclusive `flock` on the sibling `<state file>.commit-lock` while
+checking any fence epoch and replacing the checkpoint file. The service user must be able to
+create and write this sidecar. Keep it in place while any writer is running: removing it can
+allow writers to lock different files. For HA, all replicas must see the same sidecar and the
+filesystem must enforce `flock` across their hosts. Without that, an old leader can overwrite a
+newer checkpoint. A stalled writer holding the publication lock can delay a successor's commits.
+
+Before upgrading an HA deployment with file checkpoints to this version, stop all replicas and
+prevent automatic restarts, then upgrade all replicas before starting them. Older writers do not
+take the publication lock, so a mixed-version handover can overwrite a newer checkpoint.
 
 GCS checkpoint operations retry HTTP 408, 429 and 5xx responses and transient transport errors
 with bounded, jittered backoff. A precondition conflict is handled separately and is not retried
@@ -162,15 +172,16 @@ replacing a successful repair on its next commit.
    `state delete` as needed. Inspect the result before restarting any replica.
 3. Restart the replicas and verify that ingestion resumes from the intended checkpoint.
 
-`--force` bypasses both the state-file lock and the HA refusal. It does not disable
-object-store conditional writes. Use it only after confirming all replicas are stopped.
+`--force` bypasses the lifetime state-file lock and the HA refusal. It does not bypass the
+publication lock or object-store conditional writes. Use it only after confirming all replicas are stopped.
 
 For the file backend, run `state set` and `state delete` as the same user as the service.
 These commands replace the checkpoint file, so repairing it as root can leave a file the
 service cannot read even when the directory is writable. If that happens, restore the
 checkpoint file's ownership to the service user (uid `10001` in the container) and check
 its read permissions. Run [`doctor`](../reference/cli.md#sf2loki-doctor) as the service user
-to verify access before restarting.
+to check the state file and directory before restarting. The check does not verify access to an
+existing `.commit-lock` sidecar; check its write permissions separately.
 
 ## Azure Blob Storage
 
