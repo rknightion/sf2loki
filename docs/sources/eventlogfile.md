@@ -37,6 +37,11 @@ current time; if `CreatedDate` cannot be parsed, the current time is used. These
 fallbacks can give replayed rows different timestamps, so Loki may not deduplicate them. Check
 the CSV timestamp fields and any transforms that change them if you need the original event time.
 
+If Salesforce reports `REQUEST_LIMIT_EXCEEDED` during EventType discovery, the poll skips all
+types. If a type is throttled while listing or downloading, types waiting for a concurrency slot
+or checkpoint skip listing until the next poll. Types already listing or downloading can finish
+unless they also encounter a throttle.
+
 Checkpointing is per file: `{last_created, ids}`. Non-last rows carry the pre-file
 checkpoint and only the file's final row carries the advanced checkpoint, so a crash
 mid-file re-processes that file from the start (relying on Loki's byte-identical dedup
