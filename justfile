@@ -281,12 +281,16 @@ helm-lint: helm-render-guard
     crd_schema="https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/${open_brace}${open_brace}.Group${close_brace}${close_brace}/${open_brace}${open_brace}.ResourceKind${close_brace}${close_brace}_${open_brace}${open_brace}.ResourceAPIVersion${close_brace}${close_brace}.json"
     helm lint deploy/helm
     validate() {
+        local rendered version
         echo "helm template $*"
-        helm template sf2loki deploy/helm "$@" \
-            | kubeconform -strict -summary \
-                -kubernetes-version 1.29.0 \
+        rendered=$(helm template sf2loki deploy/helm "$@")
+        for version in 1.21.0 1.29.0; do
+            echo "kubeconform @ k8s ${version}"
+            kubeconform -strict -summary \
+                -kubernetes-version "$version" \
                 -schema-location default \
-                -schema-location "$crd_schema"
+                -schema-location "$crd_schema" <<< "$rendered"
+        done
     }
     validate
     validate --set ha.enabled=true --set replicaCount=2 --set networkPolicy.enabled=true
