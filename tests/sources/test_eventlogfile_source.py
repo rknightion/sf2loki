@@ -1208,10 +1208,10 @@ async def test_throttled_listing_aborts_rest_of_cycle(
     """REQUEST_LIMIT_EXCEEDED on one type's listing must stop the remaining
     types this cycle (backing off until the next poll) instead of burning more
     of the exhausted API budget. Holds at concurrency=1 (byte-identical to the
-    old sequential loop) and at concurrency=4 (our fake client never actually
-    suspends mid-call, so even "concurrent" tasks still run one-at-a-time to
-    completion before the next is scheduled — see the dedicated
-    ``test_throttle_lets_already_running_type_finish`` for genuine overlap)."""
+    old sequential loop) and at concurrency=4. Workers can overlap during
+    checkpoint loading, but this client throttles before another listing
+    starts. See ``test_throttle_lets_already_running_type_finish`` for
+    overlapping Salesforce calls."""
     store = FileCheckpointStore(tmp_path / "state.json")  # type: ignore[arg-type]
     client = FakeEventLogFileClient(
         files=[],

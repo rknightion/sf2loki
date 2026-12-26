@@ -59,9 +59,9 @@ because the pipeline commits the most recent checkpoint value *per key* — an
 interleaved Login row and API row never contend for the same key. A
 REQUEST_LIMIT_EXCEEDED throttle sets a shared ``asyncio.Event``. If EventType
 discovery was throttled, the event is set before any worker runs and the whole
-cycle is skipped. If a worker is throttled, types waiting on the semaphore
-skip entirely; types already running finish under their own unchanged logic
-(which may detect the same throttle and stop early). See ``_process_cycle``.
+cycle is skipped. If a worker is throttled, types still waiting for a slot or
+checkpoint skip listing. Types already listing or downloading can finish
+unless they too encounter a throttle. See ``_process_cycle``.
 """
 
 from __future__ import annotations
@@ -373,9 +373,9 @@ class EventLogFileSource:
         If a worker itself hits REQUEST_LIMIT_EXCEEDED, it sets the event when
         its ``_process_event_type`` run finishes. A type still queued behind
         the semaphore checks the event and skips outright, mirroring
-        the old "break the remaining types" abort. A type already running is
-        NOT interrupted: it keeps going under its own unchanged internal
-        logic (which independently detects and reacts to the same throttle).
+        the old "break the remaining types" abort. Workers check again after
+        loading their checkpoints. Once listing starts, a type can finish
+        unless it encounters a throttle itself.
         """
         queue: asyncio.Queue[LogEntry] = asyncio.Queue(maxsize=1)
         throttle_event = asyncio.Event()
@@ -575,6 +575,10 @@ class EventLogFileSource:
         default_since = (now - self._cfg.lookback).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         raw = await state.load(key)
+        # Another type may have exhausted the API budget while this worker
+        # waited for its checkpoint. No Salesforce request has started yet.
+        if self._cycle_throttled or stop.is_set():
+            return
         checkpoint = parse_checkpoint(raw) if raw is not None else None
         since = default_since
         ids: list[_CarriedId] = []
