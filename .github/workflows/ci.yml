@@ -158,11 +158,6 @@ jobs:
   # this job used to carry was correct for its first 42 hex characters and
   # confabulated after, and failed every run for six days before anyone traced a
   # red release train back to it.
-  #
-  # NOTE: Chart.yaml claims kubeVersion ">=1.21.0-0" but this validates only
-  # against 1.29.0, as the hand-rolled job did. Validating at the claimed floor
-  # is the correct thing to do and is deliberately NOT changed here, so this port
-  # is behaviour-preserving; closing that gap is its own change.
   helm-chart:
     needs: [changes]
     if: >-
@@ -183,7 +178,7 @@ jobs:
         https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
       chart-path: deploy/helm
       release-name: sf2loki
-      kubernetes-versions: "1.29.0"
+      kubernetes-versions: "1.21.0 1.29.0"
       # Blank first line renders the bare default; then the HA topology and the
       # all-extras permutation.
       permutations: |-
