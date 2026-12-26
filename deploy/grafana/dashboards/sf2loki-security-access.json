@@ -190,11 +190,10 @@
                       "spec": {
                         "expr": "sum(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"}[$__range]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -262,11 +261,10 @@
                       "spec": {
                         "expr": "sum(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json s=\"LOGIN_STATUS\" | s!=\"LOGIN_NO_ERROR\" | s!=\"\" [$__range]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -351,11 +349,10 @@
                       "spec": {
                         "expr": "count(sum by (USER_NAME)(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json USER_NAME=\"USER_NAME\" | USER_NAME!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -423,11 +420,10 @@
                       "spec": {
                         "expr": "count(sum by (COUNTRY_CODE)(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json COUNTRY_CODE=\"COUNTRY_CODE\" | COUNTRY_CODE!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -495,11 +491,10 @@
                       "spec": {
                         "expr": "sum by (LOGIN_STATUS)(rate({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json LOGIN_STATUS=\"LOGIN_STATUS\" [$__auto]))",
                         "legendFormat": "{{LOGIN_STATUS}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -581,11 +576,10 @@
                       "spec": {
                         "expr": "sum by (LOGIN_STATUS)(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json LOGIN_STATUS=\"LOGIN_STATUS\" [$__range]))",
                         "legendFormat": "{{LOGIN_STATUS}}",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -658,11 +652,10 @@
                       "spec": {
                         "expr": "sum by (COUNTRY_CODE)(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json COUNTRY_CODE=\"COUNTRY_CODE\" | COUNTRY_CODE!=\"\" [$__range]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -725,11 +718,10 @@
                       "spec": {
                         "expr": "topk(15, sum by (USER_NAME)(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json USER_NAME=\"USER_NAME\" | USER_NAME!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -792,11 +784,10 @@
                       "spec": {
                         "expr": "sum by (TLS_PROTOCOL)(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json TLS_PROTOCOL=\"TLS_PROTOCOL\" | TLS_PROTOCOL!=\"\" [$__range]))",
                         "legendFormat": "{{TLS_PROTOCOL}}",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -869,11 +860,10 @@
                       "spec": {
                         "expr": "topk(20, sum by (CLIENT_IP, LOGIN_STATUS)(count_over_time({job=\"$job\", event_type=\"Login\", source=\"eventlogfile\"} | json CLIENT_IP=\"CLIENT_IP\", LOGIN_STATUS=\"LOGIN_STATUS\" | LOGIN_STATUS!=\"LOGIN_NO_ERROR\" | LOGIN_STATUS!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -936,11 +926,10 @@
                       "spec": {
                         "expr": "topk(20, sum by (Country, City)(count_over_time({job=\"$job\", event_type=\"LoginEventStream\", source=\"pubsub\"} | json Country=\"Country\", City=\"City\" | Country!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -1003,11 +992,10 @@
                       "spec": {
                         "expr": "{job=\"$job\", event_type=~\"Login|LoginEventStream|Logout|LogoutEventStream\"}",
                         "legendFormat": "",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }

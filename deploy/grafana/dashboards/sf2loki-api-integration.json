@@ -209,11 +209,10 @@
                       "spec": {
                         "expr": "sum(count_over_time({job=\"$job\", event_type=\"ApiTotalUsage\", source=\"eventlogfile\"}[$__range]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -281,11 +280,10 @@
                       "spec": {
                         "expr": "sum(count_over_time({job=\"$job\", event_type=\"RestApi\", source=\"eventlogfile\"}[$__range]))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -353,11 +351,10 @@
                       "spec": {
                         "expr": "sum(count_over_time({job=\"$job\", event_type=\"RestApi\", source=\"eventlogfile\"} | json sc=\"STATUS_CODE\" | sc=~\"4..|5..\" [$__range])) / sum(count_over_time({job=\"$job\", event_type=\"RestApi\", source=\"eventlogfile\"}[$__range])) * 100",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -443,11 +440,10 @@
                         "expr": "min by (org)(sf2loki_salesforce_limit_remaining{job=\"$job\"} / (sf2loki_salesforce_limit_max{job=\"$job\"} > 0)) * 100",
                         "legendFormat": "{{org}}",
                         "range": false,
-                        "instant": true,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": true
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -532,11 +528,10 @@
                       "spec": {
                         "expr": "sum by (API_FAMILY)(rate({job=\"$job\", event_type=\"ApiTotalUsage\", source=\"eventlogfile\"} | json API_FAMILY=\"API_FAMILY\" [$__auto]))",
                         "legendFormat": "{{API_FAMILY}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -618,11 +613,10 @@
                       "spec": {
                         "expr": "sum by (STATUS_CODE)(rate({job=\"$job\", event_type=\"RestApi\", source=\"eventlogfile\"} | json STATUS_CODE=\"STATUS_CODE\" [$__auto]))",
                         "legendFormat": "{{STATUS_CODE}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -704,11 +698,10 @@
                       "spec": {
                         "expr": "topk(15, sum by (USER_NAME)(count_over_time({job=\"$job\", event_type=\"ApiTotalUsage\", source=\"eventlogfile\"} | json USER_NAME=\"USER_NAME\" | USER_NAME!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -771,11 +764,10 @@
                       "spec": {
                         "expr": "sum by (HTTP_METHOD)(count_over_time({job=\"$job\", event_type=\"ApiTotalUsage\", source=\"eventlogfile\"} | json HTTP_METHOD=\"HTTP_METHOD\" | HTTP_METHOD!=\"\" [$__range]))",
                         "legendFormat": "{{HTTP_METHOD}}",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -848,11 +840,10 @@
                       "spec": {
                         "expr": "sum by (event_type)(rate({job=\"$job\", event_type=~\"BulkApi2|CompositeApi|CompositeApiSubrequest\", source=\"eventlogfile\"}[$__auto]))",
                         "legendFormat": "{{event_type}}",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -930,11 +921,10 @@
                       "spec": {
                         "expr": "topk(15, sum by (Operation)(count_over_time({job=\"$job\", event_type=\"ApiEventStream\", source=\"pubsub\"} | json Operation=\"Operation\" | Operation!=\"\" [$__range])))",
                         "legendFormat": "",
-                        "queryType": "instant",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "instant"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }
@@ -999,11 +989,10 @@
                         "legendFormat": "",
                         "range": false,
                         "instant": true,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        },
                         "format": "table"
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1066,11 +1055,10 @@
                       "spec": {
                         "expr": "{job=\"$job\", event_type=~\"ApiTotalUsage|RestApi\"}",
                         "legendFormat": "",
-                        "queryType": "range",
-                        "datasource": {
-                          "type": "loki",
-                          "uid": "${ds_loki}"
-                        }
+                        "queryType": "range"
+                      },
+                      "datasource": {
+                        "name": "${ds_loki}"
                       }
                     }
                   }

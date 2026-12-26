@@ -191,11 +191,10 @@
                         "expr": "sum(rate(sf2loki_events_ingested_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -264,11 +263,10 @@
                         "expr": "histogram_quantile(0.95, sum by (le, io_m7kni_exporter_collector_name)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",io_m7kni_exporter_collector_name!=\"\"}[$__rate_interval])))",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -354,11 +352,10 @@
                         "expr": "sum(rate(sf2loki_loki_push_total{job=\"$job\", outcome=\"success\"}[$__rate_interval])) / sum(rate(sf2loki_loki_push_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -444,11 +441,10 @@
                         "expr": "time() - max by (job, instance, deployment_environment_name, deployment_environment, k8s_cluster_name, k8s_namespace_name, service_namespace) (max_over_time(sf2loki_last_push_success_timestamp_seconds{job=\"$job\"}[30m]) and (last_over_time(sf2loki_leader{job=\"$job\"}[30m]) == 1))",
                         "legendFormat": "",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -534,11 +530,10 @@
                         "expr": "sum by (io_m7kni_exporter_collector_name)(rate(sf2loki_events_ingested_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -621,11 +616,10 @@
                         "expr": "histogram_quantile(0.50, sum by (le, io_m7kni_exporter_collector_name)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",io_m7kni_exporter_collector_name!=\"\"}[$__rate_interval])))",
                         "legendFormat": "p50 {{io_m7kni_exporter_collector_name}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -643,11 +637,10 @@
                         "expr": "histogram_quantile(0.95, sum by (le, io_m7kni_exporter_collector_name)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",io_m7kni_exporter_collector_name!=\"\"}[$__rate_interval])))",
                         "legendFormat": "p95 {{io_m7kni_exporter_collector_name}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -665,11 +658,10 @@
                         "expr": "histogram_quantile(0.99, sum by (le, io_m7kni_exporter_collector_name)(rate(sf2loki_ingest_lag_seconds_bucket{job=\"$job\",io_m7kni_exporter_collector_name!=\"\"}[$__rate_interval])))",
                         "legendFormat": "p99 {{io_m7kni_exporter_collector_name}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -746,11 +738,10 @@
                         "expr": "sum by (outcome)(rate(sf2loki_loki_push_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{outcome}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -827,11 +818,10 @@
                         "expr": "sum by (io_m7kni_exporter_collector_name, event_type, reason, org) (rate(sf2loki_loki_entries_dropped_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}} {{event_type}} {{reason}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -908,11 +898,10 @@
                         "expr": "histogram_quantile(0.95, sum by (le)(rate(sf2loki_loki_push_duration_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
                         "legendFormat": "p95",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -989,11 +978,10 @@
                         "expr": "max(sf2loki_queue_depth{job=\"$job\"})",
                         "legendFormat": "queue depth",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1070,11 +1058,10 @@
                         "expr": "sum by (event_type)(rate(sf2loki_eventlogfile_rows_ingested_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{event_type}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1153,11 +1140,10 @@
                         "expr": "sum(rate(sf2loki_loki_bytes_pushed_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "bytes/s",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1234,11 +1220,10 @@
                         "expr": "sum(rate(sf2loki_auth_refreshes_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "refreshes/s",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1315,11 +1300,10 @@
                         "expr": "max(sf2loki_pubsub_pending_credits{job=\"$job\"})",
                         "legendFormat": "credits",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1397,11 +1381,10 @@
                         "legendFormat": "",
                         "range": false,
                         "instant": true,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        },
                         "format": "table"
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1465,11 +1448,10 @@
                         "expr": "sum by (io_m7kni_exporter_collector_name, object, org, instance)(rate(sf2loki_soql_poll_errors_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}} {{object}} {{org}} {{instance}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1546,11 +1528,10 @@
                         "expr": "sum by (io_m7kni_exporter_collector_name, object, org, instance)(rate(sf2loki_watermark_stalls_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}} {{object}} {{org}} {{instance}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1627,11 +1608,10 @@
                         "expr": "sum by (org, instance)(rate(sf2loki_salesforce_limits_poll_errors_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{org}} {{instance}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1708,11 +1688,10 @@
                         "expr": "max by (topic, org)(sf2loki_pubsub_stream_up{job=\"$job\"})",
                         "legendFormat": "{{topic}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1791,11 +1770,10 @@
                         "expr": "time() - max by (io_m7kni_exporter_collector_name, topic, org)(io_m7kni_exporter_collector_last_success_timestamp_seconds{job=\"$job\", io_m7kni_exporter_collector_name=\"pubsub\"})",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}} {{topic}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1872,11 +1850,10 @@
                         "expr": "sum by (topic, reason, org)(rate(sf2loki_pubsub_stream_errors_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{topic}} {{reason}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -1953,11 +1930,10 @@
                         "expr": "sum by (topic, org)(rate(sf2loki_pubsub_reconnects_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{topic}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -2034,11 +2010,10 @@
                         "expr": "sum by (topic, org)(rate(sf2loki_pubsub_stream_stalls_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{topic}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -2115,11 +2090,10 @@
                         "expr": "sum by (topic, org)(rate(sf2loki_pubsub_decode_stalls_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{topic}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -2196,11 +2170,10 @@
                         "expr": "time() - max by (io_m7kni_exporter_collector_name, topic, org)(io_m7kni_exporter_collector_last_success_timestamp_seconds{job=\"$job\"})",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}} {{topic}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -2277,11 +2250,10 @@
                         "expr": "histogram_quantile(0.95, sum by (le, io_m7kni_exporter_collector_name, org)(rate(io_m7kni_exporter_collector_duration_seconds_bucket{job=\"$job\"}[$__rate_interval])))",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
@@ -2358,11 +2330,10 @@
                         "expr": "sum by (io_m7kni_exporter_collector_name, error_type, org)(rate(io_m7kni_exporter_collector_errors_total{job=\"$job\"}[$__rate_interval]))",
                         "legendFormat": "{{io_m7kni_exporter_collector_name}} {{error_type}} {{org}}",
                         "range": true,
-                        "instant": false,
-                        "datasource": {
-                          "type": "prometheus",
-                          "uid": "${ds_prom}"
-                        }
+                        "instant": false
+                      },
+                      "datasource": {
+                        "name": "${ds_prom}"
                       }
                     }
                   }
