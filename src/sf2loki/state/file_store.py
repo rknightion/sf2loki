@@ -30,9 +30,8 @@ class StateFileCorruptError(RuntimeError):
 class FileCheckpointStore:
     """Checkpoint store that persists a flat {str: str} map to a local JSON file.
 
-    File I/O is performed synchronously inside async methods — this is intentional;
-    the state file is small and sync I/O avoids the complexity of a thread pool for
-    what is, in practice, a handful of bytes written at infrequent intervals.
+    File operations run off the event loop. The store serialises them through
+    both fsyncs, even if the caller is cancelled.
 
     Multi-instance protection: an exclusive advisory lock (``flock``) is taken on
     a ``<state file>.lock`` sidecar at first use and held for the store's (i.e.
@@ -49,6 +48,7 @@ class FileCheckpointStore:
     def __init__(self, path: Path, *, exclusive_lock: bool = True) -> None:
         self._path = path
         self._lock = asyncio.Lock()
+        self._generation = 0  # reset() can run while a worker is in flight
         self._cache: dict[str, str] | None = None  # None = not yet loaded
         self._lock_fd: int | None = None  # exclusive-instance flock, held once acquired
         # When False, skip the sidecar .lock flock entirely: a real coordinator
@@ -101,7 +101,9 @@ class FileCheckpointStore:
         Only a missing file or key means there is no floor. A failed read or
         invalid epoch must not be mistaken for an empty checkpoint store.
         """
-        doc = self._read_file_fresh()
+        return self._parse_epoch(self._read_file_fresh())
+
+    def _parse_epoch(self, doc: Mapping[str, str]) -> int | None:
         if _EPOCH_KEY not in doc:
             return None
         raw: object = doc[_EPOCH_KEY]
@@ -177,27 +179,49 @@ class FileCheckpointStore:
             )
         return data
 
-    def _ensure_loaded(self) -> None:
-        """Load the JSON file into the in-memory cache if not already loaded."""
-        self._acquire_instance_lock()
-        if self._cache is not None:
-            return
-        self._cache = self._read_file_fresh()
+    async def _run_io(
+        self, operation: Callable[[], dict[str, str]], generation: int
+    ) -> dict[str, str]:
+        """Drain the worker under the caller's lock, even on repeated cancellation."""
+        worker = asyncio.get_running_loop().run_in_executor(None, operation)
+        cancelled = None
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        doc = worker.result()
+        self._check_generation(generation)
+        self._cache = doc
+        if cancelled is not None:
+            raise cancelled
+        return doc
 
-    def _flush(self) -> None:
-        """Write the cache to disk atomically using a temp file + os.replace."""
-        assert self._cache is not None
+    def _check_generation(self, generation: int) -> None:
+        if generation != self._generation:
+            raise StateFenceError("checkpoint store reset during file operation")
+
+    def _load(self) -> dict[str, str]:
+        self._acquire_instance_lock()
+        return self._read_file_fresh()
+
+    def _flush(self, doc: dict[str, str], generation: int, epoch: int | None) -> None:
+        """Publish the staged document only if it still belongs to this leader."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(dir=self._path.parent, suffix=".tmp")
         try:
             with os.fdopen(fd, "w") as fh:
-                json.dump(self._cache, fh)
+                json.dump(doc, fh)
                 fh.flush()
                 os.fsync(fh.fileno())
+            # A successor may have advanced the file during a slow fsync.
+            if epoch is not None:
+                self._check_epoch(self.persisted_epoch(), epoch)
+            self._check_generation(generation)
+            os.replace(tmp_path, self._path)
         except Exception:
             os.unlink(tmp_path)
             raise
-        os.replace(tmp_path, self._path)
         # fsync the parent directory so the rename itself is durable — without
         # it a crash shortly after commit can leave the OLD file (or none).
         dir_fd = os.open(self._path.parent, os.O_RDONLY)
@@ -214,16 +238,19 @@ class FileCheckpointStore:
 
         Called on leadership loss (demote) so a later re-acquisition (promote)
         never serves the stale pre-demotion cache — see issue #48. The
-        exclusive-instance lock (if held) is left alone; only the cached
-        document is dropped.
+        exclusive-instance lock (if held) is left alone. In-flight work from
+        the old generation cannot repopulate the cache.
         """
+        self._generation += 1
         self._cache = None
 
     async def load(self, key: str) -> str | None:
         async with self._lock:
-            self._ensure_loaded()
-            assert self._cache is not None
-            return self._cache.get(key)
+            if self._cache is None or (self._exclusive_lock and self._lock_fd is None):
+                doc = await self._run_io(self._load, self._generation)
+            else:
+                doc = self._cache
+            return doc.get(key)
 
     async def commit(self, key: str, value: str) -> None:
         await self.commit_many({key: value})
@@ -234,17 +261,7 @@ class FileCheckpointStore:
         Replaces N per-key commits (N loads + N flushes, each fsyncing twice)
         with one load + one flush for the whole batch — see issue #54.
         """
-        async with self._lock:
-            # Fence first: a non-leader must raise before touching any state.
-            if self._fence is not None:
-                self._fence()
-            if self._epoch_fn is not None:
-                self._commit_many_epoch_fenced(items)
-            else:
-                self._ensure_loaded()
-                assert self._cache is not None
-                self._cache.update(items)
-                self._flush()
+        await self._update(items, delete=None)
 
     async def delete(self, key: str) -> None:
         """Remove *key* from the state document (issue #63: checkpoint repair).
@@ -254,65 +271,42 @@ class FileCheckpointStore:
         lock-bypassing ``--force`` operator racing the real daemon) cannot
         silently corrupt state — deleting the wrong instance's view of it.
         """
+        await self._update({}, delete=key)
+
+    async def _update(self, items: Mapping[str, str], *, delete: str | None) -> None:
+        generation = self._generation
         async with self._lock:
-            # Fence first: a non-leader must raise before touching any state.
+            self._check_generation(generation)
+            # Sample leadership on the loop, never from a later term in the worker.
             if self._fence is not None:
                 self._fence()
-            if self._epoch_fn is not None:
-                self._delete_epoch_fenced(key)
-            else:
-                self._ensure_loaded()
-                assert self._cache is not None
-                if key not in self._cache:
-                    return
-                del self._cache[key]
-                self._flush()
+            epoch = self._epoch_fn() if self._epoch_fn is not None else None
+            cached = self._cache if self._epoch_fn is None else None
+            updates = dict(items)
 
-    def _delete_epoch_fenced(self, key: str) -> None:
-        """Delete path used when set_epoch() is installed (mirrors
-        :meth:`_commit_many_epoch_fenced`'s fresh-read + epoch-CAS discipline).
-        """
-        self._acquire_instance_lock()
-        doc = self._read_file_fresh()
-        stored_raw = doc.get(_EPOCH_KEY)
-        stored = int(stored_raw) if stored_raw is not None else None
-        assert self._epoch_fn is not None
-        mine = self._epoch_fn()
-        if stored is not None and mine is not None and stored > mine:
+            def write() -> dict[str, str]:
+                self._acquire_instance_lock()
+                doc = self._read_file_fresh() if cached is None else cached.copy()
+                if epoch is not None:
+                    self._check_epoch(self._parse_epoch(doc), epoch)
+                if delete is not None:
+                    if delete not in doc:
+                        return doc
+                    del doc[delete]
+                else:
+                    doc.update(updates)
+                if epoch is not None:
+                    doc[_EPOCH_KEY] = str(epoch)
+                self._flush(doc, generation, epoch)
+                return doc
+
+            # A failed directory fsync may still have replaced the file.
+            self._cache = None
+            await self._run_io(write, generation)
+
+    def _check_epoch(self, stored: int | None, mine: int) -> None:
+        if stored is not None and stored > mine:
             raise StateFenceError(
                 f"stale leader (epoch {mine}) rejected: state file {self._path} "
                 f"was already advanced to epoch {stored} by a newer leader"
             )
-        if key not in doc:
-            self._cache = doc
-            return
-        del doc[key]
-        if mine is not None:
-            doc[_EPOCH_KEY] = str(mine)
-        self._cache = doc
-        self._flush()
-
-    def _commit_many_epoch_fenced(self, items: Mapping[str, str]) -> None:
-        """Commit path used when set_epoch() is installed (issue #47).
-
-        Always re-reads the file fresh (never the in-memory cache) so a
-        concurrently-advanced epoch written by a newer leader is seen even if
-        this instance's own cache — or its lagging set_fence() boolean — is
-        stale.
-        """
-        self._acquire_instance_lock()
-        doc = self._read_file_fresh()
-        stored_raw = doc.get(_EPOCH_KEY)
-        stored = int(stored_raw) if stored_raw is not None else None
-        assert self._epoch_fn is not None
-        mine = self._epoch_fn()
-        if stored is not None and mine is not None and stored > mine:
-            raise StateFenceError(
-                f"stale leader (epoch {mine}) rejected: state file {self._path} "
-                f"was already advanced to epoch {stored} by a newer leader"
-            )
-        doc.update(items)
-        if mine is not None:
-            doc[_EPOCH_KEY] = str(mine)
-        self._cache = doc
-        self._flush()
