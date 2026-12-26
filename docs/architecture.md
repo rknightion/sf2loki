@@ -297,12 +297,12 @@ labels are still allowed.
 
 ## Checkpoint stores
 
-All `CheckpointStore` backends share one conditional-write shape: a whole checkpoint document per
-instance, written with a compare-and-swap so a second writer fails fast instead of silently
-clobbering:
+Each `CheckpointStore` backend writes a whole checkpoint document. Remote stores use conditional
+writes; the file store uses locks and, with supported coordinators, an epoch fence:
 
-- **File** (default) — local JSON, atomic tmp-then-rename writes, a `flock`ed lock sidecar held
-  for the process's lifetime as the single-instance exclusivity mechanism.
+- **File** (default) - JSON with atomic tmp-then-rename writes. A lifetime lock enforces
+  single-instance exclusivity in standalone mode; a separate publication lock serialises
+  replacement and any epoch check for all writers.
 - **S3** (`sf2loki[s3]` extra) — `If-Match` ETag compare-and-swap (`If-None-Match: *` for the
   first write); a losing writer gets `StateStoreConflictError` instead of clobbering.
 - **GCS** (`sf2loki[gcs]` extra) — the same shape using GCS **generation preconditions**
@@ -317,9 +317,8 @@ clobbering:
 
 Remote stores need no mounted volume, so they suit stateless compute. See
 [State & Checkpoints](deployment/state.md) for setup, and
-[High Availability](deployment/high-availability.md) for how the file store's exclusive lock
-interacts with a real `Coordinator` (it must **not** also hold its own flock under a coordinated
-HA pair — the coordinator is the exclusivity mechanism there instead).
+[High Availability](deployment/high-availability.md) for how the file store interacts with a
+real `Coordinator` (the coordinator replaces the lifetime lock in an HA pair).
 
 ## HA / coordinators & fencing
 

@@ -157,10 +157,12 @@ Both replicas run the same config, and **the checkpoint state store must also be
 shared** so the standby resumes exactly where the leader left off:
 
 - `file_lease` — mount the same NFS/EFS export (or shared volume) on both hosts and use
-  `state.store: file` pointed at it.
+  `state.store: file` pointed at it. The filesystem must meet the
+  [file checkpoint locking requirements](state.md#backend-behavior).
 - `k8s_lease` - prefer `state.store: configmap` (pure Kubernetes, 900 KiB cap, batched writes)
   or `s3`, `gcs` or `azure` (unbounded external object storage), none of which need a shared
-  volume. With `state.store: file`, all replicas must mount the same writable checkpoint file. A
+  volume. With `state.store: file`, all replicas must mount the same writable checkpoint file and
+  meet the [file checkpoint locking requirements](state.md#backend-behavior). A
   pod-local volume such as `emptyDir` does not work for failover. `sf2loki doctor`
   names this pairing but cannot verify that replicas share the mount.
 - `s3_lease` or `gcs_lease` - use shared `state.store: s3` or `gcs`, with the same
