@@ -142,6 +142,9 @@ The sf2loki container image includes the dependencies for all checkpoint backend
 | `azure` | Conditional block blob write (`If-None-Match: *` on create, `If-Match` with the current ETag on update) | A conflicting writer cannot overwrite the blob with stale checkpoints. |
 | `configmap` | Conditional ConfigMap write (`create` on first write, `replace` with `metadata.resourceVersion` on update) with write batching | A conflicting writer gets `StateStoreConflictError` rather than clobbering checkpoints. Concurrent commits coalesce over `batch_interval` (default `750ms`); document size is capped at 900 KiB. |
 
+File checkpoint loads and writes run off the event loop. Each store serialises writes until the
+file and its parent directory have been synced, even if the caller is cancelled.
+
 GCS checkpoint operations retry HTTP 408, 429 and 5xx responses and transient transport errors
 with bounded, jittered backoff. A precondition conflict is handled separately and is not retried
 as a transient failure.
