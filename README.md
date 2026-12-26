@@ -78,10 +78,9 @@ docker run --rm -v "$PWD/config.yaml:/etc/sf2loki/config.yaml:ro" \
   ghcr.io/rknightion/sf2loki:latest --config /etc/sf2loki/config.yaml doctor
 ```
 
-The container is the right target for the always-on ingestion daemon and for the one-shot CLI
-surfaces (`doctor`, `--check`, `backfill`) you run by hand around setup and troubleshooting. Reach
-for the source checkout when you want the package as a library, or when you need one of the
-optional extras, which the published image does not carry.
+Use the container for the ingestion daemon and one-shot CLI commands such as `doctor`, `--check`
+and `backfill`. The image includes the [optional backend dependencies](docs/installation.md).
+Use a source checkout when you want sf2loki as a library.
 
 ## Capabilities
 
@@ -488,19 +487,18 @@ state:
     # endpoint_url: http://minio:9000   # any S3-compatible provider (MinIO/R2/Ceph)
 ```
 
-Requires the `s3` extra, which the **published image does not carry** (its build runs a plain
-`uv sync`, so no optional dependency is installed): get it from a source checkout with
-`uv sync --extra s3`, or build a derived image that adds it. Credentials come from the standard AWS
-default chain (env vars, task role, shared config). Commits are **conditional writes** (ETag
-compare-and-swap): if a second instance is pointed at the same bucket/key and races a commit, it
-fails fast with a conflict error instead of silently clobbering the other's checkpoints — the
-object-store analogue of the file store's flock. Two instances must not share a checkpoint object,
+For a source checkout, install the `s3` extra with `uv sync --locked --extra s3`.
+Credentials come from the standard AWS default chain (env vars, task role, shared config).
+Commits are **conditional writes** (ETag compare-and-swap): if a second instance is pointed at
+the same bucket/key and races a commit, it fails fast with a conflict error instead of silently
+clobbering the other's checkpoints, the object-store equivalent of the file store's flock.
+Two instances must not share a checkpoint object,
 with one exception: an active-passive HA pair (below), where commit fencing guarantees only the
 leader writes. Write rate is one full-object GET+conditional-PUT per checkpoint flush (~= flush
 rate, not event rate).
 
-**Google Cloud Storage** works the same way (Cloud Run with no volume) — set `state.store: gcs` and
-the `gcs` extra (`uv sync --extra gcs` from a source checkout; not in the published image):
+For **Google Cloud Storage**, set `state.store: gcs`. If you run from a source checkout, install
+its extra with `uv sync --locked --extra gcs`.
 
 ```yaml
 state:
@@ -519,11 +517,11 @@ set `service_file` only for an explicit key. The compare-and-swap uses GCS **gen
 [Azure Blob Storage](docs/deployment/state.md#azure-blob-storage) for the `azure` extra,
 workload identity and secret mount setup.
 
-**Kubernetes ConfigMap** (`state.store: configmap`, `sf2loki[k8s]` extra) stores checkpoints in
-one ConfigMap (`data["state.json"]`) with `resourceVersion` compare-and-swap, bounded write
+**Kubernetes ConfigMap** (`state.store: configmap`) stores checkpoints in one ConfigMap
+(`data["state.json"]`) with `resourceVersion` compare-and-swap, bounded write
 batching (`batch_interval`, default `750ms`) to limit API and etcd load across many orgs, and a
 900 KiB cap under the 1 MiB ConfigMap limit. See
-[Kubernetes ConfigMap](docs/deployment/state.md#kubernetes-configmap) for RBAC and tuning.
+[Kubernetes ConfigMap](docs/deployment/state.md#kubernetes-configmap) for source installation, RBAC and tuning.
 
 ## Backfilling history
 
@@ -714,8 +712,8 @@ staying `200` on `/healthz`.
 
 ### Stateless HA (object lease)
 
-For example, run both ECS Fargate tasks with the `sf2loki[s3]` extra and these
-settings. They share one checkpoint key and compete for a different lease key:
+On ECS Fargate, run both tasks with these settings. They share one checkpoint key and compete
+for a different lease key. For a source checkout, install the `s3` extra as above.
 
 ```yaml
 state:
@@ -730,15 +728,16 @@ coordinate:
     key: connector/leader.lease
 ```
 
-For GCS, use `gcs_lease` and `sf2loki[gcs]`. See [High Availability](docs/deployment/high-availability.md#operating-an-object-lease)
+For GCS, use `gcs_lease` and install the `gcs` extra if running from a source checkout.
+See [High Availability](docs/deployment/high-availability.md#operating-an-object-lease)
 for provider permissions, `doctor` probes and lifecycle rules. A lease change is not
 an atomic fence for a separate checkpoint object or a Loki push.
 
 ### Kubernetes-native (Lease coordinator)
 
-On Kubernetes, use a `coordination.k8s.io/v1` **Lease** instead of a shared file — no shared volume
-needed. Set `coordinate.type: k8s_lease` and the `k8s` extra (`uv sync --extra k8s` from a source
-checkout; not in the published image):
+On Kubernetes, use a `coordination.k8s.io/v1` **Lease** instead of a shared file. No shared volume
+is needed. Set `coordinate.type: k8s_lease`. If you run from a source checkout, install the extra
+with `uv sync --locked --extra k8s`.
 
 ```yaml
 coordinate:

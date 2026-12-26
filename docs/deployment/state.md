@@ -132,6 +132,8 @@ ignored, so the window is silently empty.
 
 ## Backend behavior
 
+The sf2loki container image includes the dependencies for all checkpoint backends.
+
 | Backend | Concurrency control | Failure mode |
 | --- | --- | --- |
 | `file` | Exclusive `flock` with `coordinate.type: noop` only | In standalone mode, a `state` command refuses while another process holds the lock. In HA, the daemon does not take the flock, so the CLI refuses based on the configured coordinator instead. |
@@ -169,8 +171,8 @@ to verify access before restarting.
 
 ## Azure Blob Storage
 
-Create the container first. Install the `azure` extra with `uv sync --locked --extra azure`
-from a source checkout, or add it to a derived image. The published image has no extras.
+Create the blob container first. If you run sf2loki from a source checkout, install the `azure`
+extra with `uv sync --locked --extra azure`.
 
 ```yaml
 state:
@@ -197,9 +199,8 @@ blob is kept and reused. Do not point another deployment's checkpoints at it.
 ## Kubernetes ConfigMap
 
 Use `state.store: configmap` when running in Kubernetes and you want shared HA or restart-safe
-checkpoints without provisioning a persistent volume or an external cloud bucket. Install the
-`k8s` extra (`uv sync --locked --extra k8s` from a source checkout, or in a derived image - the
-published image carries no extras).
+checkpoints without provisioning a persistent volume or an external cloud bucket. If you run
+sf2loki from a source checkout, install the `k8s` extra with `uv sync --locked --extra k8s`.
 
 ```yaml
 state:

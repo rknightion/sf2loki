@@ -146,9 +146,8 @@ permissions are ruled out. See [State & Checkpoints](deployment/state.md).
 
 Yes - sf2loki publishes a cosign-signed OCI Helm chart at `oci://ghcr.io/rknightion/charts/sf2loki`
 ([Kubernetes](deployment/kubernetes.md)) and supports `file`, `configmap`, `s3`, `gcs` and `azure` checkpoint
-stores ([State & Checkpoints](deployment/state.md)). Remember that the published container image
-omits optional extras, so remote state backends and `k8s_lease` need a derived image with those
-extras installed.
+stores ([State & Checkpoints](deployment/state.md)). The [container image](installation.md)
+includes the dependencies for these backends and Kubernetes leases.
 
 ### Can sf2loki capture permanently rejected Loki rows or archive raw events?
 

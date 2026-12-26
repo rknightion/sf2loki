@@ -49,13 +49,8 @@ lost if the pod is rescheduled onto a different node. Point `state.store` at
 `configmap`, `s3`, `gcs` or `azure` even for a single-instance deployment if you want checkpoints to
 survive a pod replacement; it is required for HA regardless (see below).
 
-!!! note "Optional extras are not baked into the published image"
-    `ghcr.io/rknightion/sf2loki` ships with core dependencies only. Using
-    `coordinate.type: k8s_lease` or a remote state backend (`configmap`, `s3`, `gcs`, `azure`)
-    requires building a small derived image with the needed extras installed and
-    pointing `image.repository` / `image.tag` at it - see
-    [Installation](../installation.md) and the
-    [chart README](https://github.com/rknightion/sf2loki/tree/main/deploy/helm).
+The sf2loki [container image](../installation.md) includes the dependencies for Kubernetes
+leases and remote checkpoints.
 
 ## Configuration
 
@@ -162,9 +157,9 @@ config:
 - **Anti-affinity + topology spread** - best-effort host and zone spread so a
   single node/AZ failure can't take out both replicas.
 
-`state.store: configmap` uses the same `sf2loki[k8s]` extra as `k8s_lease`, batches concurrent
-commits over `batch_interval` to limit API/etcd churn across many orgs, and caps checkpoints at
-900 KiB. Use `s3`, `gcs` or `azure` if your deployment outgrows the 900 KiB ConfigMap budget.
+For source installs, `state.store: configmap` uses the same `k8s` extra as `k8s_lease`. The
+ConfigMap backend batches concurrent commits over `batch_interval` to limit API and etcd load
+across many orgs. Use `s3`, `gcs` or `azure` if your deployment outgrows the 900 KiB ConfigMap limit.
 
 If you pair `k8s_lease` with a shared `state.store: file` instead of object
 storage, pre-provision the unheld Lease with `spec.leaseTransitions: 0` before

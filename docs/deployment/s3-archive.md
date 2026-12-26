@@ -14,8 +14,8 @@ is set.
 
 ## Set up retention
 
-Install the [`sf2loki[s3]` extra](../installation.md#from-source-uv) with
-`uv sync --locked --extra s3`. The published image does not include this extra.
+If you run from a [source checkout](../installation.md#from-source-uv), install the `s3` extra
+with `uv sync --locked --extra s3`.
 
 Use a versioned bucket with [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
 enabled. Configure the bucket and its retention policy separately; sf2loki does not turn on Object

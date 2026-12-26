@@ -118,9 +118,8 @@ and colliding with `<fullname>-config` or `<fullname>-env` fails the render). If
 renders the same scoped ConfigMap RBAC. A 3rd replica only adds an idle standby — HA is 2
 replicas, not N.
 
-Use a derived image with the `k8s` extra (which covers both `k8s_lease` and `configmap`) and any
-object-store extra (`s3`, `gcs` or `azure`) if used. The published image does not include optional
-extras. For AKS credentials, see [Azure Blob Storage](../../docs/deployment/state.md#azure-blob-storage).
+The sf2loki image includes the dependencies for Kubernetes leases, ConfigMap checkpoints and
+object storage. For AKS credentials, see [Azure Blob Storage](../../docs/deployment/state.md#azure-blob-storage).
 
 ## ServiceAccount
 

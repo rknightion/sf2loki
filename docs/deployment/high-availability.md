@@ -56,9 +56,8 @@ coordinate:
 
 ### `k8s_lease` — Kubernetes `coordination.k8s.io/v1` Lease
 
-Requires the `sf2loki[k8s]` extra (`uv sync --locked --extra k8s` from a source
-checkout or installed in a derived image - the published image ships with no
-extras). No shared volume is needed for the Lease itself.
+No shared volume is needed for the Lease itself. If you run from a source checkout, install the
+`k8s` extra with `uv sync --locked --extra k8s`.
 
 ```yaml
 coordinate:
@@ -105,8 +104,8 @@ and checkpoint objects.
 
 ### `s3_lease` - S3 object lease
 
-Use this for stateless platforms such as ECS Fargate. Install `sf2loki[s3]` with
-`uv sync --extra s3` from a source checkout or add the extra to a derived image.
+Use this for stateless platforms such as ECS Fargate. If you run from a source checkout, install
+the `s3` extra with `uv sync --locked --extra s3`.
 The runtime uses AWS's credential chain. Give it `s3:GetObject` and `s3:PutObject`
 on the lease key. It also needs `s3:ListBucket` on the bucket to tell a missing key
 from access denied. The runtime does not need `s3:DeleteObject` on the lease.
@@ -119,8 +118,8 @@ claim support for any particular alternative provider.
 
 ### `gcs_lease` - Google Cloud Storage object lease
 
-Use this for stateless platforms with GCS. Install `sf2loki[gcs]` with
-`uv sync --extra gcs` from a source checkout or add the extra to a derived image.
+Use this for stateless platforms with GCS. If you run from a source checkout, install the `gcs`
+extra with `uv sync --locked --extra gcs`.
 The runtime uses Application Default Credentials unless you provide a key file.
 First creation uses `ifGenerationMatch=0`; updates use the exact generation.
 Give the runtime `storage.objects.get` and `storage.objects.create` on the lease.
