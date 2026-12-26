@@ -88,7 +88,10 @@ Run `doctor` as the service user with the same mounts. For file-backed state and
 it uses scratch files to test the directories and checks that the service can open the
 configured files that already exist. It opens state and lease files read-only, checks write
 access to the `.commit-lock` publication lock sidecar in all modes, and checks read/write
-access to the lifetime `.lock` sidecar only when running without an HA coordinator.
+access to the lifetime `.lock` sidecar only when running without an HA coordinator. Existing
+state files and sidecars must be regular files. In both standalone and coordinated modes,
+the state directory probe also tests an exclusive lock on a scratch file; it cannot verify
+that locks work across hosts.
 It does not change checkpoints, take the state locks, or renew the lease. Missing files are
 normal on first boot.
 
