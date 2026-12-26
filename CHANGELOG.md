@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.3](https://github.com/rknightion/sf2loki/compare/v3.0.2...v3.0.3) (2026-12-26)
+
+
+### Documentation
+
+* refresh documentation for changes since v3.0.1 ([#871](https://github.com/rknightion/sf2loki/issues/871)) ([b881e4b](https://github.com/rknightion/sf2loki/commit/b881e4beb37fb6b192054197dfda5b0060c3fb54))
+
 ## [3.0.2](https://github.com/rknightion/sf2loki/compare/v3.0.1...v3.0.2) (2026-12-24)
 
 
