@@ -55,6 +55,10 @@ flowchart LR
 
 ## Quick start and install
 
+For a first deployment, follow the [Getting started guide](docs/getting-started.md) to
+send one Salesforce Pub/Sub stream to Loki with Docker Compose. It links to the
+External Client App setup and gives you the LogQL query to confirm events have arrived.
+
 sf2loki ships as a **container image** and as a **source checkout**. It is deliberately not
 published to PyPI, so there is no `pip`, `pipx` or `uvx` route: the container needs no Python on
 the host at all, and a source checkout needs **Python 3.15+**, the version the project builds,
@@ -73,7 +77,7 @@ docker run --rm ghcr.io/rknightion/sf2loki:latest --version
 docker run --rm -v "$PWD/config.yaml:/etc/sf2loki/config.yaml:ro" \
   ghcr.io/rknightion/sf2loki:latest --check --config /etc/sf2loki/config.yaml
 
-# live preflight (auth, entitlements, Loki write)
+# live preflight (checks Salesforce access and writes one test log line to Loki)
 docker run --rm -v "$PWD/config.yaml:/etc/sf2loki/config.yaml:ro" \
   ghcr.io/rknightion/sf2loki:latest --config /etc/sf2loki/config.yaml doctor
 ```
