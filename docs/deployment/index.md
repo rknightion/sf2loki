@@ -12,7 +12,9 @@ Every push to `main` publishes a multi-arch image to GHCR
 `:latest`. `:latest` tracks releases, not the edge build — set `SF2LOKI_TAG=main` only
 for dev/staging, since it can carry unreleased or breaking changes.
 
-## Docker / docker-compose
+<a id="docker--docker-compose"></a>
+
+## Docker (docker-compose)
 
 [`docker-compose.yml`](https://github.com/rknightion/sf2loki/blob/main/docker-compose.yml)
 is the baseline for a standalone deployment:
