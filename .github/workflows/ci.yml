@@ -27,11 +27,11 @@ jobs:
     uses: rknightion/.github/.github/workflows/changes.yml@4c357ce7cfb8d9b7f6282fd66125ec065daa7458 # v1.69.1
     with:
       version-files: |
-        # release-please's extra-file (the chart's x-release-please-version lines) and the python
-        # strategy's pyproject.toml and __init__.py. The classifier reads the last two as more than
-        # marker lines, so a release pull request here still runs everything.
+        # release-please's extra-files (x-release-please-version lines), pyproject.toml, and uv.lock.
         deploy/helm/Chart.yaml
-        pyproject.toml
+        docs/deployment/kubernetes.md
+        pyproject.toml:toml:project.version
+        uv.lock:toml:package.sf2loki.version
         src/sf2loki/__init__.py
       vended-paths: |
         .agents/skills/**
