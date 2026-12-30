@@ -10,6 +10,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag (vX.Y.Z) to publish, to finish a release by hand; empty for an edge build."
+        type: string
+        required: false
+        default: ""
   merge_group:
     types: [checks_requested]
   workflow_call:
