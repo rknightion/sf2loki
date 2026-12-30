@@ -19,6 +19,10 @@ on:
         type: string
         required: false
         default: ""
+      require-draft:
+        description: "Attach release assets only to a draft."
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -33,6 +37,7 @@ jobs:
     uses: rknightion/.github/.github/workflows/container-publish.yml@5219cef42be4ef05913f17b3a601b6abf7e1f003 # v1.69.13
     with:
       release-tag: ${{ inputs.release_tag }}
+      require-draft: ${{ inputs.require-draft || false }}
       # Also package + push the Helm chart as an OCI artifact to
       # ghcr.io/rknightion/charts/sf2loki (cosign-signed, attached to the release on a
       # tagged build; a time-sortable 0.0.0-main.<ts>.<sha> snapshot on edge builds).
