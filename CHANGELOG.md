@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.1.1](https://github.com/rknightion/sf2loki/compare/v3.1.0...v3.1.1) (2026-12-29)
+
+
+### Documentation
+
+* link the first Salesforce-to-Loki deployment ([#904](https://github.com/rknightion/sf2loki/issues/904)) ([bc641f6](https://github.com/rknightion/sf2loki/commit/bc641f66b607322a74335289dfaebff2ab3bc370))
+* repair the Docker Compose section link ([#906](https://github.com/rknightion/sf2loki/issues/906)) ([0332e8b](https://github.com/rknightion/sf2loki/commit/0332e8bc1c44bbbac3f1b4a4951a17a930d23a11))
+
 ## [3.1.0](https://github.com/rknightion/sf2loki/compare/v3.0.2...v3.1.0) (2026-12-26)
 
 
