@@ -71,11 +71,9 @@ release PR by hand from the Actions tab without waiting for the next push to `ma
 
 ## Documentation sync
 
-Pushes to `main` that touch `docs/**` or `docs.toml` (or manual `workflow_dispatch`) run
-[`.github/workflows/trigger-docs-sync.yml`](https://github.com/rknightion/sf2loki/blob/main/.github/workflows/trigger-docs-sync.yml),
-which mints a short-lived GitHub App token from the OpenBao broker (`permission-set: docs-sync`,
-`role: docs-sync-sf2loki`) and dispatches a `docs-update` event to `m7kni/m7kni-net-site` to
-rebuild and deploy `https://m7kni.io/sf2loki/`. A daily 06:00 UTC hub rebuild acts as a backstop.
+This repository does not trigger documentation builds. The `m7kni/m7kni-net-site` hub picks up
+changes to `docs/` and `docs.toml` on `main` on its hourly scheduled run, then rebuilds and deploys
+`https://m7kni.io/sf2loki/`.
 
 ## Notes
 
